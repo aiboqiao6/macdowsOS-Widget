@@ -1,0 +1,137 @@
+{
+  "macOS": "27.2.1 (26B131)",
+  "templates": {
+    "airplay": {
+      "source": "dock.arrow.up.rectangle",
+      "sha256": "8454e7a70ef214f14f5de2f65c4a28c39c1f1cdc4f393dc57fdc7dcd0b317bdc"
+    },
+    "airplay-audio": {
+      "source": "airplayaudio",
+      "sha256": "ff2a1289bfb147d43f7fb6c19f7e0d52d4022880ba978e98ce98dd251fb421f1"
+    },
+    "back": {
+      "source": "chevron.backward",
+      "sha256": "d3207b0cb5532ce0f638523dfe5780a305d3dde44b18b55ef09e625f1fc33be6"
+    },
+    "check": {
+      "source": "checkmark",
+      "sha256": "524631bac308f7927f00585c6bb5f14e70954eb0d702f69df4aa0d63b0f4ccc4"
+    },
+    "dock-hide": {
+      "source": "dock.arrow.down.rectangle",
+      "sha256": "1cca2da38de4f69cbff1f74dc74fdc542e176aff660f2aaca87a2d812d9d5593"
+    },
+    "laptop": {
+      "source": "laptopcomputer",
+      "sha256": "0ef505d15710d775925053206c2b8a5da0864264937a8e3a3e05e2889b7a717b"
+    },
+    "light-max": {
+      "source": "light.max",
+      "sha256": "5f0b71425b2752d142e9b03b58ded112e9d95a36855fd281af4b606cb778557b"
+    },
+    "light-min": {
+      "source": "light.min",
+      "sha256": "87e21f8d0a68a0813f51b3fb366e6c4926873d411e7595a4b852fe1a055aaf7c"
+    },
+    "music": {
+      "source": "music.quarternote.3",
+      "sha256": "1eca21336a6e64e8202d6ba48a1a8af91fb08cf2d1357d57bde982d7c4274c23"
+    },
+    "night": {
+      "source": "sun.max",
+      "sha256": "ec87e660cd2e5a3f8b8edc613cf8b63820ab396e59034c9fa9bec496f2d65fc8"
+    },
+    "reduce-interruptions": {
+      "source": "apple.intelligence",
+      "sha256": "72ce128af91d481f0b77efab26b8de43d6009c5d51c8f0153991a2346c81fda3"
+    },
+    "sound-max": {
+      "source": "speaker.wave.3.fill",
+      "sha256": "40cded38d2bd2e8e66d3f310b9213096c1670285df0aa2fa432aa0ffe6440083"
+    },
+    "sound-min": {
+      "source": "speaker.fill",
+      "sha256": "a32984b9788a301657e8a81782e4505102db6ed05123ecb8bfd911c5a42e5d93"
+    },
+    "speaker": {
+      "source": "hifispeaker.fill",
+      "sha256": "0ab5f2dd63d0d94315df3581200c3e841800a8576ddceefd77f04dbb3c2546a7"
+    },
+    "stage": {
+      "source": "rectangle.3.group",
+      "sha256": "369ca5993d2777ca9b1ae59e1440c194e6420d7e842cd7fcc7cb10884911d923"
+    },
+    "true-tone": {
+      "source": "sun.max.fill",
+      "sha256": "1831b3164b2065b51a9ae418bad78317b0de2927f91261f22d9570522c14db1b"
+    },
+    "bluetooth": {
+      "source": "NSBluetoothTemplate",
+      "sha256": "abeef8f349dae32b0be8937112bee89c24690427a8d4c328725ec72a1c0d7778"
+    },
+    "settings": {
+      "source": "gearshape.fill",
+      "sha256": "36fbbed903c3dd7e8658c7020aef57f5087365c8b07987de279b91b082f4db28"
+    },
+    "notifications": {
+      "source": "bell.fill",
+      "sha256": "f4f482249d0f74b4c90578017e57289062404e0050cb0b4249693332e55b6fa3"
+    },
+    "desktop": {
+      "source": "desktopcomputer",
+      "sha256": "6a49acb0649448216a3bdf91592c19631fc5da44d2b234087962f52fdc549a66"
+    },
+    "input": {
+      "source": "keyboard",
+      "sha256": "9a9693f46ab526b1aff8c1ecac351643b85088a8d736c7c1c6312ed0d3accc21"
+    },
+    "mute": {
+      "source": "speaker.slash.fill",
+      "sha256": "2ba7b52fbe2cdf4c6d9927e6d65c68c30fb97d41654fc93dc9cab1f24d1c1b65"
+    },
+    "all-controls": {
+      "source": "square.grid.2x2.fill",
+      "sha256": "ad7cd0bf8ab61a9e65a91c64168a5175a71bda6c18ed7b2320882d078250e0d2"
+    },
+    "utilities": {
+      "source": "wrench.and.screwdriver.fill",
+      "sha256": "af117045865d15b3bfd597c3b1ca2dceb1eb31bca8034572bc93a908a8227b0e"
+    },
+    "battery-full": {
+      "source": "battery.100percent",
+      "sha256": "30f68724cda865bac52ba2d9207dc4d825de6c0d3e7a9f3ac3dde07fe9e12df0"
+    },
+    "energyMode": {
+      "source": "leaf",
+      "sha256": "606d67e285d70e7017d3c185ebef0e1feb76805c99e916cbb3da3f4a26969e07"
+    },
+    "battery-level-0": {
+      "source": "battery.0percent",
+      "sha256": "5ba0e49bd7842db6ddbd10fd3796d2f4d1c5adc3eecd3b9e51d2cb8fc08b968b"
+    },
+    "battery-level-25": {
+      "source": "battery.25percent",
+      "sha256": "1eccf0d01bc94f105e42ae0451532ee72d9401abe82cf6bdfdfb6f9630bf0a21"
+    },
+    "battery-level-50": {
+      "source": "battery.50percent",
+      "sha256": "34a35a3e8ff41c860437e76fa64b09f043c7493584f5b4a0932fbe5c2283adb0"
+    },
+    "battery-level-75": {
+      "source": "battery.75percent",
+      "sha256": "e74b521cfae9896bd3602870bc9beb2adafe52a43220cbebfa309bb8bb2608da"
+    },
+    "battery-level-100": {
+      "source": "battery.100percent",
+      "sha256": "57db92be8d0528022b6e71e4a76816716ebdb9e2bbec6c5427f6f943b2584807"
+    }
+  },
+  "galleryIntroduction": {
+    "source": "System/Library/CoreServices/ControlCenter.app/Contents/Resources/BentoGalleryIntroduction.mov",
+    "sourceArchive": "artifacts/macos-static/26B131/control-notifications-widgets.tar.gz",
+    "originalSha256": "0a4b12e70e05302d611258d3e44cfcf1ff10a3af8e526a9e41dbc6378431b877",
+    "convertedFile": "control-gallery-intro.gif",
+    "conversion": "12 fps, 220 px width; native AppKit animation",
+    "sha256": "9aa28ca220ce04dc30ec5b5946f8ec55450ca86519d85729f99eb9463815b57f"
+  }
+}

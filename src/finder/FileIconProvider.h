@@ -2,9 +2,14 @@
 
 #include <QQuickImageProvider>
 
-// Bridges QML Image to the native Windows/Qt file icon provider.
-// Folder icons are handled by the bundled visual theme; this provider is used
-// for regular files so DLL/LOG/XML/etc. match Explorer's associations.
+class FinderGlyphProvider final : public QQuickImageProvider
+{
+public:
+    FinderGlyphProvider();
+    QImage requestImage(const QString &id, QSize *size, const QSize &requestedSize) override;
+};
+
+// Uses Windows Shell associations for files with Windows-specific types.
 class FileIconProvider final : public QQuickImageProvider
 {
 public:

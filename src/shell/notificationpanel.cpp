@@ -207,15 +207,23 @@ QRectF NotificationPanel::contentRect() const {
 }
 
 QRectF NotificationPanel::editButton() const {
-    return QRectF(100, height() - 42, width() - 200, 29);
+    QFont face = font();
+    face.setPixelSize(13);
+    const QFontMetricsF metrics(face);
+    const qreal buttonWidth = qMin(qMax(0, width() - 32),
+        qCeil(metrics.horizontalAdvance(QStringLiteral("编辑小组件"))) + 32);
+    return QRectF((width() - buttonWidth) / 2, height() - 42, buttonWidth, 29);
 }
 
 QRectF NotificationPanel::collapseButton(const QRectF &header) const {
-    return QRectF(width() - 114, header.y(), 94, 25);
+    QFont face = font();
+    face.setPixelSize(13);
+    const qreal width = QFontMetricsF(face).horizontalAdvance(QStringLiteral("更少内容")) + 24;
+    return QRectF(header.right() - width, header.top(), width, header.height());
 }
 
 QRectF NotificationPanel::dismissButton(const QRectF &notice) const {
-    return QRectF(notice.right() - 25, notice.bottom() - 23, 19, 19);
+    return QRectF(notice.left() - 5, notice.top() - 5, 19, 19);
 }
 
 void NotificationPanel::updateRows() {
@@ -310,22 +318,21 @@ void NotificationPanel::updateRows() {
         y += rowHeight + 16;
     }
     m_contentHeight = qRound(y);
-    m_scroll = qBound(0, m_scroll, qMax(0, m_contentHeight - height() + 72));
+    m_scroll = qBound(0, m_scroll, qMax(0, m_contentHeight - qFloor(contentRect().bottom())));
 }
 
 void NotificationPanel::updateHitsAndGlass() {
     const QString focused = m_keyboard >= 0 && m_keyboard < m_hits.size()
         ? m_hits[m_keyboard].id : QString{};
     m_hits.clear();
-    addHit(QRectF(width() - 130, 12, 82, 26), "clearNotifications", QStringLiteral("清除所有通知"),
-           [this] { m_store->clearAll(); });
-    addHit(QRectF(width() - 43, 11, 30, 30), "closeSidebar", QStringLiteral("关闭通知中心"),
-           [this] { hide(); });
+    if (!m_notices.isEmpty())
+        addHit(clearButton(), "clearNotifications", QStringLiteral("清除所有通知"),
+               [this] { m_store->clearAll(); });
 
     const QRectF viewport = contentRect();
     setGlassClipRect(viewport);
     int shapeCount = 0;
-    const auto shape = [&](const QRectF &r, float radius = 24.f) {
+    const auto shape = [&](const QRectF &r, float radius = 24.f, bool continuous = false) {
         if (!r.intersects(viewport))
             return;
         if (shapeCount == m_shapes.size())
@@ -333,6 +340,7 @@ void NotificationPanel::updateHitsAndGlass() {
         const int index = m_shapes[shapeCount++];
         setGlassObjectGeometry(index, r.topLeft(), r.size());
         setGlassObjectCornerRadius(index, radius);
+        setGlassObjectContinuousCorners(index, continuous);
         setGlassObjectVisible(index, true);
     };
 
@@ -351,7 +359,8 @@ void NotificationPanel::updateHitsAndGlass() {
             break;
         }
         case RowType::Notice: {
-            shape(r);
+            // 26B131 NotificationBackgroundModifier uses a 20-point continuous rectangle.
+            shape(r, 20.f, true);
             const auto &notice = m_notices[row.index];
             if (!row.interactive)
                 break;
@@ -412,11 +421,21 @@ void NotificationPanel::updateHitsAndGlass() {
     }
 }
 
+QRectF NotificationPanel::clearButton() const {
+    const qreal size = 22;
+    return QRectF(width() - 16 - size, (contentRect().top() - size) / 2, size, size);
+}
+
 void NotificationPanel::paintOverlay(QPainter &p) {
     p.setRenderHints(QPainter::Antialiasing | QPainter::SmoothPixmapTransform);
     label(p, QRectF(16, 9, width() - 36, 34), QStringLiteral("通知中心"), 18, true);
-    button(p, QRectF(width() - 130, 12, 82, 26), QStringLiteral("全部清除"));
-    glyph(p, QRectF(width() - 41, 13, 27, 27), "close");
+    if (!m_notices.isEmpty()) {
+        const QRectF clear = clearButton();
+        p.setPen(Qt::NoPen);
+        p.setBrush(QColor(127, 127, 127, 75));
+        p.drawEllipse(clear);
+        glyph(p, clear.adjusted(4, 4, -4, -4), "close");
+    }
     const QRectF viewport = contentRect();
     p.save();
     p.setClipRect(viewport);
@@ -428,24 +447,36 @@ void NotificationPanel::paintOverlay(QPainter &p) {
         p.setOpacity(row.contentOpacity);
         switch (row.type) {
         case RowType::Empty:
-            label(p, r, QStringLiteral("暂无通知"), 17, false, mutedInk(), Qt::AlignCenter);
+            label(p, r, QStringLiteral("没有最近的通知"), 17, false, mutedInk(), Qt::AlignCenter);
             break;
         case RowType::GroupHeader:
             label(p, r, m_notices[row.index].app, 16, true);
-            button(p, collapseButton(r), QStringLiteral("较少内容"));
+            button(p, collapseButton(r), QStringLiteral("更少内容"));
             break;
         case RowType::Notice: {
             const auto &notice = m_notices[row.index];
             p.drawImage(QRectF(r.x() + 13, r.center().y() - 16, 32, 32), notice.icon);
-            const QRectF titleRect(r.x() + 57, r.y() + 10, qMax(0., r.width() - 123), 19);
+            const QDate date = notice.time.toLocalTime().date();
+            const QDate today = QDate::currentDate();
+            const auto localTime = notice.time.toLocalTime();
+            const QString time = date == today ? localTime.toString("H:mm")
+                : date == today.addDays(-1) ? QStringLiteral("昨天 ") + localTime.toString("H:mm")
+                : localTime.toString(QStringLiteral("M月d日 H:mm"));
+            QFont timeFont = font();
+            timeFont.setPixelSize(11);
+            timeFont.setWeight(QFont::Normal);
+            const qreal right = r.right() - 16;
+            const qreal timeWidth = QFontMetricsF(timeFont).horizontalAdvance(time);
+            const qreal left = r.left() + 57;
+            const QRectF titleRect(left, r.top() + 8, qMax(0., right - left - timeWidth - 8), 19);
             QFont titleFont = font();
             titleFont.setPixelSize(13);
             titleFont.setWeight(QFont::DemiBold);
             const QString title = m_privateMode || notice.title.isEmpty() ? notice.app : notice.title;
             label(p, titleRect, QFontMetrics(titleFont).elidedText(title, Qt::ElideRight, qFloor(titleRect.width())),
                   13, true);
-            label(p, QRectF(r.right() - 63, r.y() + 10, 50, 19), notice.time.toString("HH:mm"),
-                  11, false, mutedInk(), Qt::AlignRight | Qt::AlignVCenter);
+            label(p, QRectF(right - timeWidth, titleRect.top(), timeWidth, titleRect.height()),
+                  time, 11, false, mutedInk(), Qt::AlignRight | Qt::AlignVCenter);
             const QString text = m_privateMode ? QStringLiteral("通知内容已隐藏") : notice.body;
             const QRectF bodyRect(r.x() + 57, r.y() + 29, r.width() - 73, r.height() - 39);
             label(p, bodyRect, text, 13, false, {}, Qt::AlignLeft | Qt::AlignTop
@@ -460,8 +491,13 @@ void NotificationPanel::paintOverlay(QPainter &p) {
                     return index >= 0 && index < m_hits.size()
                         && (m_hits[index].id == noticeHit || m_hits[index].id == dismissHit);
                 };
-                if (isOnNotice(m_hover) || isOnNotice(m_keyboard))
-                    glyph(p, dismissButton(r), "close", mutedInk());
+                if (isOnNotice(m_hover) || isOnNotice(m_keyboard)) {
+                    const auto dismiss = dismissButton(r);
+                    p.setPen(Qt::NoPen);
+                    p.setBrush(darkModeEnabled() ? QColor(65, 65, 67) : QColor(232, 232, 235));
+                    p.drawEllipse(dismiss);
+                    glyph(p, dismiss.adjusted(4, 4, -4, -4), "close");
+                }
             }
             break;
         }
@@ -486,7 +522,7 @@ void NotificationPanel::paintOverlay(QPainter &p) {
 
 void NotificationPanel::wheelEvent(QWheelEvent *e) {
     m_scroll = qBound(0, m_scroll - e->angleDelta().y() / 2,
-                      qMax(0, m_contentHeight - height() + 72));
+                      qMax(0, m_contentHeight - qFloor(contentRect().bottom())));
     updateHitsAndGlass();
     update();
     e->accept();

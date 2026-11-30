@@ -580,7 +580,10 @@ bool NativeShell::updateAcrylic(bool enabled)
         m_glassWindow->setWindowFlags(Qt::Tool | Qt::FramelessWindowHint | Qt::WindowDoesNotAcceptFocus
                                      | Qt::WindowTransparentForInput | Qt::NoDropShadowWindowHint);
     }
-    const int radius = m_window->visibility() == QWindow::Maximized ? 0 : m_window->property("windowCornerRadius").toInt();
+    const auto visibility = m_window->visibility();
+    const bool fullScreen = visibility == QWindow::FullScreen;
+    const int radius = fullScreen || visibility == QWindow::Maximized
+        ? 0 : m_window->property("windowCornerRadius").toInt();
     const auto backdropWidth = m_window->property("sidebarBackdropWidth");
     const int sidebarWidth = backdropWidth.isValid() ? backdropWidth.toInt()
                                                       : m_window->property("sidebarWidth").toInt();
@@ -588,7 +591,10 @@ bool NativeShell::updateAcrylic(bool enabled)
     // Keep Acrylic clear of the rounded cutouts. The QML tint fades to opaque
     // at the top/bottom ends, so the material has no visible rectangular seam.
     const QRect area(m_window->x(), m_window->y() + radius, sidebarWidth, qMax(1, m_window->height() - 2 * radius));
-    m_glassWindow->fit(area, ShellAppearance::number("finder.sidebar.glassRadius"), m_window->winId());
+    // AppKit uses abuttedSidebar with zero intrinsic radius for ordinary and
+    // full-screen sidebars (26B131, wrapView / _glassVariant).
+    const qreal glassRadius = fullScreen ? 0 : ShellAppearance::number("finder.sidebar.glassRadius");
+    m_glassWindow->fit(area, glassRadius, m_window->winId());
     if (!m_glassWindow->isVisible()) m_glassWindow->show();
     const HWND owner = reinterpret_cast<HWND>(m_window->winId());
     const HWND acrylic = reinterpret_cast<HWND>(m_glassWindow->winId());
@@ -633,7 +639,8 @@ void NativeShell::applyBackdrop()
     GetWindowRect(hwnd, &bounds);
     const QSize cornerSize(bounds.right - bounds.left, bounds.bottom - bounds.top);
     const int logicalRadius = m_window->property("windowCornerRadius").toInt();
-    const int radius = IsZoomed(hwnd) ? 0 : qRound(logicalRadius * m_window->devicePixelRatio());
+    const int radius = IsZoomed(hwnd) || m_window->visibility() == QWindow::FullScreen
+        ? 0 : qRound(logicalRadius * m_window->devicePixelRatio());
     if (m_cornerSize != cornerSize || m_cornerRadius != radius) {
         QPainterPath shape;
         shape.addRoundedRect(QRectF(QPointF(), m_window->size()), radius ? logicalRadius : 0, radius ? logicalRadius : 0);

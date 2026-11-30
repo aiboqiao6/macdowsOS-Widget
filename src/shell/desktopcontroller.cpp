@@ -411,6 +411,11 @@ void DesktopController::dispatch(const QString &action) {
         }
         if (!m_control)
             m_control = new ControlCenter(m_system, callback, m_bar);
+        if (m_control->isVisible() && !m_control->isDismissing() && id == "control" &&
+            (!m_control->detail().isEmpty() || m_control->isEditing())) {
+            m_control->back();
+            return;
+        }
         if (m_control->isVisible() && !m_control->isDismissing() &&
             (id == "control" || m_control->detail() == id)) {
             m_control->dismiss();

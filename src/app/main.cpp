@@ -1,3 +1,4 @@
+#include "platform/startupregistration.h"
 #include "ui/macdialog.h"
 #include "widgets/desktopwidget.h"
 #include "ui/firstrunwizard.h"
@@ -139,6 +140,9 @@ int main(int argc, char* argv[])
     const QString configPath = QDir(QStandardPaths::writableLocation(
         QStandardPaths::AppConfigLocation)).filePath(QStringLiteral("widgets.json"));
     const bool firstRun = !QFileInfo::exists(configPath);
+    QString startupMigrationError;
+    if (!StartupRegistration::migrateLegacy(QCoreApplication::applicationFilePath(), &startupMigrationError))
+        qWarning().noquote() << startupMigrationError;
     if (firstRun) {
         FirstRunWizard wizard;
         if (!wizard.run()) {

@@ -1,4 +1,5 @@
 #pragma once
+#include "platform/startupregistration.h"
 
 #include <QDir>
 #include <QFile>
@@ -40,11 +41,7 @@ public:
                 migrated = m_root.value(QStringLiteral("scale")).toDouble(1.0);
 #ifdef Q_OS_WIN
             if (it.key() == QStringLiteral("startup/enabled")) {
-                QSettings runKey(QStringLiteral("HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Run"),
-                                 QSettings::NativeFormat);
-                migrated = runKey.contains(QStringLiteral("macdowsOS Desktop"))
-                           || runKey.contains(QStringLiteral("macdowsOS Widget"))
-                           || runKey.contains(QStringLiteral("macdowsOSBattery"));
+                migrated = StartupRegistration::enabled();
             }
 #endif
             m_migrations.insert(it.key(), migrated);

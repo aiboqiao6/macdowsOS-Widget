@@ -52,7 +52,7 @@ void WidgetGlass::fit(const QRect &bounds, qreal radius, WId target)
         setBackgroundImage(fallback(area, devicePixelRatioF() * renderScale()));
     }
     setGlassObjectGeometry(m_object, {}, QSizeF(bounds.size()));
-    setGlassObjectCornerRadius(m_object, float(radius));
+    setGlassObjectCornerRadius(m_object, float(radius), true);
     if (isVisible()) refresh();
 }
 

@@ -42,6 +42,7 @@ FinderHost::FinderHost(QObject *parent) : QObject(parent),
     m_engine->rootContext()->setContextProperty(QStringLiteral("WindowManager"), m_windows);
     m_engine->rootContext()->setContextProperty(QStringLiteral("WindowsIntegration"), WindowsIntegration::instance());
     m_engine->addImageProvider(QStringLiteral("file-icons"), new FileIconProvider);
+    m_engine->addImageProvider(QStringLiteral("finder-glyphs"), new FinderGlyphProvider);
 }
 FinderHost::~FinderHost() {
     delete m_menu;

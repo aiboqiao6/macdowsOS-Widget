@@ -29,7 +29,7 @@
     <ConfigurationType>Application</ConfigurationType>
     <PlatformToolset>v143</PlatformToolset>
     <UseDebugLibraries>false</UseDebugLibraries>
-    <WholeProgramOptimization>true</WholeProgramOptimization>
+    <WholeProgramOptimization>false</WholeProgramOptimization>
     <CharacterSet>Unicode</CharacterSet>
   </PropertyGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.props" />
@@ -81,6 +81,9 @@
       <PreprocessorDefinitions>NOMINMAX;QT_NETWORK_LIB;QT_OPENGL_LIB;QT_OPENGLWIDGETS_LIB;%(PreprocessorDefinitions)</PreprocessorDefinitions>
     </ClCompile>
     <Link>
+      <EnableUAC>true</EnableUAC>
+      <UACExecutionLevel>RequireAdministrator</UACExecutionLevel>
+      <UACUIAccess>false</UACUIAccess>
       <SubSystem>Windows</SubSystem>
       <GenerateDebugInformation>true</GenerateDebugInformation>
       <AdditionalDependencies>$(QtInstallDir)\lib\Qt6Networkd.lib;$(QtInstallDir)\lib\Qt6OpenGLWidgetsd.lib;$(QtInstallDir)\lib\Qt6OpenGLd.lib;$(QtInstallDir)\lib\Qt6Quickd.lib;$(QtInstallDir)\lib\Qt6Qmld.lib;$(QtInstallDir)\lib\Qt6QuickControls2d.lib;Bthprops.lib;Ole32.lib;OleAut32.lib;Propsys.lib;windowsapp.lib;shell32.lib;shlwapi.lib;uuid.lib;dwmapi.lib;%(AdditionalDependencies)</AdditionalDependencies>
@@ -101,11 +104,14 @@ if exist "$(QtToolsPath)\windeployqt.exe" "$(QtToolsPath)\windeployqt.exe" --qml
       <AdditionalOptions>/utf-8 %(AdditionalOptions)</AdditionalOptions>
       <FunctionLevelLinking>true</FunctionLevelLinking>
       <IntrinsicFunctions>true</IntrinsicFunctions>
-      <DebugInformationFormat>ProgramDatabase</DebugInformationFormat>
+      <DebugInformationFormat>OldStyle</DebugInformationFormat>
       <AdditionalIncludeDirectories>$(ProjectDir)src;$(ProjectDir)third_party\WebView2\include;$(QtInstallDir)\include\QtNetwork;$(QtInstallDir)\include\QtOpenGLWidgets;$(QtInstallDir)\include\QtOpenGL;$(QtInstallDir)\include\QtQuick;$(QtInstallDir)\include\QtQml;$(QtInstallDir)\include\QtQmlIntegration;$(QtInstallDir)\include\QtQuickControls2;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
       <PreprocessorDefinitions>NOMINMAX;QT_NETWORK_LIB;QT_OPENGL_LIB;QT_OPENGLWIDGETS_LIB;%(PreprocessorDefinitions)</PreprocessorDefinitions>
     </ClCompile>
     <Link>
+      <EnableUAC>true</EnableUAC>
+      <UACExecutionLevel>RequireAdministrator</UACExecutionLevel>
+      <UACUIAccess>false</UACUIAccess>
       <SubSystem>Windows</SubSystem>
       <GenerateDebugInformation>true</GenerateDebugInformation>
       <EnableCOMDATFolding>true</EnableCOMDATFolding>
@@ -149,6 +155,8 @@ if exist "$(QtToolsPath)\windeployqt.exe" "$(QtToolsPath)\windeployqt.exe" --qml
     <ClCompile Include="src/ui/weathercitydialog.cpp" />
     <ClInclude Include="src/ui/weathercitydialog.h" />
     <ClCompile Include="src/platform/powerdevices.cpp" />
+    <ClCompile Include="src/platform/startupregistration.cpp" />
+    <ClInclude Include="src/platform/startupregistration.h" />
     <ClInclude Include="src/platform/powerdevices.h" />
     <ClCompile Include="src/widgets/desktopwidget_power.cpp" />
     <ClCompile Include="src/app/fontsettings.cpp" />
@@ -246,6 +254,10 @@ if exist "$(QtToolsPath)\windeployqt.exe" "$(QtToolsPath)\windeployqt.exe" --qml
   </ItemGroup>
   <ItemGroup>
     <ClCompile Include="src/shell/controlcenter.cpp" />
+    <ClCompile Include="src/shell/controlgallery.cpp" />
+    <ClInclude Include="src/shell/controlgallery.h" />
+    <ClInclude Include="src/shell/controllayout.h" />
+    <ClInclude Include="src/shell/controlmotion.h" />
     <ClInclude Include="src/shell/controlcenter.h" />
     <ClCompile Include="src/shell/dockfolderstack.cpp" />
     <ClInclude Include="src/shell/dockfolderstack.h" />

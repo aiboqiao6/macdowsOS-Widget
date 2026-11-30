@@ -19,6 +19,7 @@ class ShellSurface : public LiquidGlassWidget {
     virtual void dismiss() { hide(); }
     virtual bool containsPopupPress(const QPoint &point) const { return geometry().contains(point); }
     virtual bool isOutsidePressExempt(const QPoint &) const { return false; }
+    virtual bool hasPopupFocus() const { return isActiveWindow(); }
     friend class WidgetRegression;
     struct Hit {
         QRectF rect;
@@ -36,6 +37,7 @@ class ShellSurface : public LiquidGlassWidget {
     void label(QPainter &p, const QRectF &rect, const QString &text, int pixels = 14,
                bool bold = false, const QColor &color = {},
                int flags = Qt::AlignLeft | Qt::AlignVCenter) const;
+    bool drawReferenceIcon(QPainter &, const QRectF &, const QString &, const QColor &) const;
     void glyph(QPainter &p, const QRectF &rect, const QString &id, const QColor &color = {}) const;
     void batteryGlyph(QPainter &p, const QRectF &rect, int level, const QColor &color = {}) const;
     void button(QPainter &p, const QRectF &rect, const QString &title, bool selected = false);

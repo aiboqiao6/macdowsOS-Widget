@@ -64,8 +64,9 @@ Window {
     property bool locationBarVisible: false
     property int lastGrouping: 1
     readonly property real minimumBrowserWidth: FinderAppearance.metric("finder.columns.width")
-    readonly property bool previewVisible: previewRequested && !nav.trash
+    readonly property bool canShowPreview: !nav.trash && files.viewMode !== 3
         && content.width >= FinderAppearance.metric("finder.preview.minimumWidth") + minimumBrowserWidth
+    readonly property bool previewVisible: previewRequested && canShowPreview
     readonly property string currentIcon: {
         if (nav.trash) return "trash"
         var entries = FileLocations.sidebarLocations()
@@ -447,6 +448,9 @@ Window {
                 separator, action("搜索", "search", "⌘F")]
         }
         if (name === "view") {
+            var grouping = [
+                action("种类", "group:1", "", true, filteredModel.grouping === 1),
+                action("修改日期", "group:2", "", true, filteredModel.grouping === 2)]
             var sorting = [
                 action("名称", "sort:" + FolderListModel.Name, "", true, folderModel.sortField === FolderListModel.Name),
                 action("种类", "sort:" + FolderListModel.Type, "", true, folderModel.sortField === FolderListModel.Type),
@@ -458,15 +462,13 @@ Window {
                 action("分栏视图", "view:2", "⌘3", editableFolder, files.viewMode === 2),
                 action("画廊视图", "view:3", "⌘4", true, files.viewMode === 3), separator,
                 action("使用群组", "toggleGrouping", "⌃⌘0", files.viewMode < 2, filteredModel.grouping !== 0),
-                submenu("排序方式", sorting),
-                submenu("整理方式", [action("种类", "group:1", "", true, filteredModel.grouping === 1),
-                    action("修改日期", "group:2", "", true, filteredModel.grouping === 2)],
-                    files.viewMode < 2 && filteredModel.grouping !== 0), separator,
+                submenu("整理方式", grouping, files.viewMode < 2 && filteredModel.grouping !== 0),
+                submenu("排序方式", sorting), separator,
                 action(tabsVisible ? "隐藏标签页栏" : "显示标签页栏", "tabBar", "⇧⌘T", tabs.length === 1),
                 action(tabOverviewOpen ? "退出标签页总览" : "显示所有标签页",
                     "tabOverview", "⇧⌘\\", tabOverviewOpen || canShowTabOverview), separator,
                 action(sidebarShown ? "隐藏边栏" : "显示边栏", "sidebar", "⌃⌘S", toolbarVisible),
-                action(previewRequested ? "隐藏预览" : "显示预览", "preview", "⇧⌘P"), separator,
+                action(previewVisible ? "隐藏预览" : "显示预览", "preview", "⇧⌘P", canShowPreview), separator,
                 action(toolbarVisible ? "隐藏工具栏" : "显示工具栏", "toolbar", "⌥⌘T", canToggleToolbar),
                 action(locationBarVisible ? "隐藏路径栏" : "显示路径栏", "locationBar", "⌥⌘P"),
                 action(statusBarVisible ? "隐藏状态栏" : "显示状态栏", "status", "⌘/"), separator,
@@ -627,7 +629,7 @@ Window {
         case "info": if (files.selectedCount === 1) fileInfo.showFile(files.selectedPath); break
         case "rename": if (files.selectedCount === 1) renameDialog.beginRename(files.selectedPath, files.selectedName); break
         case "trash": if (files.selectedCount) shell.queueFileCommand("delete", files.selectedPaths()); break
-        case "preview": previewRequested = !previewRequested; break
+        case "preview": if (canShowPreview) previewRequested = !previewRequested; break
         case "openAlternate": {
             var folders = files.selectedFolderPaths.slice()
             var openHere = !toolbarVisible
@@ -800,7 +802,7 @@ Window {
         onActivated: window.performFinderCommand("parentInWindow")
     }
     Shortcut { sequence: "Ctrl+4"; onActivated: files.viewMode = 3 }
-    Shortcut { sequence: "Ctrl+Shift+P"; onActivated: window.previewRequested = !window.previewRequested }
+    Shortcut { sequence: "Ctrl+Shift+P"; enabled: window.canShowPreview; onActivated: window.performFinderCommand("preview") }
     readonly property bool canQuickLook: files.selectedCount === 1 && !files.selectedIsDir
     function showQuickLook() {
         if (canQuickLook)
@@ -830,7 +832,7 @@ Window {
         id: windowMask
         width: frame.width
         height: frame.height
-        radius: window.visibility === Window.Maximized ? 0 : shellTheme.cornerRadius
+        radius: window.visibility === Window.Maximized || window.visibility === Window.FullScreen ? 0 : shellTheme.cornerRadius
         layer.enabled: true
         visible: false
         color: "white"
@@ -853,12 +855,12 @@ Window {
             height: parent.height
             color: shell.backdropAvailable ? shellTheme.sidebarGlass : shellTheme.sidebar
             gradient: Gradient {
-                GradientStop { position: 0; color: shell.backdropAvailable && window.visibility === Window.Maximized ? shellTheme.sidebarGlass : shellTheme.sidebar }
-                GradientStop { position: window.visibility === Window.Maximized ? 0 : shellTheme.cornerRadius / sidebarPanel.height; color: shell.backdropAvailable ? (window.visibility === Window.Maximized ? shellTheme.sidebarGlass : shellTheme.sidebar) : shellTheme.sidebar }
-                GradientStop { position: (shellTheme.cornerRadius + FinderAppearance.metric("finder.sidebar.gradientExtent")) / sidebarPanel.height; color: shell.backdropAvailable ? shellTheme.sidebarGlass : shellTheme.sidebar }
-                GradientStop { position: 1 - (shellTheme.cornerRadius + FinderAppearance.metric("finder.sidebar.gradientExtent")) / sidebarPanel.height; color: shell.backdropAvailable ? shellTheme.sidebarGlass : shellTheme.sidebar }
-                GradientStop { position: window.visibility === Window.Maximized ? 1 : 1 - shellTheme.cornerRadius / sidebarPanel.height; color: shell.backdropAvailable ? (window.visibility === Window.Maximized ? shellTheme.sidebarGlass : shellTheme.sidebar) : shellTheme.sidebar }
-                GradientStop { position: 1; color: shell.backdropAvailable && window.visibility === Window.Maximized ? shellTheme.sidebarGlass : shellTheme.sidebar }
+                GradientStop { position: 0; color: shell.backdropAvailable && windowMask.radius === 0 ? shellTheme.sidebarGlass : shellTheme.sidebar }
+                GradientStop { position: windowMask.radius === 0 ? 0 : windowMask.radius / sidebarPanel.height; color: shell.backdropAvailable ? (windowMask.radius === 0 ? shellTheme.sidebarGlass : shellTheme.sidebar) : shellTheme.sidebar }
+                GradientStop { position: (windowMask.radius + FinderAppearance.metric("finder.sidebar.gradientExtent")) / sidebarPanel.height; color: shell.backdropAvailable ? shellTheme.sidebarGlass : shellTheme.sidebar }
+                GradientStop { position: 1 - (windowMask.radius + FinderAppearance.metric("finder.sidebar.gradientExtent")) / sidebarPanel.height; color: shell.backdropAvailable ? shellTheme.sidebarGlass : shellTheme.sidebar }
+                GradientStop { position: windowMask.radius === 0 ? 1 : 1 - windowMask.radius / sidebarPanel.height; color: shell.backdropAvailable ? (windowMask.radius === 0 ? shellTheme.sidebarGlass : shellTheme.sidebar) : shellTheme.sidebar }
+                GradientStop { position: 1; color: shell.backdropAvailable && windowMask.radius === 0 ? shellTheme.sidebarGlass : shellTheme.sidebar }
             }
             MouseArea { width: parent.width; height: shellTheme.toolbarHeight; onPressed: window.startSystemMove(); onDoubleClicked: window.visibility === Window.Maximized ? window.showNormal() : window.showMaximized() }
             SidebarList {
@@ -1024,7 +1026,7 @@ Window {
                             FinderMenuItem { text: "为画廊"; visible: !toolbarLayout.showViews; checkable: true; checked: files.viewMode === 3; onTriggered: files.viewMode = 3 }
                             FinderMenuItem { text: "排序方式…"; visible: !toolbarLayout.showSort; onTriggered: sortMenu.popup(optionsButton) }
                             FinderMenuItem { separator: true; visible: !toolbarLayout.showViews || !toolbarLayout.showSort }
-                            FinderMenuItem { text: "显示预览 (Ctrl+Shift+P)"; checkable: true; checked: window.previewRequested; onTriggered: window.previewRequested = !window.previewRequested }
+                            FinderMenuItem { text: "显示预览 (Ctrl+Shift+P)"; enabled: window.canShowPreview; checkable: true; checked: window.previewVisible; onTriggered: window.performFinderCommand("preview") }
                             FinderMenuItem { text: "前往上一级 (Alt+↑)"; onTriggered: nav.goUp() }
                             FinderMenuItem {
                                 text: WindowsIntegration.enabled ? "在新窗口中打开" : "在资源管理器中打开"
@@ -1358,7 +1360,7 @@ Window {
                         Math.min(FinderAppearance.metric("finder.preview.maximumWidth"),
                                  content.width * FinderAppearance.metric("finder.preview.widthRatio")))
                     width: Math.max(0, Math.min(preferredWidth, content.width - window.minimumBrowserWidth))
-                    visible: window.previewVisible && files.viewMode !== 3
+                    visible: window.previewVisible
                     clip: true
                     color: shellTheme.window
                     Rectangle { width: FinderAppearance.metric("finder.separatorWidth"); height: parent.height; color: shellTheme.separator }
@@ -1519,7 +1521,7 @@ Window {
                 previousX = currentX
             }
         }
-        Rectangle { anchors.fill: parent; visible: window.visibility !== Window.Maximized; radius: frame.radius; color: "transparent"; border.color: FinderAppearance.palette["finder.windowBorder"]; border.width: FinderAppearance.metric("finder.stroke") }
+        Rectangle { anchors.fill: parent; visible: frame.radius > 0; radius: frame.radius; color: "transparent"; border.color: FinderAppearance.palette["finder.windowBorder"]; border.width: FinderAppearance.metric("finder.stroke") }
     }
     Connections {
         target: shell

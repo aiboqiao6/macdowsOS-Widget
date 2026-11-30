@@ -31,6 +31,7 @@
         <file alias="chevron-left.png">assets/glyphs/chevron-left.png</file>
         <file alias="chevron-right.png">assets/glyphs/chevron-right.png</file>
         <file alias="chevron-up.png">assets/glyphs/chevron-up.png</file>
+        <file alias="checkmark.png">assets/glyphs/checkmark.png</file>
         <file alias="close.png">assets/glyphs/close.png</file>
         <file alias="columns.png">assets/glyphs/columns.png</file>
         <file alias="computer.png">assets/glyphs/computer.png</file>

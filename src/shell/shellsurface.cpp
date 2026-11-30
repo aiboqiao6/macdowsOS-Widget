@@ -8,6 +8,8 @@
 #include <QMouseEvent>
 #include <QPainter>
 #include <QPainterPath>
+#include <QPixmapCache>
+#include <QSet>
 #include <QScreen>
 #include <QTimer>
 #include <QToolTip>
@@ -80,23 +82,46 @@ void ShellSurface::label(QPainter &p, const QRectF &rect, const QString &text, i
 }
 void ShellSurface::batteryGlyph(QPainter &p, const QRectF &rect, int level,
                                const QColor &color) const {
-    p.save();
-    p.setRenderHint(QPainter::Antialiasing);
-    const QColor fill = color.isValid() ? color : ink();
-    p.setPen(QPen(fill, 1.9, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
-    p.setBrush(Qt::NoBrush);
-    p.translate(rect.center());
-    const qreal scale = qMin(rect.width(), rect.height()) / 24.;
-    p.scale(scale, scale);
-    p.drawRoundedRect(QRectF(-10, -5, 18, 10), 2, 2);
-    p.drawLine(QPointF(10, -2), QPointF(10, 2));
-    if (level > 0 && level <= 100)
-        p.fillRect(QRectF(-7, -2, 12. * level / 100., 4), fill);
-    p.restore();
+    const int bucket = level < 0 ? 0 : qBound(0, (level + 12) / 25 * 25, 100);
+    drawReferenceIcon(p, rect, QStringLiteral("battery-level-%1").arg(bucket), color.isValid() ? color : ink());
+}
+
+bool ShellSurface::drawReferenceIcon(QPainter &p, const QRectF &box, const QString &id, const QColor &ink) const {
+    static const QSet<QString> referenceIcons{"system", "media", "display", "battery-charging",
+                                             "wifi", "search", "control"};
+    static const QSet<QString> nativeSymbols{"energyMode", "battery-level-0", "battery-level-25", "battery-level-50", "battery-level-75", "battery-level-100", "all-controls", "utilities", "battery-full", "settings", "notifications", "desktop", "input", "mute", "bluetooth", "wifi", "focus", "battery-charging", "headphones",
+        "airpods", "keyboard", "mouse", "device-computer", "lock", "close", "nearby",
+        "airplay", "mirror", "stage", "music", "dark", "voice", "screenshot",
+        "sun-min", "sun-max", "keyboard-light", "sound-muted", "sound-low", "sound-high",
+        "media-prev", "media-play", "media-pause", "media-next", "airplay", "airplay-audio", "back", "check", "dock-hide", "laptop", "light-max", "light-min", "music", "night", "reduce-interruptions", "sound-max", "sound-min", "speaker", "stage", "true-tone"};
+    const bool native = nativeSymbols.contains(id);
+    const bool disclosure = id == "chevron-down" || id == "chevron-right" || id == "minus" || id == "plus" || id == "expand";
+    if (!native && !disclosure && !referenceIcons.contains(id))
+        return false;
+    const QString key = QStringLiteral("shell-reference-%1-%2").arg(id, ink.name(QColor::HexArgb));
+    QPixmap glyph;
+    if (!QPixmapCache::find(key, &glyph)) {
+        const QString pattern = disclosure ? QStringLiteral(":/finder-glyphs/%1.png")
+            : native ? QStringLiteral(":/desktop/status/%1.png") : QStringLiteral(":/desktop/bar-%1.png");
+        glyph.load(pattern.arg(id));
+        if (glyph.isNull())
+            return false;
+        QPainter tint(&glyph);
+        tint.setCompositionMode(QPainter::CompositionMode_SourceIn);
+        tint.fillRect(glyph.rect(), ink);
+        tint.end();
+        QPixmapCache::insert(key, glyph);
+    }
+    const QSizeF size = QSizeF(glyph.size()).scaled(box.size(), Qt::KeepAspectRatio);
+    p.drawPixmap(QRectF(box.center() - QPointF(size.width(), size.height()) / 2, size),
+                 glyph, glyph.rect());
+    return true;
 }
 
 void ShellSurface::glyph(QPainter &p, const QRectF &rect, const QString &id,
                          const QColor &color) const {
+    if (drawReferenceIcon(p, rect, id, color.isValid() ? color : ink()))
+        return;
     if (id == "battery") {
         batteryGlyph(p, rect, -1, color);
         return;
@@ -159,6 +184,11 @@ void ShellSurface::glyph(QPainter &p, const QRectF &rect, const QString &id,
         QPainterPath cut;
         cut.addEllipse(QRectF(-2, -12, 17, 17));
         p.drawPath(moon.subtracted(cut));
+    } else if (id == "lock") {
+        p.drawRoundedRect(QRectF(-5, -1, 10, 8), 2, 2);
+        p.drawArc(QRectF(-3, -6, 6, 8), 0, 180 * 16);
+    } else if (id == "check") {
+        p.drawPolyline(QPolygonF{{-6, 0}, {-2, 4}, {6, -5}});
     } else if (id == "close") {
         p.drawLine(QPointF(-5, -5), QPointF(5, 5));
         p.drawLine(QPointF(-5, 5), QPointF(5, -5));
@@ -204,7 +234,21 @@ void ShellSurface::glyph(QPainter &p, const QRectF &rect, const QString &id,
         } else
             for (int i = -2; i <= 2; ++i)
                 p.drawLine(QPointF(i * 4, -(10 - qAbs(i) * 3)), QPointF(i * 4, 10 - qAbs(i) * 3));
-    } else if (id == "keyboard") {
+    } else if (id == "headphones" || id == "airpods") {
+        p.drawArc(QRectF(-9, -9, 18, 18), 0, 180 * 16);
+        for (const int x : {-9, 5})
+            p.drawRoundedRect(QRectF(x, -1, 4, 9), 2, 2);
+    } else if (id == "mouse") {
+        p.drawRoundedRect(QRectF(-5, -10, 10, 20), 5, 5);
+        p.drawLine(QPointF(0, -7), QPointF(0, -3));
+    } else if (id == "device-computer" || id == "keyboard") {
+        if (id == "device-computer") {
+            p.drawRoundedRect(QRectF(-10, -8, 20, 14), 2, 2);
+            p.drawLine(QPointF(0, 6), QPointF(0, 10));
+            p.drawLine(QPointF(-5, 10), QPointF(5, 10));
+            p.restore();
+            return;
+        }
         p.drawRoundedRect(QRectF(-11, -6, 22, 13), 2, 2);
         for (int x = -7; x <= 7; x += 4) {
             p.drawPoint(QPointF(x, -2));
@@ -337,7 +381,7 @@ bool ShellSurface::event(QEvent *e) {
             // Activation arrives asynchronously. A dismissal queued by an older
             // presentation must not close a panel that has since been reopened.
             if (generation == m_presentationGeneration && m_dismissOutside && isVisible() &&
-                !isActiveWindow() && !QApplication::activePopupWidget())
+                !hasPopupFocus() && !QApplication::activePopupWidget())
                 dismiss();
         });
     }

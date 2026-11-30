@@ -58,7 +58,7 @@ Windows 应用和回归程序均通过 Release x64 构建。此次未执行真�
 - 在 `glass_background_sdf_r_lpf` 中，设 SDF 有符号距离为 `d`，`t = clamp(-d × invHeight, 0, 1)`，内外侧各自用 `amount × (1 − sqrt(t × (2 − t)))` 计算偏移。偏移经 `displacement_mat` 变换后的 SDF 梯度应用于背景采样坐标。两次采样各以移动后的距离计算分段模糊权重。有效半径 `r` 为 `blur_radius` 乘以 `blur_alpha0` 减去三个分段权重之和后的结果。当 `r < 2` 时，mip 层级为 `max(0, log2(1 + r/2))`，其余情况为 `log2(r)`。外侧样本按 `refractionOpacity × clamp((d − threshold0) / (threshold1 − threshold0), 0, 1)` 混合到内侧样本，接下来进入表面颜色处理。证据见该 AIR 的 `glass_background_base` 中的 `%73`、`%157` 和 `%215` 基本块。QuartzCore 的静态管线表在 `0x18df5a8b8` 读取渲染描述符中的类型码，`0x46` 至 `0x55` 映射到这组背景着色器的名称，见 `executables/QuartzCore-glass-background-pipeline-table.txt`。Dock 的具体类型码及对应的表面和采样坐标仍待核对。
 - Dock 台面由 `ModernFloorLayer` 持有的玻璃控制器绘制。其构造函数在 `0x1000e9ee0` 获取 Dock 配置，创建 DesignLibrary 提供者，将控制器的根层加入台面。布局在 `0x1000ea4a4` 调用共享材质更新，依次进入 SwiftUICore 的 `updateState`、`resolveMaterial` 和 `resolveLayers`。台面提供一个 `SDFElement`。半径按基础图标尺寸分档，尺寸 ≤31、≤47、≤63、≤127 和 >127 点分别使用 12、15、22、28 和 48 点。台面元素使用连续圆角。Windows 已接入分档半径，按屏幕空间调整后的基础图标尺寸计算，并继续通过 `dock.radius` 支持自定义比例。Windows 共享玻璃场景的 Dock 台面现使用 QuartzCore 等半径连续圆角的距离方程、窄尺寸混合和线性边缘覆盖率。QuartzCore 的几何函数在 `0x18dfc9654` 为等半径轮廓写入 SDF 模式 4，并按半径与各轴可用尺寸计算连续曲线与圆弧的混合。Windows 使用 GLSL 浮点计算，原生 AIR 会在距离计算中将中间值转为 half。Release x64 应用和测试构建通过。按 100% 与 125% 缩放各运行 12 个回归数据项，包括台面圆角覆盖率、半径分档、菜单材质、放大、命中、自动隐藏、三向拖放与普通窗口还原。两档均通过，日志为 `windows-dock-continuous-corners-final-1.log` 和 `windows-dock-continuous-corners-final-1.25.log`。台面源纹理绑定和像素级一致性仍待核实。见 `executables/Dock-floor-material-layout.txt` 和 `executables/QuartzCore-glass-continuous-corners.txt`。
 - Dock 台面布局在 `0x1000ea458` 读取 `DockBar.defaultBackdropGroupName`。该方法构造 `dock-bar` 字符串，布局把它写入共享材质控制器的上下文。控制器的两条背景层配置分支都调用 `setGroupName:`。SDF 背景层分支还从 SwiftUICore 解析的材料层读取 `scale`、`captureOnly` 与 `tracksLuminance`，并将亮度跟踪值传给 `dock_setAllowsFilteredLuma:`。证据见 `executables/Dock-floor-backdrop-group.txt`。实际命中的材质分支、组纹理尺寸和合成器读取范围仍需核对。
-- DesignLibrary 的 `ClearSpec` 在 `0x195ef8f08` 将常量 0.25 写入 `Spec.backdropScale`，该字段的常量分支在 `0x195ee9b68` 直接传递比例。解析器还支持感知和分辨率两条估算分支。Windows 已按 0.25 分配 Dock 液态玻璃的背景与模糊缓冲，模糊核按该缓冲的像素尺度计算，最终窗口仍按原生像素尺寸绘制。证据见 `executables/DesignLibrary-Dock-backdrop-scale.txt`。
+- DesignLibrary 的 `ClearSpec` 在 `0x195ef8f08` 将常量 0.25 写入 `Spec.backdropScale`，该字段的常量分支在 `0x195ee9b68` 直接传递比例。解析器还支持感知和分辨率两条估算分支。Windows Dock 的实时背景采集、首帧及回退背景和模糊缓冲均采用 0.25 倍率。指定背景范围时以采集倍率一次取整，避免小数 DPI 下在采集与缓冲间出现一像素差。切换材质后，返回倍率与当前倍率不同的异步帧会被丢弃并重新采集。最终窗口仍按原生像素尺寸绘制。证据见 `executables/DesignLibrary-Dock-backdrop-scale.txt`。
 - QuartzCore 的 `glass_background_sdf_r_lpf` 沿经矩阵变换的轮廓法线位移背景 UV。内侧和外侧分别按距边缘的距离、强度和高度求位移，再各自计算显式 mip 层级。外侧结果按距离阈值与不透明度混合。公式和 IR 位置见 `executables/QuartzCore-glass-refraction-sampling.txt`。Windows 此前使用单次折射采样和共享高斯模糊，Dock 的实际特性位与纹理边界仍待核实。
 - 补采并校验了 79 个 dyld 小范围静态切片，恢复 `CABackdropLayer` 的方法表和渲染层属性调用。 `_copyRenderLayer:layerFlags:commitFlags:` 于 `0x18dd25338` 将 `scale` 以 float 写入渲染层偏移 `+0x20`，于 `0x18dd253dc` 将 `marginWidth` 写入 `+0x24`，并将 `backdropRect` 写入 `+0x60` 至 `+0x7f`。这些字段开启了从应用属性继续追踪实际取样区域的路径。证据见 `executables/QuartzCore-backdrop-render-layer.txt` 与 `QuartzCore-backdrop-class-cache-slices.json`。
 - Dock 的滤镜构造器调用 `sdfBackdropMargin`，将结果与滤镜配对返回。Dock 取各滤镜所需的最大外扩量并存入 `DLView.margins`，随后通过 `CGRectInset(rect, −margins, −margins)` 扩大矩形。对应分支把扩大的尺寸写入图层 bounds，并按 anchor point 调整 position。已从 Dock 的 Swift 类型和跳表确认，`CABackdropLayer` 与 `CASDFLayer` 使用外扩矩形，SDF 的容器或 portal 源图层使用向内扣回外扩量后的矩形。DesignLibrary 的 getter 已追到 `BackgroundFilter` 的实际计算入口。该函数取阴影、模糊与折射之和、边缘渗色、填充模糊及暗部镜面偏移五项的最大值。已从 Swift 元数据和指令确认各项字段及部分开关，见 `executables/DesignLibrary-sdf-margin-terms.txt`。Windows Dock 液态玻璃已用独立背景矩形采样，四分之一倍率的离屏纹理保留宿主边界外的可用像素，再将台面坐标映射到对应的背景 UV。台面覆盖范围、命中区和最终帧分辨率沿用宿主布局。当前 Windows 外扩量按现有高斯模糊核和线性采样的范围计算，向外扩展至 Dock 所在显示器边缘。macOS 各状态下解析出的外扩量和最终合成裁切仍待确认。见 `executables/Dock-sdf-backdrop-margin.txt` 和 `executables/DesignLibrary-sdf-margin-cache-slices.json`。
@@ -73,13 +73,71 @@ Windows 应用和回归程序均通过 Release x64 构建。此次未执行真�
 
 ### Windows 背景采样与 Dock 折射
 
-通过 DesignLibrary 的 Swift 一致性描述符核对了模糊分支。`V2Condition` 的 witness 调用 `0x195ef4da8`，返回 `0x195ed53f0` 的判定，`V1Condition` 的 `0x195ef4d7c` 对同一结果取反。Dock 的 `Other` 使用同一判定。V2 两个分支将 `Spec.blur + 0x38` 设为常量 1.5，V1 两个分支则用插值，48 至 160 点对应数值 2 至 3。`0x195ee932c` 解析字段并在 `0x195ee9330` 乘二。V2 的 `ClearDiffusionAmount` 另会依环境调整模糊半径或填充，入口为 `0x195efeb9c`。每个版本内的两个子分支按 `Environment.colorScheme` 分流，比较值从共享缓存槽 `0x1e017dd58` 读取。现有归档缺少该绑定与判定使用的运行时环境值。
+通过 DesignLibrary 的 Swift 一致性描述符核对了模糊分支。`V2Condition` 的 witness 调用 `0x195ef4da8`，返回 `0x195ed53f0` 的判定，`V1Condition` 的 `0x195ef4d7c` 对同一结果取反。Dock 的 `Other` 使用同一判定。V2 两个分支将 `Spec.blur + 0x38` 设为常量 1.5，V1 两个分支则用插值，48 至 160 点对应数值 2 至 3。`0x195ee932c` 解析字段并在 `0x195ee9330` 乘二。V2 的 `ClearDiffusionAmount` 另会依环境调整模糊半径或填充，入口为 `0x195efeb9c`。每个版本内的两个子分支按 `Environment.colorScheme` 分流，比较值从共享缓存槽 `0x1e017dd58` 读取。本次通过 lanuse 在 26B131 真机读取该静态槽，解码得到 `0x19140c8c4`。SwiftUICore 的 `__TEXT` 起址为 `0x190404000`，`dyld_info -exports` 把 `ColorScheme.dark` 标记在 `0x010088c4`。由此确认两个版本中深色的内侧参数均为 0.08 和 −0.18，浅色为 0.127 和 −0.42。缓存切片和 SHA-256 保存在 `Dock-material-remote-bindings.json` 和 `Dock-material-theme-slices.json`，未使用截图或录屏。V1/V2 的运行时环境値仍待确认。
 
 折射解析使用 `ClearSpec` 的限值。内侧高度上限 20 点，内侧负位移下限 −60 点。这两个字段分别来自 DesignLibrary 的 `0x195faa4e0` 与 `0x195faa4f0`。Windows 将解析后的参数以设备像素传给着色器，并将最大折射位移计入取样外扩。
 
-Dock 台面使用 `glass_background_sdf_r_lpf` 中内外两次背景取样的球面位移公式。Windows 从台面短边换算 `DockRecipe.Other` 的一组折射参数，使用 −1 至 0 设备像素的外侧混合区间。原版在各状态下的参数分支、分段 mip 模糊、颜色处理与高光仍待核实。Windows 现有高斯模糊与着色参数继续用于这些阶段。
+Dock 台面使用 `glass_background_sdf_r_lpf` 中内外两次背景取样的球面位移公式。Windows 按主题选择 `DockRecipe.Other` 的折射参数，并从台面短边换算，使用 −1 至 0 设备像素的外侧混合区间。原版在各状态下的参数分支、分段 mip 模糊、颜色处理与高光仍待核实。Windows 现有高斯模糊与着色参数继续用于这些阶段。
 
 扩大后的背景矩形在目标窗口之下重建，包含窗口边界外的显示器像素。后台保留已注册玻璃窗口下方的有效像素，界面线程按原生层级叠加玻璃的可见区域。首次运行向导始终实时取样，小组件和添加窗口仍受小组件的实时背景设置控制。
+
+### Dock、Finder、搜索、控制中心、菜单与通知中心的材质参数核对
+
+参考系统为 macOS 27.2.1（26B131，arm64e）。通过 lanuse 读取 Mach-O 绑定和本机 SDK 头文件，再用本地归档核对调用参数。Windows 对照包括液态玻璃宿主、背景来源、表面类型和实际着色参数。本次范围不含小组件，也未进行外观检查。
+
+| 页面 | macOS 静态证据 | Windows 当前实现与差异 |
+| --- | --- | --- |
+| Dock | 台面走 `Configuration.dock`，尺寸为 `medium`，背景分组名为 `dock-bar`。连续圆角依图标尺寸分为 12、15、22、28、48 点。深色内侧折射高度和位移系数为 0.08、−0.18，浅色为 0.127、−0.42，两者共用外侧 0.13、0.42 和混合权重 0.20。背景倍率为 0.25。V2 分支把模糊字段设为 1.5，V1 按 48–160 点插值 2–3，解析器随后乘二。V2 还有依环境变化的扩散处理。 | `DockWindow` 已接入分档圆角、四分之一背景缓冲和双次折射。折射按短边换算，沿用现有高斯模糊和着色，不同运行环境对应的有效半径、分段 mip 参数及高光仍未绑定。归档中的 CoreMaterial 深浅 Dock 文件均为半径 30 和 `blurAtEnd`，饱和度分别为 1.6 和 1.8，浅色亮度额外加 0.08。这是文件配方的值，台面当前调用点走 DesignLibrary。 |
+| Finder／文件管理器 | `FIVisualEffectView.initCommon` 在 `0x1003cee18` 给 `setMaterial:` 传 18，在 `0x1003cee24` 给 `setBlendingMode:` 传 1。真机 AppKit SDK 分别将它们定义为 `ContentBackground` 和 `WithinWindow`。状态栏的 `updateSeamlessBackgroundMaterial` 还读取分隔线样式、标签页组、活动外观、滚动条样式和路径栏可见性，再决定底部阴影和视图是否显示。 | Finder 与文件管理器共用 Finder 宿主。当前 `WidgetGlass` 为侧栏取样 Finder 下方的桌面窗口，普通和全屏状态的默认内在玻璃半径均为 0，QML 再叠加主题色。其背景来源与上述内容区 AppKit 路径不同。工具栏和快速查看按钮使用 QML 渐变与描边。侧栏自身的原生配方、滚动时的材质边界、工具栏与快速查看的绑定仍需分别确认。 |
+| 搜索（Spotlight） | `0x2aded4264` 调用 `_glassBackdropLayer(smoothness:enabled:)`，把布尔值低位传给 `enabled`；`smoothness` 来自 `0x2aded4128` 的对象方法返回值。Swift 字段表显示 `GlassEffect` 同时持有元素集合、平滑度、启用状态与显示缩放；元素各有圆角、样式、锚点和启用状态。 | `SearchPanel` 继承共享 `ContextMenu`。紧凑主面板半径按高度计算，展开插值到 24。主面板在液态玻璃模式下使用 QuartzCore 等半径连续圆角距离函数，快捷按钮使用连续圆角 Capsule，半径为短边的一半。原版的形状集合平滑和光学参数仍待接入。 |
+| 控制中心 | `0x10027ed30` 明确使用 `regular.subvariant("menu")`，随后关闭 adaptive。另两条路径在 `0x10027ef00` 和 `0x1004ad02c` 使用 `controlCenter`。实时活动滑块把 `slider` 与 `identity` 混合，追踪时权重为 0，空闲时为 1。其 DesignLibrary 配方还有按 idiom 选择的回退修饰。 | `ControlCenter` 的模块、详情和编辑按钮仍共用 `ContextMenu`。详情圆角过渡到 24，模块按宽度和 73 点行高计算半径。CoreMaterial 的 `modulesBackground` 另记录模糊 25、饱和度 1.6、缩放 0.04；目前未将它绑定到这些 DesignLibrary 调用。 |
+| 菜单栏 | MenuBarAgent 在 `0x100114834` 调用 `clear`。另一条路径在 `0x1001168b4` 取 `regular`，并依次调用 `adaptive(false)` 和 `excludingShadow(true)`。`0x100116a28` 另以真值调用 `forceScrim`。底层另有 `CABackdropLayer` 和 `glassBackground` 滤镜。 | `MenuBarWindow` 的整条背景是半径 0 的 `ContextMenu` 表面。宏分支采用固定饱和度 1.354 和背景乘数 0.6433。仍需确定原版不同栏项目及弹出状态分别使用哪一条路径，以及独立背景滤镜的完整输入。 |
+| 弹出菜单 | AppKit 的 NSMenuWindowManager 背景绑定材质 24／5，选中行绑定 35／36。CoreUI 背景的饱和度、填充与 darken／lighten 层已分别从原生组件读取；DesignLibrary MenuRecipe 不能直接替代这条 AppKit 路径。 | 选中行使用独立对象、4 点连续圆角、原生线性覆盖率、默认 #007aff 与白色前景。背景按普通／菜单栏入口分别使用材质 24／5 的颜色合成，移除模拟折射与高光。原生模糊核、桌面色调层、外轮廓遮罩、强调色切换及中间缓冲格式仍待对齐。 |
+| 通知中心 | `0x10005f978` 取 `notificationCenter`，紧随的调用传 `forceSubdued(true)`；这条路径旁边的 24 和 10 出现在按钮形状构建中。通知背景修饰器在 `0x10011a240` 设置 20 点连续圆角，在 `0x10011a4f8` 取同一材质，`forceSubdued` 取 `isObscured`，`identity` 权重为 `reduceMotion ? 1 - bannerSlideProgress : 0`。 | `NotificationPanel` 隐藏宿主的整窗玻璃，为可见通知分别创建 `ContextMenu` 对象。通知卡片已改为 20 点连续轮廓，覆盖率使用原生线性解析公式；小组件保留原有几何。尚未对接原版的通知专用光学配方和按状态变化的 subdued／identity 混合。 |
+
+新取证保存在 `artifacts/macos-static/26B131/executables/` 下的 `*-material-audit-bindings.txt` 与 `*-material-audit-callers.txt`。目前可直接追到数值和调用点的是 Dock 折射与分档圆角、Finder 内容区材料编号和混合模式，以及部分组件的变体选项。搜索的动态平滑度、菜单的调用绑定和各表面的最终滤镜输入仍待追踪。
+
+
+#### Dock 轮廓与材质参数追踪
+
+- QuartzCore 的 `supercircle_sdf` 在 AIR SSA %67–78 将归一化角部距离转换为 binary16，再乘角部范围。SSA %69–85 用正象限角部坐标产生折射用的轮廓法线，内部直边按最近轴选择方向。Windows Dock 已接入这两段，并将局部法线转回采样坐标。AIR 的后续径向法线混合还依赖 SDF uniform 的 w 分量，Dock 路径目前沿用轮廓方向。见 [Dock 着色器](../../src/rendering/shaders/scene_fragment.glsl)。
+- DesignLibrary 的 V2 扩散处理在 `0x195efeb9c` 检查环境是否提供 diffusion。小于 0.5 时，常量模糊字段按 `2 × diffusion` 缩放。等于 0.5 时保留原值。大于 0.5 时写入 16 点的模糊填充字段，并将其强度设为 `2 × (diffusion − 0.5)`。实际 Dock 环境的 diffusion 值和 QuartzCore 的分段采样输入仍待确认。
+
+- 同一 AIR 的 SSA %143–153 和 %195–214 对两次背景采样使用不同的 alpha 处理。两次采样都将绝对值小于 1e-6 的颜色分量归零，内侧 RGB 再除以 max(alpha, 1e-6)，内侧样本重建后的 alpha 为 1，外侧样本保留预乘 RGB 和原始 alpha。Windows Dock 在液态玻璃模式下对四个通道使用同一混合权重，将混合 alpha 乘入轮廓覆盖率，并把颜色转为 Qt 混合状态所需的直通 RGB。后续的原生着色、阴影及附加覆盖阶段仍待对齐。
+
+- `ClearSpec` 的 `Blur` 初始化在 `0x195ef8fc0` 写入总不透明度 1、四段不透明度 (1, 0.5, 0.5, 1) 和原始距离 (−1, 0, 0, 0)。`DockRecipe.Other` 的深浅分支重写半径字段。解析器 `0x195ee9368` 根据半径与外侧折射模糊半径重新加权四段不透明度，并在 `0x195ee93e0` 至 `0x195ee9440` 逐段解析距离。这些值对应配方输入，QuartzCore 中最终的 mip 权重仍需从转换后的 uniform 确认。
+
+- QuartzCore 在 `0x18debd1e0` 至 `0x18debd1fc` 写入模糊曲线字段。四个输入不透明度记为 (a0, a1, a2, a3)，shader 中的四个权重是 (a0, a0 − a1, a1 − a2, a2 − a3)，四个距离按输入顺序传入。若直接代入 ClearSpec 初值，权重为 (1, 0.5, 0, −0.5)。仍须先应用 DesignLibrary 的距离解析和条件加权，再确定实际 Dock 使用的曲线。
+
+#### Finder 侧栏入口
+
+- `TSidebarSplitViewController.addSidebarColumn:containerLayoutManager:` 在 `0x100128ae8` 调用 `sidebarWithViewController:` 创建 AppKit 侧栏项，`0x100128b38` 传入真值启用 `_setHasBaseVibrancyEffect:`，随后把它插入 split view 的第 0 项。AppKit 的相对方法表将构造器绑定到 `0x18a466624`，该方法设置 view controller 并传 `setBehavior: 1`。基础 vibrancy setter 在 `0x18a466674` 更新实例偏移 `0x98` 的 `0x800` 位。侧栏的后续材质解析由 AppKit 管理，独立于前面确认的 `FIVisualEffectView` 内容区路径。
+
+- AppKit 的 `_configureAsFullScreenSidebarView` 在 `0x18ac45778` 调用 `_addSidebarGlass`。后者读取类引用槽 `0x1e0772bb8`，解析到 `NSGlassEffectView` 的类地址 `0x1ed8cc518`，按容器 bounds 初始化，设置 `_variant: 18` 和 `cornerRadius: 0`。用 `0x18b305e18` 的跳转表及真机导出核对，18 对应 DesignLibrary `Configuration.abuttedSidebar`，13 对应 `identity`，14 对应 `regular`。Windows 已对齐全屏侧栏的零圆角和上下边界，并同步移除全屏窗口的圆角遮罩。材质管线仍需实现 `abuttedSidebar` 的最终参数。
+- AppKit 的 `refreshSidebarEffectBackdrop` 在 `0x18ae98680` 和 `0x18ae986c4` 更新两个背景视图的混合模式。窗口显式启用 within-window blending 时传 1，其他情况用 `isSidebarOverlaid` 的返回值。两个视图的 material 取自窗口的 `_fullScreenSidebarToolbarMaterial`。此处涉及另一组背景视图，需继续确认与侧栏玻璃视图的层级和启用条件。
+
+- DesignLibrary 的 `SidebarRecipe` 一致性描述符为 `0x195fae700`，其类型引用 `0x195fd5b3d` 包含 `RegularBase`、`SidebarDiffusionAmount`、`Shadow`、`Planar`、`FaceEffect` 和辅助功能条件。后处理类型引用 `0x195fd5baf` 包含非活动状态的高光、暗色镜面和表面效果。解析后的 `Sidebar` 类型元数据包含 `abuttedEdge`，该字段如何从 AppKit 环境传递并作用于背景滤镜仍待核实。
+- `Planar` 的 witness 入口为 `0x195f2c24c`。走处理分支时，它清零外侧折射不透明度（`Spec + 0x200`）和若干阴影／高光字段。该分支读取的是 `ParametersContext.base`。类型访问器 `0x195ed0900` 对应描述符 `0x195fbe41c`，字段偏移表从元数据第 2 个机器字开始，`+0x1c` 对应第 4 个字段 `base`。枚举写入函数 `0x195f5a278` 将带载荷标签左移 5 位，因此测试到的 `0x20` 对应带载荷枚举的第 1 项 `sidebar`，编号从 0 开始。仅当标签为 `sidebar` 且载荷首字节不为 2 时执行清零。载荷 `Sidebar.abuttedEdge` 的类型引用解析到 SwiftUICore `HorizontalEdge?`，其真机描述符 `0x19141996c` 列出 `leading` 和 `trailing`。全屏变体如何给该可选字段赋值仍待与 AppKit 到 DesignLibrary 的转换调用核对。侧栏扩散入口 `0x195f2cbac` 会检查 V2 与可选扩散值，且在扩散值约等于 0.5 时跳过调整。
+- `Configuration.abuttedSidebar` 的 getter 经 `0x195e5b888` 把 `0x8000000000000070` 传给构造器，后者在 `0x195e5ae0c` 写入配置的首字段。配置枚举 witness `0x195e6176c` 将无载荷项编码为最高位置 1、其余位为 `(tag − 4) << 3`，因此该值确认为配置枚举项 18。下游 `GlassMaterialProvider.Properties` 另有 `abuttedHorizontalEdge` 字段。默认构造在 `0x195e63544` 将该字段写成 2，哈希实现 `0x195e656dc` 至 `0x195e65708` 将 2 作为无值处理，其余值作为有值并哈希具体边缘。配置转换在 `0x195e68ad8` 分派，表项 14（配置枚举项 18）跳至 `0x195e6a550`。该路径在 `0x195e6a5c8` 将内部属性 `abuttedHorizontalEdge` 也设为 2，并在 `0x195e6a75c` 写入内部 `Role` 编码 14。该 `Role` 只有一个带载荷项 `mix`，因此编码 14 对应内部枚举第 15 项 `sidebar`。全屏配置进入内部侧栏路径时，边缘属性为空。两个角色解析入口的表项 14 分别跳到 `0x195f4b154` 和 `0x195f4ca40`。它们把 `Properties.abuttedHorizontalEdge` 的字节原样复制为配方输入 `ParametersContext.base.sidebar` 所用的载荷首字节（分别见 `0x195f4b720` 和 `0x195f4cfec`），并写入标签 `0x20`。因此初始边缘值为 2 的这条路径会跳过 `Planar` 的清零操作。仍需确认调用链在生成属性后是否有覆盖写入，以及原版最终的折射和阴影值。
+- AppKit 全屏侧栏玻璃的实例变量偏移槽为 `0x1ed8c0230`。侧栏布局在 `0x18ac46198` 调用 `setFrame:`，将视图更新为容器 bounds。随后的自定义曲线路径只在 `_variant == 17` 时执行，入口 `0x18ac461a4`，最终在 `0x18ac462b8` 调用 `_setPath:`。创建全屏侧栏时传入的 18 会跳过该路径。对 AppKit `__text` 中该偏移槽的相邻指令引用扫描找到创建、释放和布局三处，没有发现布局向该玻璃视图写入边缘值。后续需核对 `NSGlassEffectView` 自身的配置更新路径。
+- `NSGlassEffectView` 的配置构建入口 `0x18b309074` 在 `0x18b3095f0` 选择基础配置，其后经绑定表核对的 DesignLibrary 调用设置子变体、交互、内容效果、选项、mesh、自适应和外部亮度。该构建路径没有直接调用贴边属性 setter。调用方在 `0x18b30b1b8` 构建材质上下文，并在 `0x18b30b1d0` 通过 `set_glassMaterialContext:` 安装。上下文构建调用了 `GlassMaterialProvider.resolvedStyle(in:)`。这个 AppKit 可见的接口返回的是另一种 `ResolvedStyle.base`（类型描述符 `0x195fbd438`），getter `0x195f5fc3c` 在 `0x195f5fcc8` 写入无贴边载荷的角色值。带贴边字节的配方输入应继续在另一条解析路径追踪，不能把 AppKit 可见的角色描述当作最终滤镜参数。
+- 配方分派在 `0x195ee6f98` 读取 `base` 的标签，侧栏项 1 经 `0x195ee70f4` 进入 `0x195ee608c`。该函数的类型引用 `0x195fa7718 → 0x195fd3326` 解析为 `_Recipe<SidebarRecipe>`，将侧栏角色绑定到具体配方。除 `Planar` 外，`FaceEffect`（检查点 `0x195f2d0bc`）和 `Shadow`（检查点 `0x195f2db2c`）也使用相同的侧栏标签与边缘载荷判断。边缘为空时，这两步同样跳过专用改写，实际值需继续追踪 `RegularBase` 和后处理。
+- `RegularBase` 的 witness `0x195f88018` 进入 `0x195f8939c`，先构造基础 `Spec`，再调用 `0x195f22008` 处理适应性，并按 idiom 和环境标志选择后续改写。V2 基础构造在 `0x195f204c4` 和 `0x195f20550` 按主题进入两个折射分支，最终在 `0x195f216dc–0x195f21738` 写入 `Spec.refraction`。从写入参数解出深色的内侧归一化高度、位移系数为 0.25、−0.8，外侧为 0.125、0.2，外侧混合权重为 0.3；浅色对应 0.25、−0.5，外侧 0.2、0.25，混合权重为 0.6。两个分支的内侧高度上限均为 20。浅色还根据环境量调整内侧位移上下限。上述是 V2 基础折射输入，侧栏最终统一参数仍取决于版本、状态和后处理。
+- 基础配方在 `0x195f21494` 至 `0x195f214d4` 可选择常量背景倍率 0.25，或选用 resolution-adequacy 分支。两张候选倍率表分别为 (0.125, 0.25, 0.5) 与 (0.125, 0.25, 1/3, 0.5)，地址为 `0x1e3f14a90` 和 `0x1e3f14ac0`。常量分支在构造中的另外两个入口也写入 0.25。仍需确认全屏侧栏最终使用哪条分支。
+
+- Windows 全屏 Finder 的侧栏玻璃显式选择零圆角矩形 SDF。此前共享着色器会在半径为零时选择超椭圆，因此单独把半径设为零仍会弯曲侧栏四角。矩形选项由 Finder 侧栏传入。
+
+#### Spotlight 的搜索面板与玻璃合成
+
+- `0x2aded4128` 读取 `WindowAnimationCoordinator._mitosisSmoothness`。认证后的方法槽 `+0x3d8` 对应 `0x2ade9746c`，该方法读取由 `0x2e1b6f360` 指定的字段偏移。初始化在 `0x2ade99178` 写零。`0x2ade89198` 与 `0x2ade89f10` 把 100 传给同一字段的 setter，`0x2ade89b14` 与 `0x2ade8ba88` 把它清零。`0x2adf12410` 将该值传给 `_ShapeSet.init(shapes:smoothness:)`，默认平滑函数的枚举值为 0。`0x2adf1244c` 随后调用 `materialEffect(_:in:)`。100 是此形状集合的平滑度输入，仍需核对合成器据此生成的距离场。
+- 启用路径以 `regular` 为基底，依次应用 `size(.large)`、`adaptive(false)`、`excludingShadow()`、`contentLensing(true)` 和 `interactionState(.disabled)`。缓存槽与 SwiftUI 导出确认了这些选项。元素分为无显式半径时的胶囊和指定半径的圆角矩形。`0x2adf849c8` 至 `0x2adf849cc` 在一条分支将动画协调器的折叠高度乘以 0.5。前面的分支还能从布局记录取得半径，或传入零。这些分支汇合后，在 `0x2adf84a58` 以 `RoundedCornerStyle.continuous` 构造圆角矩形。SwiftUICore 的 `RoundedRectangle.path(in:)` 在 `0x190d15f90` 将圆角样式字节保存到路径记录。证据见 `executables/SpotlightUIInternal-glass-composition.txt` 及同目录的 `SpotlightUIInternal-glass-*.json`。
+- Windows 将已移植的 QuartzCore 等半径连续圆角距离函数接到 Spotlight 主面板，按玻璃对象选择轮廓。快捷按钮继续单独绘制。原版各分支与 Windows 展开状态的半径映射、集合平滑、边缘覆盖率及最终光学输入仍需核实。Release x64 构建通过，Dock、菜单与通用着色器均通过离屏编译和链接。
+
+#### Windows 参数与背景来源
+
+- 菜单栏、弹出菜单、搜索、控制中心和通知中心在液态玻璃模式下使用同一个 `ContextMenu` 片元分支。默认折射强度为 1.32，模糊半径参数为 1.15，迭代次数为 2，三项均可由应用材质设置覆盖。半径进入高斯核时还乘以背景采样比例和 1.95，核半宽为向上取整的三倍 sigma。因此 1.15 是应用输入参数，原版滤镜半径仍须从对应变体的最终参数块确认。固定着色使用饱和度 1.354、背景乘数 0.6433 和 RGB 偏移 (0.1191, 0.1500, 0.1525)，再按轮廓边缘叠加高光和下缘色带。源码见 [默认参数](../../src/rendering/liquidglassstyle.h)、[高斯核](../../src/rendering/qtglassflowscene.cpp) 和 [片元着色器](../../src/rendering/shaders/scene_fragment.glsl)。
+- Finder 侧栏的 `WidgetGlass` 保持 `Standard` 表面，通过 33 ms 定时器请求以 Finder 窗口为目标的下层合成帧，取样区每侧加 32 逻辑点。初始帧和合成缺失区域可以使用壁纸。侧栏叠色为深色 `#50282828`、浅色 `#50eeeeee`，由 QML 在玻璃之上绘制。原版已确认的 `WithinWindow` 仍只对应 `FIVisualEffectView` 内容区；侧栏本身的采样范围与混合参数待追踪。源码见 [采集实现](../../src/finder/WidgetGlass.cpp) 和 [主题参数](../../src/shell/assets/shell-theme.json)。
+- Dock、搜索、控制中心、菜单栏和通知中心的 `ShellSurface` 公共初始化启用实时背景。背景采集在有效时采用下层窗口合成，壁纸为初始化和采集不可用时的回退。菜单栏仅在背景显示或正在展开时持续采集。弹出菜单也通过 `DesktopCapture` 请求窗口下方的内容，壁纸为初始化和合成缺失时的回退。Dock 另设窗口区域，并以 `WM_NCHITTEST` 区分 Dock 命中区与透明区。源码见 [宿主初始化](../../src/shell/shellsurface.cpp)、[菜单栏](../../src/shell/menubarwindow.cpp)、[弹出菜单](../../src/ui/liquidglassmenu.cpp)、[背景采集](../../src/rendering/liquidglasswidget.cpp) 和 [Dock](../../src/shell/dockwindow.cpp)。
 
 ## 组件与材质的静态关联
 
@@ -558,3 +616,98 @@ Windows 实机以公开系统接口核对了两条读取路径。连接配置接
 - 已归档的 1710×1112 Finder「文件」菜单参考里，面板约从 x=84 到 x=328，第一组相邻行中心间距约 24 点，普通标题距面板左缘约 16 点，快捷键距右缘约 19 点。Windows 菜单栏弹出菜单以这组数值设置行高、左右栏和最小宽度，保留长内容扩展。标题在快捷键和子菜单箭头之前截断，弹出面板以菜单栏项左下方为锚。
 - 已归档通知中心参考里，短卡片约高 56 点，图标约 32 点，时间与粗体标题处在同一行。Windows 卡片使用标题、时间和正文各自的区域，并按实际正文宽度计算至多四行的高度。隐藏预览时使用固定短卡片。分组仍沿用已有弹簧。
 - 已归档控制中心参考中，无状态副标题的磁贴垂直居中，长 Wi-Fi 名称在第二行末尾截断。Windows 采用相同的排布。此次布局核对继续使用既有参考和本地测试，未新增 Mac 截图或录屏。
+
+
+### 连续圆角紧边界公式复核（26B131）
+
+- 原有反汇编摘要对 `0x18dfc9670–0x18dfc96ac` 的公式整理有误：`0xbff721e8a7a4b61b` 解码为 −1.4457785175867517，`0x400721e8a7a4b61b` 为 2.8915570351735034。前一条指令已把半尺寸乘二，随后乘的是前一个系数。因此最终混合为 `clamp(2.8915570351735034 × (1 − halfSize / scaledRadius), 0, 1)`，不是额外再将半尺寸乘二。`0x18dfc9590–0x18dfc95a0` 确认尺寸先乘 0.5，`0x18dfc9734` 将相同的半尺寸写入 SDF 参数。原始片段、常量和各段 SHA-256 见 `executables/QuartzCore-continuous-blend-correction.txt`。
+- 已修正 Windows Dock 与 Spotlight 共用的 `continuousRoundedBox`，其余表面的普通圆角分支和小组件不受影响。此前一个 56×56、半径 28 的输入会错误得到混合 (0, 0)，原生结果为 (1, 1)。混合同时影响连续轮廓、圆角法线和使用这些法线的折射。
+- Spotlight 快捷按钮的默认样式函数 `0x2adf1123c` 读取 `0x2d8040848`（已绑定为 `RoundedCornerStyle.continuous`）；`0x2adebc834` 调用该函数，并在 `0x2adebc864` 以空半径构造玻璃元素。`0x2adf127a0` 进入 `Capsule.path(in:)`。Windows 对这四个对象启用连续轮廓，并以 `min(width, height) / 2` 设置半径。主面板原有连续圆角及展开半径过渡保留。
+- 必要数值验证只使用离屏 1×1 浮点缓冲，没有读取桌面画面、生成图片或进行外观检查。原生 CPU 指令序列提供 32 组参数，涵盖 Dock、Spotlight、窄面板及 100%、125%、150%、200% 缩放；实际 GLSL 的混合结果最大绝对误差为 2.08616×10⁻⁷。生产 Standard、ContextMenu 和 Dock 三个着色器分支编译与链接通过。将旧公式代入同一探针会在首个输入失败，确认该验证能检出原错误。日志为 `windows-continuous-blend-probe.log` 与 `windows-continuous-blend-before.log`，探针和原生字节推导脚本位于 `artifacts/macos-static/analysis-tools/`。Windows Release x64 应用构建通过，日志为 `windows-continuous-corner-build.log`。
+- 本次仅关闭连续圆角混合及快捷按钮样式这两项已证明的差异。Dock 模糊/mip、颜色与高光，各专用表面的最终材质、Spotlight 形状集合平滑和状态绑定仍未完成；持续目标保持进行中。
+
+- 补充版本选择证据：`Defaults.Storage` 的 Swift 字段偏移向量确认 `v2` 位于 +0x0c、`v2Icons` 位于 +0x0d；管理器初始化将该结构复制到实例 +0x90，版本判断读取 +0x9c / +0x9d。无偏好覆盖的默认路径把二者都设为 1。环境 `features` 仍可显式覆盖版本，因此尚不能将 Dock 各状态的有效半径统一认定为 V2 的常量。原始指令和元数据映射见 `executables/DesignLibrary-material-version-policy.txt`；后续应核对偏好路径、Dock 的环境覆盖及 `ClearDiffusionAmount`。
+
+
+### Dock 外瓣阈值单位与扩散处理补充
+
+- `DesignLibrary` 的 `0x195eec5d0–0x195eec628` 解析外瓣阈值，V2 返回 −1、0；V1 第二个阈值返回 `pixelLength − 1`。QuartzCore 在 `0x18debc690 / 0x18debc6a4` 读取两个阈值，经 `0x18debd064–0x18debd070` 转为 float，再于 `0x18debd190 / 0x18debd194` 写入材质参数 +32/+36。AIR 使用 `opacity × saturate((signedDistance − distance0) / (distance1 − distance0))`。阈值和折射高度、位移使用相同材质距离单位。证据见 `executables/Dock-refraction-threshold-units.txt` 及两份 QuartzCore 输入/打包指令记录。
+- Windows 的 SDF 为设备像素，原先只对折射高度和位移乘 DPR，外瓣混合仍写成 `0.20 × clamp(1 − distPx, 0, 1)`。已把外瓣阈值、不透明度加入解析结构，并把阈值与折射参数一起换算后传给着色器。100% 下保持原值，125%、150%、200% 下按同一逻辑距离混合。这项修正继续使用当前接入的 V2 阈值，完整的版本/状态绑定仍待核对。
+- 单次定向离屏探针使用实际生产表达式及实际参数头文件，在 4 档 DPR、7 个边缘深度上验证 28 个混合结果，最大绝对误差为 1.49012×10⁻⁸。旧实现会在 DPR=1.25、逻辑深度=0.25 时输出 0.1375，原生公式为 0.15。三个生产着色器分支编译与链接通过，上轮 32 个连续圆角输入仍通过；未采集桌面或输出图片。日志为 `windows-dock-outer-blend-dpi.log` 和 `windows-dock-outer-blend-before.log`。
+- `ClearDiffusionAmount` 的输入已定位为 `Environment` 第 24 个字段 `diffusion`，偏移由元数据 +0x70 读取。V2 关闭或可选值为空时不改写；显式值 d<0.5 时将常量模糊或插值端点乘 2d；d=0.5 时不改写；d>0.5 时设置 blurFill 半径 16，正常填充不透明度为 `2(d−0.5)`，亮化和暗化为 0。证据见 `executables/DesignLibrary-Dock-clear-diffusion.txt`。Dock 实际传入的可选值仍待绑定，不能把用户透明度直接当作该值。
+- 原生默认管理器所用偏好域已静态解出为 `com.apple.SwiftUI`，V2 对应 `CalistogaGlass`。本次 CLI 只读查询返回该域不存在，已归档于 `executables/DesignLibrary-CalistogaGlass-preference.json`。这支持未设置该偏好覆盖，但不能排除 Dock 环境中的显式 features 或其他状态覆盖。
+
+### Finder 视图绑定证据的边界
+
+- 已新增可复用的 Mach-O / Objective-C 方法归属读取工具 `artifacts/macos-static/read-executable-image.py`。Finder 的 `FIVisualEffectView` 类地址为 `0x100bfc420`；其已发现的子类为 `FIVisualEffectSeparatorView`。目前内部类指针、直接构造地址及 nib 扫描尚未建立它与 Finder 侧栏、工具栏或主体内容的实际绑定，不能凭 `initCommon` 的 material=18 / WithinWindow 调用就改写这些区域。
+- 本次 macOS CLI 仅静态读取 Finder 资源，扫描 77 个 nib 相关文件，未发现 `FIVisualEffectView` 字符串。清单为 `executables/Finder-FIVisualEffectView-nib-owners.json`。该结果只约束此类名的直接引用，不排除继承、动态构造或 AppKit 提供的视图；后续应继续核对具体调用点。
+
+- Dock 本轮 Windows Release x64 应用构建通过，日志为 `windows-dock-refraction-dpi-build.log`。本轮未改动 Dock 命中区域、实时背景采集入口或小组件路径。
+- Finder 主侧栏的 `sidebarWithViewController:` / `_setHasBaseVibrancyEffect:` 绑定已在前面的「Finder 材质调用路径」记录，本轮新增的是 AppKit 的条件：`NSSplitViewItem._wantsGlass`（`0x18ae9e328`）先要求 `_hasSolariumAppearance`，随后要求 `isSidebar` 或 `isInspector`。方法归属来自该类真实的相对方法表，三个条件名称来自共享缓存跳板与 selector 字节的绑定，并非相邻方法名称推断。`_hasSolariumAppearance`（`0x18ae9e2e0`）在具有关联对象时继续委派，否则走 `0x18a79084c` 回退，仍需核对下游视图和配方。证据为 `executables/AppKit-sidebar-glass-conditions.txt`、方法映射及 `AppKit-sidebar-glass-condition-bindings.txt`。
+
+
+### Finder 普通侧栏的玻璃构造与圆角
+
+- 本轮进一步核对普通侧栏实际的 `wrapView`，入口 `0x18a468b5c`。它在 `0x18a468bac` 查询 split view item 的 `_wantsGlass`，在命中路径 `0x18a468e28–0x18a468e48` 从已绑定的 `NSGlassEffectView` 类槽 `0x1e0772bb8` 构造玻璃。`0x18a468e4c` 清零 d0，`0x18a468e50` 调用 `setCornerRadius:`；`0x18a468e58–0x18a468e5c` 关闭 `effectIsInteractive`。`0x18a468ea8–0x18a468eac` 启用 `_adaptiveAppearance`。随后从容器读取 `_glassVariant`，传给玻璃的 `set_variant:`。
+- 同一类的 `_glassVariant`（`0x18ae9f548`）在 `isSidebar` 时返回 18，在 `isInspector` 时返回 19，其余返回 0。普通侧栏因此与前面确认的全屏侧栏一样使用 `Configuration.abuttedSidebar`。`wrapView` 与这个 `_glassVariant` 的方法项分别位于 `0x18b7a3384`、`0x18b7a3030`，二者都落在 `0x18b7a2f38` 的同一份 92 项相对方法表中，避免把其他控件的同名 getter 当作调用目标。具体 selector、构造指令及 SHA-256 见 `executables/AppKit-ordinary-sidebar-glass-radius.txt` 和 `AppKit-sidebar-glass-construction-bindings.txt`。
+- `0x18ae9f58c` 的辅助调用读取该玻璃的 `effectiveCornerRadii`，经 `caCornerRadii` 转换后调用另一个视图的 `setPunchOutCornerRadii:`；它没有改写这块玻璃自身的 `cornerRadius`。外层窗口裁切及采集几何是另一个问题，不能拿来支持玻璃自身保留 12 点圆角。
+- 已将 Windows 的 `finder.sidebar.glassRadius` 默认值由 12 改为 0，并更新正常宿主入口的注释；全屏仍显式使用 0。该值经 `NativeShell::updateAcrylic` 的实际调用传到 `WidgetGlass::fit`，后者调用 `setGlassObjectCornerRadius(..., true)`，保证 0 使用直角轮廓。保留现有外层窗口裁切与上下采集内缩；这些几何尚未完成对齐，侧栏最终光学配方也仍待落实。
+- 本次仅做资源解析、参数范围和实际调用链检查，以及 Windows Release x64 应用构建；均通过。日志为 `windows-finder-sidebar-radius-code-check.log`、`windows-finder-sidebar-radius-build.log`。没有新增外观检查、截图、录屏或全量回归。
+
+
+### AppKit 菜单背景与选中行的独立材质
+
+- 新增的 `artifacts/macos-static/read-cache-objc-class.py` 从真实缓存类地址读取 Objective-C 元数据，同时处理 dyld 的带标签相对方法表数组，保留附加映像中的方法项与 selector 原始字节。该工具用于本轮菜单取证，不调用 UI 或读取屏幕。
+- `NSMenuWindowManager` 的类地址为 `0x1eeb4d1d0`，`initWithFrame:windowRef:` 入口为 `0x18ab703a4`。它创建 `NSMenuWindowManagerWindow`，后者的 `backgroundView` 实际对象为 `NSMenuWindowManagerBackgroundView`；相关类和方法均已由类元数据核对，而非按相邻代码猜测。类映射见 `executables/AppKit-NSMenuWindowManager-methods.json`、`AppKit-menu-managed-window-methods.json`、`AppKit-menu-managed-background-methods.json`。
+- 选中行是独立的 `NSVisualEffectView`，存于管理器 +0x90。`0x18ab70698–0x18ab706d8` 依次设置 material=35、state=1、blendingMode=0、emphasized=true、clipsToBounds=true 和 `_materialCornerRadius=4`；`0x18ab706e4` 启用 `_useContinuousCorners`，并在初始状态隐藏。对应 selector 已从真实共享缓存跳板和字节核对。证据见 `executables/AppKit-menu-selection-material-geometry.txt`、`AppKit-menu-selection-state-bindings.txt`、`AppKit-menu-background-geometry-bindings.txt`。
+- `setSelectionMaterialRect:`（`0x18ab71784`）按矩形是否为空控制隐藏，非空时更新这块独立视图的 frame。`setUsesMenuBarMaterial:`（`0x18ab7163c`）将背景材质切换为 24 / 5，将选中行材质对应切换为 35 / 36，不重设选中行圆角。需要继续核对各具体菜单入口使用的管理器／遮罩和后续材质解析，不能把这些编号直接当成 DesignLibrary 配方编号。
+- 菜单背景在构造时调用 `_setCornerRadius: 6`，但 `setMaskImage:`（`0x18ab719b8`）在收到外部遮罩时把背景半径置零并安装该遮罩；无遮罩时恢复 6。因此 6 不是最终菜单外轮廓的充分证据，本轮保留现有外轮廓参数。该遮罩路径只操作 `backgroundView`，不覆盖选中行视图，后者的 4 点材质圆角可单独落实。
+- 已将 Windows `menu.highlightRadius` 默认值从 9 改为 4，实际 `LiquidGlassMenu::paintContents` 继续读取该值，保留显式主题覆盖。选中行的连续轮廓、渐变／描边替换和原生材质颜色仍未完成；本次没有把半径修正表述为整个选中行材质已对齐。
+- 参数范围及实际消费点检查通过，日志为 `windows-menu-selection-radius-code-check.log`。Windows Release x64 应用构建通过，日志为 `windows-menu-selection-radius-build.log`；不进行外观检查、截图、录屏或全量回归。
+
+
+### 菜单选中行接入原生连续距离场
+
+- `LiquidGlassMenuSurface` 现在为选中行维护独立的场景对象，使用已验证的 4 点默认半径与连续轮廓。仅当前活动、可见、可用、非分隔符且有有效区域的菜单项显示该对象。液态玻璃样式下，原来的 QPainter 圆弧高亮不再重复绘制。其他材质样式继续使用原有绘制路径。
+- 新对象复用 `continuousRoundedBox`：紧边界轴混合、四次多项式、圆形边界混合与 binary16 距离舍入都来自此前提取的 QuartzCore 代码。填充路径使用原生覆盖率 `clamp(0.5 − signedDistance / max(fwidth(signedDistance), 0.0001), 0, 1)`，独立于背景画质档位的边缘缩放。未使用圆弧或自行拟合的贝塞尔曲线替代该距离函数。
+- 行矩形使用与内容绘制相同的面板原点、内边距、弹出锚点、位移和缩放；圆角与描边宽度同步缩放，并换算到设备像素。独立对象的宿主圆角裁切限制其绘制范围，避免滚动或动画时高亮进入菜单外的透明留白。透明度跟随菜单呈现值；它不额外受背景材质的不透明度／颜色调整影响，也不对背景做第二次折射。
+- 填充层仍读取 `menu.highlightTop`、`menu.highlightBottom`、`menu.highlightRim` 等既有主题参数。这些不是已确认的原生颜色或滤镜公式；原生材质 35 / 36 的实际颜色、饱和度与合成，以及菜单外轮廓遮罩仍是未完成项。本次关闭的是选中行的连续距离几何和覆盖率接入差异。
+- 数值验证器直接解释归档 AIR 的 `supercircle_sdf` SSA，使用其原始常量与 half 转换生成 44 个覆盖率参考值，覆盖 100%、125%、150%、200% DPR 的边角和边缘位置。完整生产 ContextMenu 片元程序在离屏浮点缓冲中求值，最大 alpha 误差为 8.84533×10⁻⁵；呈现淡出、填充状态复位和宿主裁切检查通过。切回圆弧轮廓的对照组在首个有差异输入失败，误差为 0.0473524。三个生产着色器分支均编译、链接通过。日志与输入、源码哈希见 `windows-menu-continuous-selection-verification.json`；未读取屏幕或输出图片。
+- Windows Release x64 应用构建通过。构建期间还发现当前工作区控制中心入口引用了不存在的 `isEditing()`。编辑页实际由 `openDetail("edit")` 写入 `m_detail`，已有 `detail().isEmpty()` 判断覆盖它，因此移除了重复调用，保留返回上一层的行为。最终构建日志为 `windows-menu-continuous-selection-final-build.log`。
+
+
+### 通知卡片几何与共享液态玻璃边缘覆盖
+
+- `NotificationBackgroundModifier` 的类型描述符为 `0x10030c70c`，字段包括 `showDetails`、`isObscured`、`_colorScheme`、`_reduceMotion` 与 `_bannerSlideProgress`。其主体在 `0x10011a1e8` 读取 `RoundedCornerStyle.continuous`，在 `0x10011a240` 加载两个 20 点半径，再于 `0x10011a27c` 将该 `RoundedRectangle` 传入 `_glassEffect(_:in:)`。Windows 仅通知行改为 20 点连续轮廓；连接提示、空提示和小组件保留原有参数。每次复用场景对象均显式重设连续轮廓状态，防止不同类型行之间残留状态。
+- 通知专用材质调用位于 `0x10011a4f8`，其 `forceSubdued` 来自 `isObscured`。此处 `identity` 权重为 `reduceMotion ? 1 - bannerSlideProgress : 0`，不能替换成通知分组展开进度或任意透明度。`surfaceSize` 为 `medium`。SwiftUICore 的 `forceSubdued` 修改 `_Glass` 结构的启用／禁用位 `0x20`，DesignLibrary 对应选项另为 `0x40`，尚需完成两者之间的翻译与最终光学参数追踪。证据为 `NotificationCenter-background-shape-bindings.txt`、`NotificationCenter-background-shape-state.json` 及同名 `.txt`。
+- QuartzCore 原生 AIR 对材质边缘同样使用线性解析覆盖率。共享 ContextMenu 液态玻璃路径由 `smoothstep` 改为 `clamp(0.5 + distPx / max(abs(dFdx(distPx)) + abs(dFdy(distPx)), 0.0001), 0, 1)`。该路径覆盖菜单、Spotlight、控制中心和通知；其覆盖率不再受 Windows 边缘画质倍率影响。Dock 已有对应公式；小组件与其他材质模式保留既有路径。
+- 定向探针直接解释归档的原生 `supercircle_sdf` AIR，生成 44 个通知卡片边缘参考输入，覆盖 100%、125%、150%、200% DPR。完整生产片元程序在 0.85、1.0、1.3 三个边缘质量倍率下均通过，最大 alpha 误差为 `0.000291586`；三个生产着色器分支编译与链接通过。恢复旧 `smoothstep` 的对照组失败，误差为 `0.0035789`，退出码为预期的 9。未读取屏幕或输出图片。
+- Windows Release x64 构建通过；日志为 `windows-notification-native-coverage-build.log`。本次验证与哈希记录在 `windows-notification-native-coverage-verification.json`。通知专用配方的最终颜色、折射、扩散及 subdued／identity 状态合成仍未完成，持续目标保持进行中。
+
+
+### 菜单选中行的强调色与前景合成
+
+- 沿 `NSVisualEffectView` 的实际实现工厂继续追踪。`0x18b19b414` 将材质 4、35、36 送入同一组实现选择；绑定槽 `0x1e0773a28` 对应 `NSVisualEffectViewColorMatrixImpl`。该类的实例方法表为 `0x18b780300`，填充颜色方法为 `0x18b19d244`，填充层更新方法为 `0x18b19d0dc`。类表、绑定与指令证据见 `AppKit-menu-selection-impl.json`、`AppKit-visual-effect-implementation-class-bindings.json`、`AppKit-menu-selection-color-material.json`。
+- 绘制参数的 `+0x18` 字节中，bit 1 是 emphasized，bit 0 是 active。菜单管理器为独立选中行显式启用 emphasized。强调状态取 `controlAccentColor`；材质 35 在 `AppleAccentColor == -2` 时改取 `controlAccentBlueColor`。非强调状态另取 quaternary／quinary label color 并使用 glass compositing filter，不能与当前选中行路径混用。强调路径在 `0x18b19d1a0` 直接设置 `CALayer.backgroundColor`，并在 `0x18b19d1bc` 以 nil 清除 compositingFilter。
+- Mac CLI 只构造未附着窗口的材质组件并读取参数，没有显示视图或读取屏幕。参考机在默认强调色（AppleAccentColor 未设置）下，材质 35 的实际实现为 `NSVisualEffectViewColorMatrixImpl`；浅色和深色均得到 sRGB `[0, 122/255, 1, 1]` 的单一填充层、nil 合成滤镜和空子层。NSColor 参数另确认 `selectedMenuItemTextColor` 为 `[1, 1, 1, 1]`。原始结果分别见 `AppKit-menu-selection-component-parameters.json`、`AppKit-menu-selection-native-colors.json` 与 `AppKit-menu-selection-appearance-state.json`。
+- Windows 液态玻璃选中行改用同色上下端、透明描边、零描边宽度的独立填充对象，默认强调色为 `#007aff`，不再读取旧渐变和描边。选中行的文字、快捷键、勾选标记与子菜单符号使用 `#ffffff`；有 QIcon 的行进入 Selected 状态。浅色和深色各有独立主题字段，保留主题覆盖；其他材质模式沿用原有参数。
+- 当前对齐范围为参考机默认强调色的强调选中行。系统强调色切换、材质 35 的多色专用分支、非强调状态和菜单外轮廓／背景材质仍需继续绑定；不将此改动表述为整个菜单已完全一致。
+- 完整生产着色器与打包主题参数的定向验证通过：默认强调色及白色前景在浅色／深色均与原生组件 RGBA 一致；44 组原生 AIR 边缘参考值在 4 档 DPR、3 档边缘质量倍率下最大 alpha 误差为 `0.0000884533`。Windows Release x64 构建通过。日志为 `windows-menu-native-accent-numeric.log`、`windows-menu-native-accent-build.log`，范围、剩余项与哈希见 `windows-menu-native-accent-verification.json`；未读取屏幕或输出图片。
+
+### AppKit 普通菜单与菜单栏菜单的背景颜色合成
+
+- 在每个 `NSAppearance.performAsCurrentDrawingAppearance` 作用域内构造未附着窗口的 `NSMenuWindowManagerBackgroundView`，读取布局后的层、滤镜及颜色空间。该作用域是正确解析 CoreUI 浅色／深色参数的必要条件，单纯设置 view.appearance 后直接调用 updateLayer 会沿用当前绘制外观。未显示窗口、采集屏幕或输出图片。完整脚本与结果为 `executables/AppKit-menu-background-material-variants.swift` 和同名 `.json`；初期没有绘制外观作用域的探索结果不作为参考参数。
+- 普通背景为材质 24，菜单栏模式为材质 5，二者都通过 CoreUI 实现。背景层的顺序为 `sdrNormalize → gaussianBlur → colorSaturate`，随后是 extended-sRGB 填充层、darken／lighten 合成层和独立 `CAChameleonLayer`。两种材质的 gaussianBlur.inputRadius 均为 30，CABackdropLayer.scale 均为 0.125，normalizeEdges 为 true。这里只记录这些采样／模糊参数，尚未把它们当成已完成的 Windows 滤波核。
+
+| 材质与外观 | 饱和度 | 填充 RGB | 填充 alpha | 最后明暗限制 |
+| --- | --- | --- | --- | --- |
+| 24 浅色 | 2.0 | 0.9646000862 / 0.9648000002 / 0.9646000862 | 0.6000000238 | darken 0.9449999928 |
+| 24 深色 | 2.0 | 0.1569000185 / 0.1569000185 / 0.1569000185 | 0.6000000238 | lighten 0.1099999994 |
+| 5 浅色 | 2.1 | 0.9646000862 / 0.9648000002 / 0.9646000862 | 0.7200000286 | darken 0.9300000668 |
+| 5 深色 | 2.2 | 0.1569000185 / 0.1569000185 / 0.1569000185 | 0.6999999881 | lighten 0.125 |
+
+- QuartzCore 的 `CAAtomGetString` 确认 0x77 为 colorSaturate、0x124 为 gaussianBlur、0x152 为 inputAmount、0x17d 为 inputColorMatrix、0x1a8 为 inputPremultipliedValues。原始 atom 结果见 `QuartzCore-menu-filter-atoms.json`。`0x18deb2c0c` 的分派表将 0x77 指向 `0x18deb30a0`；后者构造饱和度矩阵。亮度权重为 0.2126／0.7152／0.0722，但红色对角增量为 **0.7873**，不是 1−0.2126。绿色和蓝色对角增量分别为 0.2848、0.9278。已按原始常量实现，不能用通用亮度插值替换。静态指令、常量、哈希与四组材质参考值见 `QuartzCore-menu-background-composition-native.json`／`.txt`，可用 `read-menu-background-composition.py` 从归档重建。
+- `LiquidGlassMenuSurface` 显式启用 AppKit 菜单合成；`Presentation::MenuBar` 选择材质 5，其余菜单选择 24，子菜单沿用已有的 presentation 继承。场景每个对象显式上传启用状态及对应外观参数，独立选中行仍先执行自己的填充。其他 ContextMenu 表面没有启用此分支。菜单背景按当前屏幕坐标采样，不再使用共用路径中的模拟折射、固定彩色洗色、边缘高光与底部色带；随后执行原生饱和度矩阵、source-over 填充与 min／max 明暗限制。
+- 定向探针使用完整生产着色器、实际参数头文件和由原生组件／ARM 指令重建的参考数据。32 组颜色参考值在 4 档 DPR、中心与近边缘两点上共 256 个用例通过，最大 RGB 误差为 `0.000000119209`。非均匀合成纹理使意外折射可被检查到。已有 44 组原生 AIR 几何／覆盖参考及三个生产着色器分支也通过；日志为 `windows-menu-background-composition-numeric.log`。该结果验证所接入的颜色运算，不代表整条 macOS 渲染管线的最终像素已一致。
+- 尚未关闭的差异包括中间渲染缓冲格式及钳制位置、原生高斯核与 radius 到 sigma 的映射、1/8 采样路径、CAChameleonLayer 的桌面色调绑定、最终菜单遮罩，以及其他桌面表面的专用光学配方。持续目标保持进行中。
+- Windows Release x64 应用构建通过，日志为 `windows-menu-background-composition-build.log`。本次验证范围、未完成项、源文件与原生证据哈希记录在 `windows-menu-background-composition-verification.json`。

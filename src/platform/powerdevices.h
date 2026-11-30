@@ -16,10 +16,13 @@ struct Device {
     QString bluetoothAddress;
     bool connected = true;
     bool paired = false;
+    QString nativeId;
+    bool lowEnergy = false;
     bool operator==(const Device& other) const {
         return name == other.name && level == other.level && iconKind == other.iconKind
             && id == other.id && bluetoothAddress == other.bluetoothAddress
-            && connected == other.connected && paired == other.paired;
+            && connected == other.connected && paired == other.paired
+            && nativeId == other.nativeId && lowEnergy == other.lowEnergy;
     }
 };
 struct Status {
@@ -28,11 +31,13 @@ struct Status {
     bool hasBattery = false;
 };
 Status powerStatus();
+int bluetoothIconKind(const QString &name, unsigned long deviceClass);
 QString normalizedBluetoothAddress(const QString& value);
 QString bluetoothAddressForDevice(const QString& protocol, const QString& endpointAddress,
                                   const QString& instanceId);
 // Merge only stable identities; equal or partially equal names are not identities.
 QVector<Device> mergeDeviceReadings(const QVector<Device>& readings, int limit, bool connectedOnly = true);
+QVector<Device> pairedBluetoothDevices();
 QVector<Device> deviceSnapshot();
 QVector<Device> connectedDevices(int limit);
 

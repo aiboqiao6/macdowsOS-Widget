@@ -10,6 +10,8 @@ class ApplicationCatalog;
 class WindowModel;
 class SystemControls;
 class LiquidGlassMenu;
+class QDragEnterEvent;
+class QDropEvent;
 class MenuBarWindow final : public ShellSurface {
     Q_OBJECT
   public:
@@ -30,6 +32,8 @@ class MenuBarWindow final : public ShellSurface {
   protected:
     bool event(QEvent *) override;
     void paintOverlay(QPainter &) override;
+    void dragEnterEvent(QDragEnterEvent *) override;
+    void dropEvent(QDropEvent *) override;
     void mousePressEvent(QMouseEvent *) override;
     void mouseReleaseEvent(QMouseEvent *) override;
     void mouseDoubleClickEvent(QMouseEvent *) override;

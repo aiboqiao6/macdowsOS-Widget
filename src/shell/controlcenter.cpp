@@ -1,4 +1,14 @@
 #include "controlcenter.h"
+#include "controlgallery.h"
+#include "controllayout.h"
+#include "controlmotion.h"
+#include <QDragEnterEvent>
+#include <QDragMoveEvent>
+#include <QDragLeaveEvent>
+#include <QDropEvent>
+#include <QMimeData>
+#include <QApplication>
+#include <QLineF>
 #include <QTextLayout>
 #include "menubarwindow.h"
 #include "shellmotion.h"
@@ -22,14 +32,18 @@
 #include <QUrl>
 #include <QtMath>
 #include <QWheelEvent>
+#include <algorithm>
 #include <array>
 namespace {
 // The detail pages share a logical canvas that scales to the available work area.
 constexpr qreal canvasWidth = 360;
 constexpr qreal detailInset = 12;
-constexpr qreal detailTop = 40;
+constexpr qreal detailTop = 4;
 constexpr qreal fullDetailHeight = 610;
-constexpr qreal detailRadius = 24;
+// Native AX metrics are in points; retain the existing scalable root grid.
+constexpr qreal referenceUnit = (canvasWidth - 2 * detailInset) / 292.;
+constexpr qreal detailPanelInset = (canvasWidth - 308 * referenceUnit) / 2;
+constexpr qreal detailRadius = 16 * referenceUnit;
 constexpr int gridColumns = 4;
 
 constexpr auto controlSliderCompact = "controlSliderCompact";
@@ -49,8 +63,7 @@ class ControlCenterSliderStyle final : public QProxyStyle {
             return {rect.x(), rect.y() + (rect.height() - height) / 2, rect.width(), height};
         }
         if (part == SC_SliderHandle) {
-            // This geometry supplies the virtual handle length even though we paint no handle.
-            const int length = qMin(compact ? 18 : 20, rect.width());
+            const int length = qMin(compact ? 18 : 16, rect.width());
             const int offset = sliderPositionFromValue(slider->minimum, slider->maximum,
                                                        slider->sliderPosition, rect.width() - length,
                                                        slider->upsideDown);
@@ -85,9 +98,15 @@ class ControlCenterSliderStyle final : public QProxyStyle {
         painter->setPen(Qt::NoPen);
         painter->setBrush(QColor(195, 222, 233, 50));
         painter->drawRoundedRect(track, radius, radius);
-        painter->setBrush(QColor(238, 250, 255));
+        painter->setBrush(QColor(248, 253, 255));
         const qreal fillRadius = qMin(radius, filled.width() / 2);
         painter->drawRoundedRect(filled, fillRadius, fillRadius);
+        if (!widget->property(controlSliderCompact).toBool()) {
+            const QRectF handle = subControlRect(control, option, SC_SliderHandle, widget);
+            const qreal diameter = qMin(handle.width(), handle.height());
+            painter->setBrush(QColor(248, 253, 255));
+            painter->drawEllipse(handle.center(), diameter / 2, diameter / 2);
+        }
         painter->restore();
 
         if (slider->state & State_HasFocus) {
@@ -166,46 +185,116 @@ void setControlSliderAppearance(QSlider *slider, bool compact) {
     slider->update();
 }
 
-constexpr int radioListTop = 110;
-constexpr qreal radioErrorWidth = 295;
-constexpr int radioErrorTextSize = 12;
-constexpr int radioErrorGap = 9;
+struct DetailMetrics {
+    const QFont &font;
+    const qreal unit = referenceUnit;
+    const QRectF panel{detailPanelInset, detailTop, 308 * referenceUnit, fullDetailHeight};
+    const qreal padding = 14 * referenceUnit, spacing = 4 * referenceUnit;
+    QRectF body() const { return panel.adjusted(padding, 0, -padding, 0); }
+    int textSize() const { return qRound(13 * unit); }
+    qreal textHeight(const QString &text, int pixels, qreal width, bool bold = false) const {
+        if (text.isEmpty()) return 0;
+        QFont face = font;
+        face.setPixelSize(pixels);
+        face.setWeight(bold ? QFont::DemiBold : QFont::Normal);
+        const QFontMetricsF measure(face);
+        const qreal height = measure.boundingRect(QRectF(0, 0, qMax(1., width), 0),
+            Qt::TextWordWrap | Qt::TextWrapAnywhere, text).height();
+        const int lines = qMax(1, qRound(height / measure.height()));
+        return qCeil(lines * measure.ascent());
+    }
+    qreal headerHeight() const {
+        return qMax(24 * unit, textHeight(QStringLiteral("控制中心"), textSize(), body().width(), true) + 4 * unit);
+    }
+    qreal headerBottom() const { return panel.top() + 40 * unit; }
+    QRectF slider(const QString &id = QStringLiteral("sound")) const {
+        const auto r = body();
+        const qreal leading = id == "display" ? 22.5 : id == "keyboard" ? 25 : 20;
+        const qreal trailing = id == "display" ? 24 : id == "keyboard" ? 27 : 30;
+        const qreal top = id == "display" ? 43 : id == "keyboard" ? 41 : 38.5;
+        return QRectF(r.left() + leading * unit, panel.top() + top * unit,
+                      qMax(0., r.width() - (leading + trailing) * unit), 16 * unit);
+    }
+};
 
-QString radioDetailError(const SystemControlSnapshot &state, bool wifi) {
-    if (!wifi)
-        return state.bluetoothError;
-    if (state.wifiConnected && !state.networkError.isEmpty())
-        return state.wifiName.isEmpty()
-            ? QStringLiteral("Wi-Fi 已连接。") + state.networkError
-            : QStringLiteral("已连接到 %1。").arg(state.wifiName) + state.networkError;
-    return state.networkError;
-}
+struct CompactSliderLayout {
+    enum class Trailing { None, Title, Track };
+    QRectF title, leadingIcon, trailingIcon, track;
 
-int radioErrorHeight(const QFont &widgetFont, const QString &message) {
-    if (message.isEmpty())
-        return 0;
-    QFont font = widgetFont;
-    font.setPixelSize(radioErrorTextSize);
-    const QRect bounds = QFontMetrics(font).boundingRect(
-        QRect(0, 0, qRound(radioErrorWidth), 0), Qt::TextWordWrap, message);
-    return bounds.height();
+    CompactSliderLayout(const QRectF &tile, const QFont &base, Trailing trailing) {
+        QFont font = base;
+        font.setPixelSize(14);
+        font.setWeight(QFont::DemiBold);
+        const qreal textHeight = QFontMetricsF(font).height();
+        const qreal inset = tile.height() * .23;
+        const qreal iconSize = qMin(textHeight, tile.height() / 3);
+        const qreal padding = iconSize / 2;
+        const qreal top = tile.top() + (tile.height() - textHeight - padding - iconSize) / 2;
+        const qreal left = tile.left() + inset;
+        const qreal right = tile.right() - inset;
+        title = QRectF(left, top, qMax(0., right - left - (trailing == Trailing::Title ? iconSize + padding : 0)), textHeight);
+        leadingIcon = QRectF(left, title.bottom() + padding, iconSize, iconSize);
+        if (trailing != Trailing::None)
+            trailingIcon = QRectF(right - iconSize, trailing == Trailing::Track ? leadingIcon.top() : top,
+                                  iconSize, iconSize);
+        const qreal trackRight = right - (trailing == Trailing::Track ? iconSize + padding : 0);
+        track = QRectF(leadingIcon.right() + padding, leadingIcon.top(),
+                       qMax(0., trackRight - leadingIcon.right() - padding), iconSize);
+    }
+};
+
+QString volumeIcon(const SystemControlSnapshot &state) {
+    if (state.muted || state.volume == 0)
+        return QStringLiteral("sound-muted");
+    return state.volume <= 50 ? QStringLiteral("sound-low") : QStringLiteral("sound-high");
 }
 
 QString titleFor(const QString &id) {
     return QHash<QString, QString>{
-        {"wifi", "Wi-Fi"},      {"bluetooth", "蓝牙"},   {"media", "播放中"},
-        {"nearby", "附近共享"}, {"focus", "专注模式"},   {"mirror", "屏幕镜像"},
+        {"wifi", "Wi‑Fi"},      {"bluetooth", "蓝牙"},   {"media", "播放中"},
+        {"nearby", "隔空投送"}, {"focus", "专注模式"},   {"mirror", "屏幕镜像"},
         {"keyboard", "键盘"},   {"voice", "语音备忘录"}, {"sound", "声音"},
         {"display", "显示器"},  {"battery", "电池"},     {"dark", "深色模式"},
-        {"edit", "编辑控制"},   {"airplay", "无线投放"}, {"music", "音乐"},
-        {"screenshot", "截屏"}, {"stage", "台前调度"}, {"energyMode", "能耗模式"}}
+        {"edit", "编辑控制"},   {"airplay", "自动隐藏程序坞"}, {"music", "背景音"},
+        {"screenshot", "截屏"}, {"stage", "台前调度"}, {"energyMode", "能耗模式"},
+        {"mute", "静音"}, {"lock", "锁定屏幕"}, {"desktop", "显示桌面"},
+        {"settings", "设置"}, {"notifications", "通知中心"}, {"input", "输入法"}}
         .value(id, id);
 }
 QStringList defaultControls() {
-    return {"wifi",  "media", "bluetooth",  "nearby",   "focus", "airplay",
-            "music", "dark",  "screenshot", "keyboard", "stage", "mirror",
-            "voice", "sound", "display",    "battery", "energyMode"};
+    return {"wifi", "media", "bluetooth", "focus", "airplay", "dark", "screenshot", "stage", "mirror",
+            "sound", "display", "battery", "energyMode", "mute", "lock", "desktop", "settings", "notifications", "input"};
 }
+QStringList additionalControls() { return {"mute", "lock", "desktop", "settings", "notifications", "input"}; }
+QSize initialSpan(const QString &id) {
+    if (id == "media") return QSize(2, 2);
+    if (id == "display") return QSize(4, 1);
+    if (QStringList{"wifi", "bluetooth", "focus", "sound", "battery", "energyMode"}.contains(id)) return QSize(2, 1);
+    return QSize(1, 1);
+}
+QSize savedSpan(const QString &id) {
+    const QString text = ShellPreferences::instance()->value("shell/controls/sizes").toMap().value(id).toString();
+    const auto parts = text.split('x');
+    if (parts.size() == 2) {
+        const QSize span(parts[0].toInt(), parts[1].toInt());
+        if (span.width() > 0 && span.height() > 0)
+            return ControlLayout::normalizedSize(id, span);
+    }
+    return initialSpan(id);
+}
+QString categoryFor(const QString &id) {
+    if (id == "media") return QStringLiteral("播放中");
+    if (id == "battery" || id == "energyMode") return QStringLiteral("电池");
+    if (id == "wifi" || id == "bluetooth" || id == "mirror") return QStringLiteral("连接状态");
+    if (id == "sound" || id == "mute") return QStringLiteral("声音");
+    if (id == "display" || id == "dark") return QStringLiteral("显示与亮度");
+    if (id == "focus") return QStringLiteral("专注模式");
+    if (id == "screenshot") return QStringLiteral("截屏");
+    if (id == "airplay" || id == "desktop" || id == "stage") return QStringLiteral("桌面与访达");
+    if (id == "lock") return QStringLiteral("锁定屏幕");
+    return QStringLiteral("实用工具");
+}
+
 QStringList controlOrder() {
     const QStringList defaults = defaultControls();
     QStringList order = ShellPreferences::instance()->value("shell/controls/order").toStringList();
@@ -216,48 +305,26 @@ QStringList controlOrder() {
             order.append(id);
     return order;
 }
-struct EditorMetrics {
-    qreal inset, gap, rowHeight, headerHeight, footerHeight, suggestionHeight, buttonWidth, buttonHeight;
-    int titleSize, rowTextSize;
-    explicit EditorMetrics(const QFont &base) {
-        inset = ShellAppearance::number("control.editorPadding");
-        gap = ShellAppearance::number("control.editorRowGap");
-        titleSize = qRound(ShellAppearance::number("control.editorTitleSize"));
-        rowTextSize = qRound(ShellAppearance::number("control.editorTextSize"));
-        QFont rowFont(base);
-        rowFont.setPixelSize(rowTextSize);
-        const QFontMetricsF rows(rowFont);
-        QFont titleFont(base);
-        titleFont.setPixelSize(titleSize);
-        titleFont.setWeight(QFont::DemiBold);
-        headerHeight = QFontMetricsF(titleFont).height() + gap;
-        rowHeight = rows.height() + 2 * gap;
-        suggestionHeight = ShellPreferences::instance()->value("shell/controls/suggestions", true).toBool()
-            ? rowHeight + gap : 0;
-        QFont buttonFont(base);
-        buttonFont.setPixelSize(13); // ShellSurface::button label font.
-        buttonFont.setWeight(QFont::DemiBold);
-        const QFontMetricsF buttons(buttonFont);
-        buttonWidth = buttons.horizontalAdvance(QStringLiteral("恢复默认控制")) + 2 * inset;
-        buttonHeight = buttons.height() + 2 * gap;
-        footerHeight = buttonHeight + gap;
-    }
-    qreal height(qsizetype rows) const {
-        return 2 * inset + headerHeight + gap + suggestionHeight + rows * rowHeight + footerHeight;
-    }
-};
 
 QStringList hiddenControls() {
     const auto *prefs = ShellPreferences::instance();
     const auto saved = prefs->value("shell/controls/hidden");
     auto hidden = saved.isValid() ? saved.toStringList() : QStringList{"battery"};
+    const auto added = prefs->value("shell/controls/added").toStringList();
+    for (const auto &id : additionalControls()) if (!added.contains(id)) hidden.append(id);
     if (!prefs->value("shell/controls/energyModeVisible", false).toBool())
         hidden.append("energyMode");
+    hidden.removeDuplicates();
     return hidden;
 }
 
 void setControlVisible(const QString &id, bool visible) {
     auto *prefs = ShellPreferences::instance();
+    if (additionalControls().contains(id)) {
+        auto added = prefs->value("shell/controls/added").toStringList();
+        added.removeAll(id); if (visible) added.append(id);
+        prefs->setValue("shell/controls/added", added);
+    }
     if (id == "energyMode") {
         prefs->setValue("shell/controls/energyModeVisible", visible);
         return;
@@ -289,6 +356,7 @@ ControlCenter::ControlCenter(SystemControls *system, std::function<void(const QS
     setAccessibleName(QStringLiteral("控制中心"));
     setProperty("windowTransitionsExcluded", true);
     setDismissOnOutside(true);
+    setAcceptDrops(true);
     if (m_bar)
         connect(m_bar, &MenuBarWindow::controlAnchorChanged, this, &ControlCenter::updateAnchorFromBar);
     m_volume = new ControlCenterSlider(this);
@@ -315,12 +383,15 @@ ControlCenter::ControlCenter(SystemControls *system, std::function<void(const QS
         m_system->requestBrightness(value, target);
     });
     connect(m_system, &SystemControls::changed, this, [this] {
+        if (m_available != availableControls()) { buildTiles(); updateShapes(); updateGallery(); }
         synchronizeDetailHeight();
         updateSliders();
         update();
     });
-    connect(SystemMediaSession::instance(), &SystemMediaSession::changed, this,
-            qOverload<>(&QWidget::update));
+    connect(SystemMediaSession::instance(), &SystemMediaSession::changed, this, [this] {
+        synchronizeDetailHeight();
+        update();
+    });
     connect(ShellPreferences::instance(), &ShellPreferences::changed, this,
             [this](const QString &key) {
                 if (key == "shell/motion" && !ShellPreferences::instance()->motion()) {
@@ -331,7 +402,7 @@ ControlCenter::ControlCenter(SystemControls *system, std::function<void(const QS
                     if (m_dismissing || m_visibilityAnimation.state() != QAbstractAnimation::Stopped)
                         animateVisibility(!m_dismissing);
                 }
-                if (key == "shell/controls/order" || key == "shell/controls/hidden"
+                if (key.startsWith("shell/controls/")
                     || key == "shell/controls/energyModeVisible") {
                     buildTiles();
                     updateShapes();
@@ -340,21 +411,49 @@ ControlCenter::ControlCenter(SystemControls *system, std::function<void(const QS
                     synchronizeDetailHeight();
                 update();
             });
-    m_heightAnimation.setEasingCurve(ShellMotion::curve("out"));
+    m_heightAnimation.setEasingCurve(QEasingCurve::Linear);
     connect(&m_heightAnimation, &QVariantAnimation::valueChanged, this, [this](const QVariant& height) {
-        m_destination.setHeight(height.toReal());
+        const auto state = ControlMotion::sample(m_heightStart, m_heightInitialVelocity, m_heightTarget,
+                                                  height.toReal(), m_heightResponse);
+        m_heightVelocity = state.velocity;
+        m_destination.setHeight(qMax(1., state.position));
         updateShapes();
         update();
     });
-    m_animation.setEasingCurve(ShellMotion::curve("standard"));
+    m_animation.setEasingCurve(QEasingCurve::Linear);
     connect(&m_animation, &QVariantAnimation::valueChanged, this, [this](const QVariant &value) {
-        m_progress = value.toReal();
+        const auto state = ControlMotion::sample(m_springStart, m_springInitialVelocity, m_springTarget,
+                                                  value.toReal(), m_springResponse);
+        m_springVelocity = state.velocity;
+        m_progress = qBound(0., state.position, 1.);
         updateShapes();
         update();
         setProperty("sharedElementProgress", m_progress);
         setProperty("sharedElementFrames", property("sharedElementFrames").toULongLong() + 1);
     });
-    connect(&m_animation, &QVariantAnimation::finished, this, &ControlCenter::finishSharedTransition);
+    connect(&m_animation, &QVariantAnimation::finished, this, [this] {
+        m_progress = m_springTarget; m_springVelocity = 0;
+        finishSharedTransition();
+    });
+    connect(&m_heightAnimation, &QVariantAnimation::finished, this, [this] {
+        m_destination.setHeight(m_heightTarget); m_heightVelocity = 0;
+        updateShapes(); update();
+    });
+    m_gridAnimation.setEasingCurve(QEasingCurve::Linear);
+    connect(&m_gridAnimation, &QVariantAnimation::valueChanged, this, [this](const QVariant &seconds) {
+        const qreal progress = ControlMotion::sample(0, 0, 1, seconds.toReal()).position;
+        for (auto &tile : m_tiles) {
+            const QRectF target = m_gridTargets.value(tile.id, tile.rect);
+            const QRectF source = m_gridSources.value(tile.id, target);
+            tile.rect = QRectF(source.topLeft() + (target.topLeft() - source.topLeft()) * progress,
+                               source.size() + (target.size() - source.size()) * progress);
+        }
+        updateShapes(); update();
+    });
+    connect(&m_gridAnimation, &QVariantAnimation::finished, this, [this] {
+        for (auto &tile : m_tiles) tile.rect = m_gridTargets.value(tile.id, tile.rect);
+        updateShapes(); update();
+    });
     m_visibilityAnimation.setEasingCurve(ShellMotion::curve("standard"));
     connect(&m_visibilityAnimation, &QVariantAnimation::valueChanged, this,
             [this](const QVariant &opacity) { setWindowOpacity(opacity.toReal()); });
@@ -367,89 +466,102 @@ ControlCenter::ControlCenter(SystemControls *system, std::function<void(const QS
     buildTiles();
     updateShapes();
 }
-void ControlCenter::buildTiles() {
-    if (m_building)
-        return;
-    m_building = true;
-    const QStringList order = controlOrder();
-    const QStringList hidden = hiddenControls();
-    const auto objects = m_tileObjects;
-    for (const auto &t : m_tiles) {
-        setGlassObjectVisible(t.object, false);
+QStringList ControlCenter::availableControls() const {
+    auto ids = defaultControls();
+    const auto &state = m_system->snapshot();
+    if (state.initialized) {
+        if (!state.wifiAvailable) ids.removeAll("wifi");
+        if (!state.bluetoothAvailable) ids.removeAll("bluetooth");
+        if (!state.audioAvailable) { ids.removeAll("sound"); ids.removeAll("mute"); }
+        if (!state.brightnessAvailable) ids.removeAll("display");
+        if (!state.hasBattery) ids.removeAll("battery");
+        if (!state.energySaverKnown) ids.removeAll("energyMode");
     }
+    return ids;
+}
+void ControlCenter::buildTiles() {
+    if (m_building) return;
+    m_building = true;
+    m_gridAnimation.stop();
+    QHash<QString, QRectF> previousRects;
+    for (const auto &tile : m_tiles) previousRects.insert(tile.id, tile.rect);
+    m_available = availableControls();
+    const QStringList hidden = hiddenControls();
+    for (const auto &tile : m_tiles) setGlassObjectVisible(tile.object, false);
     m_tiles.clear();
     const qreal gap = ShellAppearance::number("control.tileGap");
     const qreal top = ShellAppearance::number("control.gridTop");
     const qreal tileHeight = ShellAppearance::number("control.tileHeight");
-    const qreal columnWidth = (canvasWidth - 2 * detailInset + gap) / gridColumns - gap;
-    const qreal roundSize = qMin(columnWidth, tileHeight);
-    QVector<std::array<bool, gridColumns>> used(defaultControls().size() * 2, std::array<bool, gridColumns>{});
+    const qreal cellWidth = (canvasWidth - 2 * detailInset + gap) / gridColumns - gap;
+    const qreal roundSize = qMin(cellWidth, tileHeight);
+    QVector<std::array<bool, gridColumns>> occupied(64, std::array<bool, gridColumns>{});
+    const auto positions = ShellPreferences::instance()->value("shell/controls/positions").toMap();
     qreal bottom = top;
-    for (const QString &id : order) {
-        if (hidden.contains(id) || !defaultControls().contains(id))
-            continue;
-        const bool round =
-            QStringList{"airplay", "music", "dark", "screenshot", "stage", "mirror"}.contains(id);
-        const int columns = id == "display" ? gridColumns : round ? 1 : 2;
-        const int rows = id == "media" ? 2 : 1;
-        int x = 0, y = 0;
-        bool found = false;
-        for (y = 0; y + rows <= used.size() && !found; ++y)
-            for (x = 0; x < gridColumns && !found; ++x) {
-                if (x + columns > gridColumns)
-                    continue;
-                bool free = true;
-                for (int j = 0; j < rows; ++j)
-                    for (int k = 0; k < columns; ++k)
-                        if (used[y + j][x + k])
-                            free = false;
-                if (free) {
-                    for (int j = 0; j < rows; ++j)
-                        for (int k = 0; k < columns; ++k)
-                            used[y + j][x + k] = true;
-                    found = true;
-                    break;
-                }
-            }
-        if (!found)
-            continue;
-        --y;
-        const qreal offsetX = round ? (columnWidth - roundSize) / 2 : 0;
-        const qreal offsetY = round ? (tileHeight - roundSize) / 2 : 0;
-        const QRectF rect(detailInset + x * (columnWidth + gap) + offsetX,
-                          top + y * (tileHeight + gap) + offsetY,
-                          round ? roundSize : columns * (columnWidth + gap) - gap,
-                          round ? roundSize : rows * (tileHeight + gap) - gap);
-        bottom = qMax(bottom, rect.bottom());
-        int object = objects.value(id, -1);
-        if (object < 0)
-            object = addGlassObject({}, {});
-        m_tileObjects.insert(id, object);
-        m_tiles.append({id, titleFor(id), rect, object});
+    for (const auto &id : controlOrder()) {
+        if (hidden.contains(id) || !m_available.contains(id)) continue;
+        const QSize span = savedSpan(id);
+        const auto fits = [&](int x, int y) {
+            if (x < 0 || y < 0 || x + span.width() > gridColumns || y + span.height() > occupied.size()) return false;
+            for (int j=0;j<span.height();++j) for(int i=0;i<span.width();++i) if(occupied[y+j][x+i]) return false;
+            return true;
+        };
+        int column=-1,row=-1;
+        const auto saved = positions.value(id).toString().split(',');
+        if(saved.size()==2) {
+            bool validX=false,validY=false;
+            const int x=saved[0].toInt(&validX),y=saved[1].toInt(&validY);
+            if(validX&&validY&&fits(x,y)) {column=x;row=y;}
+        }
+        if(column<0) for(int y=0;y<occupied.size()&&column<0;++y) for(int x=0;x<gridColumns&&column<0;++x)
+            if(fits(x,y)){column=x;row=y;}
+        if(column<0) continue;
+        for(int j=0;j<span.height();++j) for(int i=0;i<span.width();++i) occupied[row+j][column+i]=true;
+        const bool round = span == QSize(1,1);
+        const qreal offsetX=round?(cellWidth-roundSize)/2:0, offsetY=round?(tileHeight-roundSize)/2:0;
+        const QRectF rect(detailInset+column*(cellWidth+gap)+offsetX,top+row*(tileHeight+gap)+offsetY,
+            round?roundSize:span.width()*(cellWidth+gap)-gap,round?roundSize:span.height()*(tileHeight+gap)-gap);
+        bottom=qMax(bottom,rect.bottom());
+        int object=m_tileObjects.value(id,-1);
+        if(object<0)object=addGlassObject({},{});
+        m_tileObjects.insert(id,object);
+        m_tiles.append({id,titleFor(id),rect,object,QPoint(column,row),span});
     }
-    QFont editorFont = font();
-    editorFont.setPixelSize(qRound(ShellAppearance::number("control.editorTextSize")));
-    editorFont.setWeight(QFont::DemiBold);
-    const QFontMetricsF metrics(editorFont);
-    const qreal padding = ShellAppearance::number("control.editorPadding");
-    const qreal editorWidth = metrics.horizontalAdvance(QStringLiteral("编辑控制")) + 2 * padding;
-    const qreal editorHeight = metrics.height() + padding;
-    const qreal editorGap = m_tiles.isEmpty() ? 0 : ShellAppearance::number("control.editorGap");
-    m_editorRect = QRectF((canvasWidth - editorWidth) / 2, bottom + editorGap,
-                          editorWidth, editorHeight);
-    m_rootHeight = m_editorRect.bottom() + padding;
-    if (!m_detail.isEmpty()) {
-        updateDetailSource();
-        m_rootFrame = {};
+    QFont face=font();face.setPixelSize(qRound(ShellAppearance::number("control.editorTextSize")));face.setWeight(QFont::DemiBold);
+    const QFontMetricsF metrics(face);
+    const qreal padding=ShellAppearance::number("control.editorPadding");
+    const qreal width=metrics.horizontalAdvance(QStringLiteral("编辑控制"))+2*padding;
+    const qreal height=qMax(metrics.height()+4*referenceUnit,24*referenceUnit);
+    const qreal editorGap=m_tiles.isEmpty()?0:ShellAppearance::number("control.editorGap");
+    m_editorRect=QRectF((canvasWidth-width)/2,bottom+editorGap,width,height);
+    m_rootHeight=m_editorRect.bottom()+padding;
+    if(!m_detail.isEmpty()){updateDetailSource();m_rootFrame={};}
+    if(isVisible()){const QRect area=anchoredGeometry();setFixedSize(area.size());move(area.topLeft());}
+    auto *preferences = ShellPreferences::instance();
+    auto sizes = preferences->value("shell/controls/sizes").toMap();
+    bool migrated = false;
+    for (const auto &id : defaultControls()) {
+        if (!sizes.contains(id)) continue;
+        const auto normalized = savedSpan(id);
+        const QString value = QStringLiteral("%1x%2").arg(normalized.width()).arg(normalized.height());
+        if (sizes.value(id).toString() != value) { sizes.insert(id, value); migrated = true; }
     }
-    if (isVisible()) {
-        const QRect geometry = anchoredGeometry();
-        setFixedSize(geometry.size());
-        move(geometry.topLeft());
+    if (migrated) preferences->setValue("shell/controls/sizes", sizes);
+    m_building=false;
+    m_gridSources = previousRects; m_gridTargets.clear();
+    bool moving = false;
+    for (const auto &tile : m_tiles) {
+        m_gridTargets.insert(tile.id, tile.rect);
+        moving |= previousRects.contains(tile.id) && previousRects.value(tile.id) != tile.rect;
     }
-    m_building = false;
-    setProperty("controlTileCount", m_tiles.size());
+    if (moving && m_editing && isVisible() && ShellMotion::enabled()) {
+        for (auto &tile : m_tiles) tile.rect = previousRects.value(tile.id, tile.rect);
+        const qreal seconds = ControlMotion::settlingSeconds(0, 0, 1);
+        m_gridAnimation.setDuration(qRound(seconds * 1000));
+        m_gridAnimation.setStartValue(0.); m_gridAnimation.setEndValue(seconds); m_gridAnimation.start();
+    }
+    setProperty("controlTileCount",m_tiles.size());
 }
+
 QRect ControlCenter::anchoredGeometry() {
     auto *target = m_targetScreen ? m_targetScreen.data() : QGuiApplication::primaryScreen();
     if (!target)
@@ -463,16 +575,31 @@ QRect ControlCenter::anchoredGeometry() {
     const int top = qBound(area.top(), idealTop, area.bottom());
     const int availableHeight = qMax(1, area.bottom() + 1 - top - margin);
     const int availableWidth = qMax(1, area.width() - 2 * margin);
-    const qreal canvasHeight = qMax(m_rootHeight, detailTop + fullDetailHeight + detailInset);
+
     const qreal preferredScale = ShellAppearance::number("control.preferredWidth") / canvasWidth;
-    m_scale = qMin(preferredScale, qMin(availableHeight / canvasHeight, availableWidth / canvasWidth));
+    const DetailMetrics metrics{font()};
+    const qreal minimumCanvasHeight = metrics.slider().bottom() + metrics.headerHeight() + 4 * metrics.padding;
+    m_scale = qMin(preferredScale, qMin(availableHeight / qMax(minimumCanvasHeight, m_rootHeight),
+                                        availableWidth / canvasWidth));
+    const qreal limit = qMin(availableHeight / m_scale - detailTop - detailInset, fullDetailHeight);
+    if (!qFuzzyCompare(m_detailHeightLimit, limit)) {
+        m_detailHeightLimit = limit;
+        if (!m_detail.isEmpty() && !m_destination.isEmpty()) {
+            m_heightAnimation.stop();
+            m_destination.setHeight(detailHeight(m_detail));
+        }
+    }
+    const qreal canvasHeight = qMax(m_rootHeight, detailTop + limit + detailInset);
     const QSize size(qMax(1, qRound(canvasWidth * m_scale)),
                      qMax(1, qRound(canvasHeight * m_scale)));
-    const int x = qMax(area.left(), area.right() + 1 - margin - size.width());
+    const int maxX = area.right() + 1 - margin - size.width();
+    const int directX = m_anchor.right() + 1 - size.width() + qRound(detailInset * m_scale);
+    const int x = m_anchorItem.isEmpty() || m_anchor.isEmpty()
+        ? maxX : qBound(area.left() + margin, directX, maxX);
     return QRect(QPoint(x, top), size);
 }
 void ControlCenter::updateAnchorFromBar() {
-    m_anchor = m_bar->anchorFor("control");
+    m_anchor = m_bar->anchorFor(m_anchorItem.isEmpty() ? QStringLiteral("control") : m_anchorItem);
     const auto previousScreen = m_targetScreen;
     m_targetScreen = m_bar->targetScreen();
     if (!isVisible())
@@ -485,16 +612,27 @@ void ControlCenter::updateAnchorFromBar() {
     move(geometry.topLeft());
     updateShapes();
 }
+bool ControlCenter::hasPopupFocus() const {
+    return isActiveWindow() || (m_editing && m_gallery && (m_gallery->isActiveWindow() || m_gallery->isDragging()));
+}
+bool ControlCenter::containsPopupPress(const QPoint &point) const {
+    const QPointF local = QPointF(mapFromGlobal(point)) / m_scale;
+    if (!m_detail.isEmpty()) return m_current.contains(local);
+    if (!m_editing && editorButtonRect().contains(local)) return true;
+    return std::any_of(m_tiles.cbegin(), m_tiles.cend(), [&local](const Tile &tile) { return tile.rect.contains(local); });
+}
 bool ControlCenter::isOutsidePressExempt(const QPoint &point) const {
-    return m_bar && m_bar->opensControlAt(point);
+    return (m_gallery && m_gallery->isVisible() && m_gallery->geometry().contains(point)) ||
+           (m_bar && m_bar->opensControlAt(point));
 }
 void ControlCenter::open(const QString &control, const QRect &anchor, QScreen *target) {
     const bool opening = !isVisible();
     const bool switchingDetail = !opening && !m_dismissing && control != "control";
     m_dismissing = false;
+    m_anchorItem = control == "control" ? QString() : control;
     if (m_bar) {
         m_bar->setControlPanelOpen(true, control);
-        m_anchor = m_bar->anchorFor("control");
+        m_anchor = m_bar->anchorFor(control);
         m_targetScreen = m_bar->targetScreen();
     } else {
         m_anchor = anchor;
@@ -509,14 +647,16 @@ void ControlCenter::open(const QString &control, const QRect &anchor, QScreen *t
     }
     m_heightAnimation.stop();
     m_animation.stop();
-    m_detail = control == "control" ? QString() : control;
+    m_detail = control == "control" || !availableControls().contains(control) ? QString() : control;
+    m_otherWifiExpanded = false;
     m_progress = m_detail.isEmpty() ? 0 : 1;
+    m_springTarget = m_progress; m_springVelocity = m_heightVelocity = 0;
     m_detailScroll = 0;
     m_rootFrame = {};
     m_hits.clear();
     m_hover = m_keyboard = -1;
     if (!m_detail.isEmpty())
-        m_destination = QRectF(detailInset, detailTop, canvasWidth - 2 * detailInset, detailHeight(m_detail));
+        m_destination = QRectF(detailPanelInset, detailTop, 308 * referenceUnit, detailHeight(m_detail));
     buildTiles();
     const QRect geometry = anchoredGeometry();
     if (opening)
@@ -526,10 +666,12 @@ void ControlCenter::open(const QString &control, const QRect &anchor, QScreen *t
         m_targetScreen ? m_targetScreen->name() : QStringLiteral(""));
     finishSharedTransition();
     animateVisibility(true);
+    if (control == "edit") startEditing();
 }
 void ControlCenter::dismiss() {
     if (!isVisible() || m_dismissing)
         return;
+    finishEditing();
     m_dismissing = true;
     m_animation.stop();
     m_heightAnimation.stop();
@@ -560,38 +702,9 @@ void ControlCenter::animateVisibility(bool show) {
     }
     m_visibilityAnimation.start();
 }
-qreal ControlCenter::detailHeight(const QString &id) const {
-    const auto &state = m_system->snapshot();
-    if (id == "wifi" || id == "bluetooth") {
-        const bool wifi = id == "wifi";
-        const QString error = radioDetailError(state, wifi);
-        const int errorHeight = radioErrorHeight(font(), error);
-        const int rowCount = qMax(1, int(wifi ? state.networks.size() : state.devices.size()));
-        const int rowStep = wifi ? 53 : 55;
-        const int footer = wifi ? 132 : 80;
-        const int listOrigin = radioListTop + (errorHeight ? errorHeight + radioErrorGap : 0);
-        const qreal content = listOrigin + rowCount * rowStep + footer - detailTop;
-        return qBound(wifi ? 300. : 225., content, fullDetailHeight);
-    }
-    if (id == "edit")
-        return qMin(fullDetailHeight, EditorMetrics(font()).height(controlOrder().size()));
-    if (id == "focus")
-        return 320;
-    if (id == "dark")
-        return 292;
-    if (id == "display")
-        return 480;
-    if (id == "battery")
-        return showEnergyModeInBatteryDetail(state) ? 350 : 295;
-    if (id == "energyMode")
-        return 225;
-    if (id == "sound")
-        return qMin(fullDetailHeight, 417. + qMax(1, int(state.outputs.size())) * 57.);
-    if (id == "media" || id == "music")
-        return 550;
-    if (QStringList{"nearby", "keyboard", "mirror", "airplay", "voice"}.contains(id))
-        return 370;
-    return fullDetailHeight;
+qreal ControlCenter::detailHeight(const QString &id) {
+    if (id == "edit") return m_rootHeight;
+    return qMin(m_detailHeightLimit, layoutDetail(nullptr, id));
 }
 QRectF ControlCenter::editorButtonRect() const {
     return m_editorRect;
@@ -606,6 +719,9 @@ void ControlCenter::updateDetailSource() {
     m_sourceRadius = qMin(qMin(m_source.width(), m_source.height()), ShellAppearance::number("control.tileHeight")) / 2;
 }
 void ControlCenter::openDetail(const QString &id) {
+    if (id == "edit") { startEditing(); return; }
+    if (!availableControls().contains(id)) return;
+    if (m_gridAnimation.state() == QAbstractAnimation::Running) m_gridAnimation.setCurrentTime(m_gridAnimation.duration());
     if (m_dismissing || (m_detail == id && m_progress >= 1 &&
                         m_animation.state() == QAbstractAnimation::Stopped))
         return;
@@ -622,14 +738,16 @@ void ControlCenter::openDetail(const QString &id) {
         }
         m_detail = id;
         m_detailScroll = 0;
+        m_otherWifiExpanded = false;
         updateDetailSource();
-        m_destination = QRectF(detailInset, detailTop, canvasWidth - 2 * detailInset, detailHeight(id));
+        m_destination = QRectF(detailPanelInset, detailTop, 308 * referenceUnit, detailHeight(id));
     }
     m_system->setDetailsVisible(true, id);
     setProperty("controlDetail", m_detail);
     animateDetail(1);
 }
 void ControlCenter::back() {
+    if (m_editing) { finishEditing(); return; }
     if (m_detail.isEmpty() || m_dismissing)
         return;
     m_heightAnimation.stop();
@@ -637,28 +755,24 @@ void ControlCenter::back() {
     animateDetail(0);
 }
 void ControlCenter::animateDetail(qreal end) {
-    if (m_animation.state() == QAbstractAnimation::Running &&
-        m_animation.endValue().toReal() == end)
-        return;
+    if (m_animation.state() == QAbstractAnimation::Running && m_springTarget == end) return;
     m_animation.stop();
-    m_hits.clear();
-    m_hover = m_keyboard = -1;
-    const qreal start = m_progress;
-    const int duration = ShellMotion::duration(
-        end > start ? "motion.controlExpandMs" : "motion.controlReturnMs", qAbs(end - start));
-    if (!duration) {
-        m_progress = end;
-        finishSharedTransition();
-        return;
+    m_hits.clear(); m_hover = m_keyboard = -1;
+    const char *metric = end > m_progress ? "motion.controlExpandMs" : "motion.controlReturnMs";
+    const qreal timingScale = ShellAppearance::number(metric) / (end > m_progress ? 270. : 230.);
+    m_springResponse = ControlMotion::response * qMax(.01, timingScale);
+    m_springStart = m_progress;
+    m_springInitialVelocity = m_springVelocity;
+    m_springTarget = end;
+    if (!ShellMotion::enabled() || timingScale <= 0) {
+        m_progress = end; m_springVelocity = 0; finishSharedTransition(); return;
     }
-    m_volume->hide();
-    m_brightness->hide();
+    const qreal seconds = ControlMotion::settlingSeconds(m_springStart, m_springInitialVelocity, end, m_springResponse);
+    m_volume->hide(); m_brightness->hide();
     {
         const QSignalBlocker blocker(&m_animation);
-        m_animation.setDuration(qMax(ShellMotion::duration("motion.controlMinimumMs"), duration));
-        m_animation.setStartValue(start);
-        m_animation.setEndValue(end);
-        m_animation.setCurrentTime(0);
+        m_animation.setDuration(qMax(1, qRound(seconds * 1000)));
+        m_animation.setStartValue(0.); m_animation.setEndValue(seconds); m_animation.setCurrentTime(0);
     }
     m_animation.start();
 }
@@ -666,6 +780,11 @@ void ControlCenter::finishSharedTransition() {
     if (m_progress <= .001) {
         m_detail.clear();
         m_rootFrame = {};
+        if (m_bar && !m_anchorItem.isEmpty()) {
+            m_anchorItem.clear();
+            m_bar->setControlPanelOpen(true);
+            updateAnchorFromBar();
+        }
     }
     setProperty("sharedElementProgress", m_progress);
     setProperty("controlDetail", m_detail);
@@ -676,38 +795,35 @@ void ControlCenter::finishSharedTransition() {
     update();
 }
 void ControlCenter::synchronizeDetailHeight() {
-    if (!isVisible() || m_dismissing || m_progress < .999
-        || m_animation.state() == QAbstractAnimation::Running
-        || (m_detail != "wifi" && m_detail != "bluetooth" && m_detail != "sound"
-            && m_detail != "battery" && m_detail != "edit")) return;
-    const qreal height = detailHeight(m_detail);
-    if (m_heightAnimation.state() == QAbstractAnimation::Running
-        && qFuzzyCompare(m_heightAnimation.endValue().toReal(), height)) return;
-    if (qFuzzyCompare(m_destination.height(), height)) {
-        m_heightAnimation.stop();
-        return;
+    if (!isVisible() || m_dismissing || m_progress < .999 || m_animation.state() == QAbstractAnimation::Running || m_detail.isEmpty()) return;
+    const qreal target = detailHeight(m_detail);
+    if (m_heightAnimation.state() == QAbstractAnimation::Running && qFuzzyCompare(m_heightTarget, target)) return;
+    if (qFuzzyCompare(m_destination.height(), target)) { m_heightAnimation.stop(); m_heightVelocity = 0; return; }
+    m_heightStart = m_destination.height();
+    m_heightInitialVelocity = m_heightVelocity; m_heightTarget = target;
+    const qreal timingScale = ShellAppearance::number("motion.controlHeightMs") / 160.;
+    m_heightResponse = ControlMotion::response * qMax(.01, timingScale);
+    m_heightAnimation.stop();
+    if (!ShellMotion::enabled() || timingScale <= 0) {
+        m_destination.setHeight(target); m_heightVelocity = 0; updateShapes(); return;
     }
-    const qreal start = m_destination.height();
+    const qreal seconds = ControlMotion::settlingSeconds(m_heightStart, m_heightInitialVelocity, target, m_heightResponse);
     {
         const QSignalBlocker blocker(&m_heightAnimation);
-        m_heightAnimation.stop();
-        m_heightAnimation.setDuration(ShellMotion::duration("motion.controlHeightMs"));
-        m_heightAnimation.setStartValue(start);
-        m_heightAnimation.setEndValue(height);
-        m_heightAnimation.setCurrentTime(0);
+        m_heightAnimation.setDuration(qMax(1, qRound(seconds * 1000)));
+        m_heightAnimation.setStartValue(0.); m_heightAnimation.setEndValue(seconds); m_heightAnimation.setCurrentTime(0);
     }
     m_heightAnimation.start();
-    if (!m_heightAnimation.duration()) {
-        m_destination.setHeight(height);
-        updateShapes();
-    }
 }
 void ControlCenter::updateShapes() {
     const bool expanded = !m_detail.isEmpty();
-    // Reuse the detail surface for the root edit capsule, including an empty grid.
-    setGlassObjectVisible(0, true);
+    // Editing leaves only the live tiles and their handles, as in the native gallery.
+    setControlCenterCompositionEnabled(true);
+    setGlassObjectContinuousCorners(0, true);
+    setGlassObjectVisible(0, expanded || !m_editing);
     for (const auto &t : m_tiles) {
         setGlassObjectVisible(t.object, !expanded);
+        setGlassObjectContinuousCorners(t.object, true);
         setGlassObjectGeometry(t.object, t.rect.topLeft() * m_scale, t.rect.size() * m_scale);
         setGlassObjectCornerRadius(t.object, float(qMin(t.rect.width(), ShellAppearance::number("control.tileHeight")) * m_scale / 2));
     }
@@ -733,22 +849,23 @@ void ControlCenter::updateSliders() {
         if (!slider->isSliderDown())
             slider->setValue(value);
     };
-    synchronize(m_volume, state.audioAvailable, state.volume);
+    synchronize(m_volume, state.audioAvailable, state.muted ? 0 : state.volume);
     synchronize(m_brightness, state.brightnessAvailable, state.brightness);
     QRectF volume, brightness;
     if (m_detail.isEmpty()) {
         for (const auto &t : m_tiles)
-            if (t.id == "sound")
-                volume = t.rect.adjusted(44, 41, -18, -9);
-            else if (t.id == "display")
-                brightness = t.rect.adjusted(43, 41, -32, -9);
+            if (t.id == "sound" && t.rect.width() >= 100)
+                volume = CompactSliderLayout(t.rect, font(), CompactSliderLayout::Trailing::Title).track;
+            else if (t.id == "display" && t.rect.width() >= 100)
+                brightness = CompactSliderLayout(t.rect, font(), CompactSliderLayout::Trailing::Track).track;
     } else if (m_progress > .999) {
         if (m_detail == "sound")
-            volume = QRectF(58, 120, 265, 28);
+            volume = DetailMetrics{font()}.slider("sound");
         if (m_detail == "display")
-            brightness = QRectF(58, 120, 265, 28);
+            brightness = DetailMetrics{font()}.slider("display");
     }
     auto position = [&](QSlider *slider, QRectF rect) {
+        slider->setAttribute(Qt::WA_TransparentForMouseEvents, m_editing);
         if (!rect.isEmpty())
             setControlSliderAppearance(slider, m_detail.isEmpty());
         slider->setVisible(isVisible() && !m_dismissing && !rect.isEmpty() &&
@@ -760,52 +877,123 @@ void ControlCenter::updateSliders() {
     position(m_volume, volume);
     position(m_brightness, brightness);
 }
-void ControlCenter::paintTile(QPainter &p, const Tile &tile) {
+void ControlCenter::paintTile(QPainter &p, const Tile &tile, bool preview) {
     const auto &state = m_system->snapshot();
     const QRectF r = tile.rect;
     const QString id = tile.id;
+    const bool active = (id == "wifi" && state.wifiOn) || (id == "bluetooth" && state.bluetoothOn) ||
+        (id == "focus" && ShellPreferences::instance()->value("shell/focus").toBool()) ||
+        (id == "dark" && ShellPreferences::instance()->dark()) ||
+        (id == "energyMode" && state.energySaverActive) || (id == "mute" && state.muted) ||
+        (id == "airplay" && ShellPreferences::instance()->value("shell/dock/autoHide").toBool()) ||
+        (id == "stage" && ShellPreferences::instance()->value("shell/stage/enabled").toBool());
+    const QColor glyphInk = active
+        ? (id == "wifi" || id == "bluetooth" || id == "focus"
+            ? ShellPreferences::instance()->accent() : QColor(18, 23, 28)) : ink();
     if (r.width() < 100) {
-        const bool active =
-            (id == "dark" && ShellPreferences::instance()->dark()) ||
-            (id == "stage" && ShellPreferences::instance()->value("shell/stage/enabled").toBool());
         if (active) {
             p.setPen(Qt::NoPen);
             p.setBrush(QColor(248, 253, 255));
             p.drawEllipse(r);
         }
-        glyph(p, r.adjusted(18, 18, -18, -18), id,
-              active ? ShellPreferences::instance()->accent() : ink());
+        const qreal iconInset = r.height() * .26;
+        glyph(p, r.adjusted(iconInset, iconInset, -iconInset, -iconInset),
+              id == "airplay" && active ? QStringLiteral("dock-hide") : id == "sound" ? volumeIcon(state)
+                : id == "display" ? QStringLiteral("sun-max") : id,
+              glyphInk);
         return;
     }
     if (id == "sound" || id == "display" || id == "keyboard") {
-        label(p, QRectF(r.x() + 17, r.y() + 9, r.width() - 34, 24), tile.title, 14, true);
-        glyph(p, QRectF(r.x() + 17, r.y() + 41, 21, 20), id, mutedInk());
-        if (id == "keyboard")
-            label(p, QRectF(r.x() + 45, r.y() + 38, r.width() - 58, 25), QStringLiteral("系统设置"),
-                  11, false, mutedInk());
+        using Trailing = CompactSliderLayout::Trailing;
+        const CompactSliderLayout layout(r, font(), id == "display" ? Trailing::Track
+                                                     : id == "sound" ? Trailing::Title : Trailing::None);
+        if (preview) {
+            const qreal value = qBound(0, id == "sound" ? state.volume : state.brightness, 100) / 100.;
+            const QRectF track(layout.track.left(), layout.track.center().y()-2, layout.track.width(), 4);
+            p.setPen(Qt::NoPen);p.setBrush(QColor(195,222,233,50));p.drawRoundedRect(track,2,2);
+            QRectF fill=track;fill.setWidth(track.width()*value);
+            p.setBrush(QColor(248,253,255));p.drawRoundedRect(fill,qMin(2.,fill.width()/2),qMin(2.,fill.width()/2));
+        }
+        label(p, layout.title, tile.title, 14, true);
+        const QString icon = id == "sound" ? volumeIcon(state)
+            : id == "display" ? QStringLiteral("sun-min") : QStringLiteral("keyboard-light");
+        glyph(p, layout.leadingIcon, icon, id == "keyboard" ? mutedInk() : ink());
+        if (id == "display") {
+            glyph(p, layout.trailingIcon, "sun-max");
+        } else if (id == "sound") {
+            glyph(p, layout.trailingIcon, "airplay-audio");
+            if (m_detail.isEmpty() && m_progress == 0 && !m_editing) {
+                const qreal hitPadding = layout.leadingIcon.width() / 4;
+                addHit(layout.leadingIcon.adjusted(-hitPadding, -hitPadding, hitPadding, hitPadding),
+                       "muteSound", state.muted ? QStringLiteral("取消静音") : QStringLiteral("静音"),
+                       [this] { m_system->request(SystemControls::Command::Mute, !m_system->snapshot().muted); },
+                       state.audioAvailable);
+            }
+        } else {
+            const qreal thickness = qMax(2., layout.track.height() * .18);
+            QRectF track(layout.track.left(), layout.track.center().y() - thickness / 2,
+                         layout.track.width(), thickness);
+            p.setPen(Qt::NoPen);
+            p.setBrush(QColor(195, 222, 233, 50));
+            p.drawRoundedRect(track, thickness / 2, thickness / 2);
+        }
         return;
     }
     if (id == "media") {
         const auto &media = SystemMediaSession::instance()->snapshot();
-        QRectF art(r.x() + 17, r.y() + 17, 46, 46);
-        if (!media.artwork.isNull())
+        if (r.width() > r.height() * 1.35) {
+            const qreal pad = r.height() * .16;
+            const qreal artSize = r.height() - 2 * pad;
+            const QRectF art(r.left() + pad, r.top() + pad, artSize, artSize);
+            if (!media.artwork.isNull()) p.drawImage(art, media.artwork); else glyph(p, art.adjusted(8,8,-8,-8), "media");
+            const qreal button = qMin(30., r.height() * .4);
+            const QRectF play(r.right() - pad - button, r.center().y() - button/2, button, button);
+            const qreal left = art.right() + pad;
+            const qreal width = qMax(0., play.left() - left - pad/2);
+            QFont face=font();face.setPixelSize(14);
+            const QFontMetricsF metrics(face);
+            label(p,QRectF(left,r.center().y()-metrics.height(),width,metrics.height()),
+                  metrics.elidedText(media.available?media.title:QStringLiteral("无播放内容"),Qt::ElideRight,width),14,true);
+            label(p,QRectF(left,r.center().y(),width,metrics.height()),metrics.elidedText(media.artist,Qt::ElideRight,width),12,false,mutedInk());
+            glyph(p,play,media.playing?"media-pause":"media-play",media.canToggle?ink():mutedInk());
+            if(m_progress==0&&!m_editing)addHit(play,"mediaToggle",QStringLiteral("播放或暂停"),[]{SystemMediaSession::instance()->sendCommand(SystemMediaSession::Command::TogglePlayback);},media.canToggle);
+            return;
+        }
+        const qreal inset = r.width() * .095;
+        const qreal artSize = qMin(r.width() * .29, r.height() * .32);
+        const QRectF art(r.left() + inset, r.top() + inset, artSize, artSize);
+        if (!media.artwork.isNull()) {
+            p.save();
+            QPainterPath clip;
+            clip.addRoundedRect(art, artSize * .25, artSize * .25);
+            p.setClipPath(clip, Qt::IntersectClip);
             p.drawImage(art, media.artwork);
-        else
-            glyph(p, art, "media", mutedInk());
-        label(p, QRectF(r.x() + 17, r.y() + 72, r.width() - 34, 25),
-              media.available ? media.title : QStringLiteral("无播放内容"), 14, true);
-        label(p, QRectF(r.x() + 17, r.y() + 95, r.width() - 34, 21), media.artist, 12, false,
-              mutedInk());
-        const QRectF prev(r.x() + 18, r.bottom() - 35, 27, 25),
-            play(r.center().x() - 14, r.bottom() - 35, 28, 25),
-            next(r.right() - 45, r.bottom() - 35, 27, 25);
-        label(p, prev, QStringLiteral("◀◀"), 17, false, media.canPrevious ? ink() : mutedInk(),
-              Qt::AlignCenter);
-        label(p, play, media.playing ? QStringLiteral("Ⅱ") : QStringLiteral("▶"), 23, true,
-              media.canToggle ? ink() : mutedInk(), Qt::AlignCenter);
-        label(p, next, QStringLiteral("▶▶"), 17, false, media.canNext ? ink() : mutedInk(),
-              Qt::AlignCenter);
-        if (m_progress == 0) {
+            p.restore();
+        } else {
+            glyph(p, art, "music", mutedInk());
+        }
+        const auto caption = [&](qreal top, const QString &text, int size, bool bold, const QColor &color) {
+            QFont face = font();
+            face.setPixelSize(size);
+            face.setWeight(bold ? QFont::DemiBold : QFont::Normal);
+            const QFontMetricsF metrics(face);
+            const qreal width = qMax(0., r.width() - 2 * inset);
+            label(p, QRectF(art.left(), top, width, metrics.height()),
+                  metrics.elidedText(text, Qt::ElideRight, width), size, bold, color);
+            return top + metrics.height();
+        };
+        const qreal subtitleY = caption(art.bottom() + inset * .65,
+            media.available ? media.title : QStringLiteral("无播放内容"), 14, true, ink());
+        const qreal captionBottom = caption(subtitleY, media.artist, 12, false, mutedInk());
+        const qreal buttonSize = qMin(r.width() * .20, qMax(0., r.bottom() - captionBottom - inset / 2));
+        const qreal buttonY = r.bottom() - inset / 2 - buttonSize;
+        const QRectF prev(r.left() + inset, buttonY, buttonSize, buttonSize),
+            play(r.center().x() - buttonSize / 2, buttonY, buttonSize, buttonSize),
+            next(r.right() - inset - buttonSize, buttonY, buttonSize, buttonSize);
+        glyph(p, prev, "media-prev", media.canPrevious ? ink() : mutedInk());
+        glyph(p, play, media.playing ? "media-pause" : "media-play", media.canToggle ? ink() : mutedInk());
+        glyph(p, next, "media-next", media.canNext ? ink() : mutedInk());
+        if (m_progress == 0 && !m_editing) {
             addHit(
                 prev, "mediaPrevious", QStringLiteral("上一首"),
                 [] {
@@ -829,20 +1017,22 @@ void ControlCenter::paintTile(QPainter &p, const Tile &tile) {
         }
         return;
     }
-    bool active = (id == "wifi" && state.wifiOn) || (id == "bluetooth" && state.bluetoothOn) ||
-                  (id == "focus" && ShellPreferences::instance()->value("shell/focus").toBool()) ||
-                  (id == "dark" && ShellPreferences::instance()->dark()) ||
-                  (id == "energyMode" && state.energySaverActive);
-    const QRectF circle(r.x() + 15, r.y() + 14, 40, 40);
-    p.setPen(Qt::NoPen);
-    p.setBrush(active ? QColor(248, 253, 255) : QColor(235, 248, 255, 34));
-    p.drawEllipse(circle);
-    const QRectF icon = circle.adjusted(9, 9, -9, -9);
+    const qreal cellHeight = ShellAppearance::number("control.tileHeight");
+    const bool square = r.height() > cellHeight * 1.4;
+    const qreal diameter = qMin(r.height(), cellHeight) * .55;
+    const qreal inset = qMin(r.height(), cellHeight) * .21;
+    const QRectF circle(r.left() + inset, square ? r.top() + inset : r.center().y() - diameter / 2, diameter, diameter);
+    if (id != "voice") {
+        p.setPen(Qt::NoPen);
+        p.setBrush(active ? QColor(248, 253, 255) : QColor(235, 248, 255, 34));
+        p.drawEllipse(circle);
+    }
+    const qreal iconInset = diameter * (id == "voice" ? .1 : .19);
+    const QRectF icon = circle.adjusted(iconInset, iconInset, -iconInset, -iconInset);
     if (id == "battery")
         batteryGlyph(p, icon, state.hasBattery ? state.battery : -1);
     else
-        glyph(p, icon, id == "dark" ? "focus" : id,
-              active ? ShellPreferences::instance()->accent() : ink());
+        glyph(p, icon, id == "airplay" && active ? QStringLiteral("dock-hide") : id, glyphInk);
     QString status;
     if (id == "wifi")
         status = state.wifiStatus();
@@ -850,8 +1040,8 @@ void ControlCenter::paintTile(QPainter &p, const Tile &tile) {
         status = state.bluetoothAvailable
                      ? (state.bluetoothOn ? QStringLiteral("打开") : QStringLiteral("关闭"))
                      : QStringLiteral("不可用");
-    else if (id == "focus" || id == "dark")
-        status = active ? QStringLiteral("打开") : QStringLiteral("关闭");
+    else if (id == "focus" && active)
+        status = QStringLiteral("勿扰模式");
     else if (id == "battery") {
         status = state.batteryPercentage();
         if (status.isEmpty())
@@ -860,15 +1050,27 @@ void ControlCenter::paintTile(QPainter &p, const Tile &tile) {
     } else if (id == "energyMode")
         status = energyModeStatus(state);
     else if (id == "nearby")
-        status = QStringLiteral("Windows 共享");
-    const qreal titleY = status.isEmpty() ? (r.height() - 24) / 2 : 10;
-    label(p, QRectF(r.x() + 65, r.y() + titleY, r.width() - 75, 24), tile.title, 15, true);
+        status = QStringLiteral("不可用");
+    const qreal textLeft = square ? r.left() + inset : circle.right() + inset * .67;
+    const qreal textWidth = qMax(0., r.right() - (square ? inset : inset * .67) - textLeft);
+    QFont titleFont = font();
+    titleFont.setPixelSize(15);
+    titleFont.setWeight(QFont::DemiBold);
+    const qreal titleHeight = QFontMetricsF(titleFont).height();
+    QFont captionFont = font(); captionFont.setPixelSize(12);
+    const qreal captionHeight = QFontMetricsF(captionFont).height();
+    const qreal titleY = square ? qMax(circle.bottom() + inset / 2,
+        r.bottom() - inset - titleHeight - (status.isEmpty() ? 0 : captionHeight * (id == "wifi" ? 2 : 1)))
+        : status.isEmpty() ? r.center().y() - titleHeight / 2 : r.top() + inset * .66;
+    label(p, QRectF(textLeft, titleY, textWidth, titleHeight),
+          QFontMetricsF(titleFont).elidedText(tile.title, Qt::ElideRight, textWidth), 15, true);
     if (!status.isEmpty()) {
         QFont statusFont = font();
         statusFont.setPixelSize(12);
         const QFontMetrics metrics(statusFont);
-        const int availableWidth = qMax(0, qFloor(r.width() - 75));
-        const QRectF statusRect(r.x() + 65, r.y() + 32, availableWidth, r.height() - 39);
+        const int availableWidth = qFloor(textWidth);
+        const qreal statusTop = titleY + titleHeight;
+        const QRectF statusRect(textLeft, statusTop, availableWidth, r.bottom() - statusTop - inset / 3);
         if (id == "wifi" && metrics.horizontalAdvance(status) > availableWidth) {
             QTextLayout layout(status, statusFont);
             QTextOption option;
@@ -896,27 +1098,21 @@ void ControlCenter::paintOverlay(QPainter &p) {
     m_hits.clear();
     if (m_detail.isEmpty()) {
         for (const auto &t : m_tiles) {
-            addHit(t.rect, "detail:" + t.id, t.title, [this, id = t.id] {
-                if (id == "screenshot") {
-                    hide();
-                    m_action("screenshot");
-                } else if (id == "stage")
-                    m_action("toggleStage");
-                else if (id == "dark")
-                    requestToggle(id);
-                else
-                    openDetail(id);
-            });
+            if (!m_editing) addHit(t.rect, "detail:" + t.id, t.title, [this, id = t.id] { activateControl(id); });
             paintTile(p, t);
-            if (t.id == "wifi" || t.id == "bluetooth" || t.id == "focus" || t.id == "dark")
+            if (!m_editing && (t.id == "wifi" || t.id == "bluetooth" || t.id == "focus" || t.id == "dark"))
                 addHit(QRectF(t.rect.x() + 10, t.rect.y() + 9, 51, 50), "toggle:" + t.id, t.title,
                        [this, id = t.id] { requestToggle(id); });
         }
-        const QRectF edit = editorButtonRect();
-        label(p, edit, QStringLiteral("编辑控制"),
-                      qRound(ShellAppearance::number("control.editorTextSize")),
-                      true, mutedInk(), Qt::AlignCenter);
-        addHit(edit, "editControls", QStringLiteral("编辑控制"), [this] { openDetail("edit"); });
+        if (m_editing) {
+            paintEditorHandles(p);
+        } else {
+            const QRectF edit = editorButtonRect();
+            label(p, edit, QStringLiteral("编辑控制"),
+                          qRound(ShellAppearance::number("control.editorTextSize")),
+                          true, mutedInk(), Qt::AlignCenter);
+            addHit(edit, "editControls", QStringLiteral("编辑控制"), [this] { openDetail("edit"); });
+        }
     } else {
         if (m_progress < 1) {
             p.save();
@@ -948,10 +1144,7 @@ void ControlCenter::paintOverlay(QPainter &p) {
         clip.addRoundedRect(m_current, radius, radius);
         p.setClipPath(clip);
         p.setOpacity(m_progress);
-        if (m_detail == "edit")
-            paintEdit(p);
-        else
-            paintDetail(p);
+        paintDetail(p);
         p.restore();
         if (m_progress < 1) {
             p.save();
@@ -967,7 +1160,7 @@ void ControlCenter::paintOverlay(QPainter &p) {
             p.restore();
         }
     }
-    if (m_dismissing || m_animation.state() != QAbstractAnimation::Stopped)
+    if (m_dismissing || (m_animation.state() != QAbstractAnimation::Stopped && (m_progress < .85 || m_springTarget == 0)))
         m_hits.clear();
     if (m_scale != 1)
         for (auto &hit : m_hits) {
@@ -995,400 +1188,546 @@ void ControlCenter::requestToggle(const QString &id) {
     update();
 }
 void ControlCenter::paintDetail(QPainter &p) {
-    const auto &s = m_system->snapshot();
-    const QString id = m_detail == "music" ? QStringLiteral("media") : m_detail;
-    m_detailScrollMaximum = 0;
-    const QRectF backRect(23, 53, 30, 28);
-    glyph(p, backRect, "back");
-    if (m_progress > .99)
-        addHit(backRect, "controlBack", QStringLiteral("返回控制中心"), [this] { back(); });
-    label(p, QRectF(60, 54, 220, 29), titleFor(id), 20, true);
-    auto line = [&](int y) {
-        p.setPen(QColor(216, 242, 250, 36));
-        p.drawLine(QPointF(29, y), QPointF(330, y));
+    layoutDetail(&p, m_detail);
+}
+
+qreal ControlCenter::layoutDetail(QPainter *p, const QString &id) {
+    const auto &state = m_system->snapshot();
+    const DetailMetrics metrics{font()};
+    const qreal u = metrics.unit;
+    const QRectF body = metrics.body();
+    const int textSize = metrics.textSize();
+    const bool radio = id == "wifi" || id == "bluetooth" || id == "nearby";
+    const bool slider = id == "sound" || id == "display" || id == "keyboard";
+    const bool media = id == "media";
+    const QString settingsId = id == "mirror" ? QStringLiteral("display") : id;
+    const bool hasSettings = id == "wifi" || id == "bluetooth" || slider || id == "battery" || id == "focus" || id == "mirror";
+    const QString settingsTitle = id == "keyboard" ? QStringLiteral("键盘设置…")
+        : settingsId == "display" ? QStringLiteral("显示器设置…")
+        : titleFor(settingsId) + QStringLiteral("设置…");
+    const qreal footerHeight = !hasSettings ? 0 : id == "display" ? 46 * u
+        : id == "mirror" ? 29 * u : id == "sound" ? 37.5 * u
+        : id == "keyboard" ? 38 * u : 40 * u;
+    qreal contentTop = metrics.panel.top() + (id == "display" ? 74 : id == "sound" ? 72
+                                            : id == "keyboard" ? 64 : 48) * u;
+    if (id == "battery") contentTop = metrics.panel.top() + 39.5 * u;
+    if (media) contentTop = metrics.panel.top() + 14 * u;
+    if (id == "nearby") contentTop = metrics.panel.top() + metrics.headerHeight() + 20 * u;
+    const qreal contentBottom = qMax(contentTop, m_destination.bottom() - footerHeight);
+    const QRectF viewport(body.left() - 5 * u, contentTop, body.width() + 10 * u, contentBottom - contentTop);
+    qreal y = contentTop;
+    const auto line = [&](qreal top) {
+        if (!p) return;
+        QColor color = mutedInk(); color.setAlpha(55);
+        p->setPen(QPen(color, .5 * u));
+        p->drawLine(QPointF(body.left(), top), QPointF(body.right(), top));
     };
-    auto text = [&](int y, const QString &title, const QString &subtitle = QString{},
-                    std::function<void()> action = {}, bool active = false) {
-        QRectF r(28, y, 304, 49);
-        if (active) {
-            p.setPen(Qt::NoPen);
-            p.setBrush(QColor(218, 242, 253, 28));
-            p.drawRoundedRect(r, 12, 12);
-        }
-        const QRectF titleRect = r.adjusted(8, 0, -8, subtitle.isEmpty() ? 0 : -17);
-        QFont titleFont = font();
-        titleFont.setPixelSize(15);
-        titleFont.setWeight(active ? QFont::DemiBold : QFont::Normal);
-        const QString displayTitle = QFontMetrics(titleFont).elidedText(
-            title, Qt::ElideRight, qFloor(titleRect.width()));
-        label(p, titleRect, displayTitle, 15, active);
-        if (!subtitle.isEmpty()) {
-            const QRectF subtitleRect = r.adjusted(8, 27, -8, -4);
-            titleFont.setPixelSize(11);
-            titleFont.setWeight(QFont::Normal);
-            const QString displaySubtitle = QFontMetrics(titleFont).elidedText(
-                subtitle, Qt::ElideRight, qFloor(subtitleRect.width()));
-            label(p, subtitleRect, displaySubtitle, 11, false, mutedInk());
-        }
-        const QRectF visible = p.hasClipping() ? r.intersected(p.clipBoundingRect()) : r;
-        if (action && m_progress > .99 && !visible.isEmpty())
-            addHit(visible, title, subtitle.isEmpty() ? title : title + QStringLiteral("，") + subtitle,
-                   std::move(action));
+    const auto registerHit = [&](const QRectF &rect, const QString &key, const QString &name,
+                                 std::function<void()> action, bool enabled = true) {
+        if (!p || !action || m_progress <= .85 || m_dismissing) return;
+        const QRectF hit = rect.intersected(viewport);
+        if (!hit.isEmpty()) addHit(hit, key, name, std::move(action), enabled);
     };
-    auto setting = [&](const QString &control) {
-        const int footer = qRound(m_destination.bottom() - 54);
-        const QRectF r(27, footer, 306, 37);
-        line(footer - 10);
-        label(p, r, titleFor(control) + QStringLiteral("设置…"), 15);
-        if (m_progress > .99)
-            addHit(r, "nativeSettings", titleFor(control) + QStringLiteral("设置"),
-                   [control] { SystemControls::openSettings(control); });
+    const auto hovered = [&](const QString &key) {
+        return (m_hover >= 0 && m_hover < m_hits.size() && m_hits[m_hover].id == key)
+            || (m_keyboard >= 0 && m_keyboard < m_hits.size() && m_hits[m_keyboard].id == key);
     };
-    if (id == "wifi" || id == "bluetooth") {
-        const bool available = id == "wifi" ? s.wifiAvailable : s.bluetoothAvailable,
-                   on = id == "wifi" ? s.wifiOn : s.bluetoothOn;
-        QRectF toggle(272, 56, 52, 27);
-        button(p, toggle, on ? QStringLiteral("开") : QStringLiteral("关"), on);
-        if (m_progress > .99)
-            addHit(
-                toggle, "radioToggle", QStringLiteral("无线开关"),
-                [this, id] { requestToggle(id); }, available);
-        line(99);
-        const QString error = radioDetailError(s, id == "wifi");
-        const int footer = id == "wifi" ? 132 : 80;
-        const int errorHeight = qMin(radioErrorHeight(font(), error),
-                                    qMax(0, qRound(m_destination.bottom()) - footer -
-                                               radioListTop - radioErrorGap - 55));
-        if (errorHeight > 0) {
-            const QRectF errorRect(31, radioListTop, radioErrorWidth, errorHeight);
-            p.save();
-            p.setClipRect(errorRect, Qt::IntersectClip);
-            label(p, errorRect, error, radioErrorTextSize, false, mutedInk(),
-                  Qt::AlignLeft | Qt::AlignTop | Qt::TextWordWrap);
-            p.restore();
+    const auto hoverRow = [&](const QRectF &rect, const QString &key) {
+        if (!p || !hovered(key)) return;
+        p->setPen(Qt::NoPen);
+        p->setBrush(QColor(235, 248, 255, 23));
+        p->drawRoundedRect(rect.adjusted(-5 * u, 0, 5 * u, 0), 10 * u, 10 * u);
+    };
+    const auto textRow = [&](const QString &text, const QString &key = {},
+                              std::function<void()> action = {}, bool secondary = false,
+                              const QString &trailing = {}, bool enabled = true) {
+        const qreal right = trailing.isEmpty() ? 0 : 20 * u;
+        const qreal height = qMax(22 * u, metrics.textHeight(text, textSize, body.width() - right) + 4 * u);
+        const QRectF rect(body.left(), y - m_detailScroll, body.width(), height);
+        y += height;
+        if (p && rect.intersects(viewport)) {
+            hoverRow(rect, key);
+            label(*p, rect.adjusted(0, 0, -right, 0), text, textSize, false,
+                  secondary || !enabled ? mutedInk() : ink(), Qt::AlignLeft | Qt::AlignVCenter | Qt::TextWordWrap);
+            if (!trailing.isEmpty())
+                glyph(*p, QRectF(rect.right() - 14 * u, rect.center().y() - 7 * u, 14 * u, 14 * u), trailing, mutedInk());
         }
-        const int listTop = radioListTop + (errorHeight ? errorHeight + radioErrorGap : 0);
-        if (id == "wifi") {
-            const int listBottom = qRound(m_destination.bottom() - 132);
-            m_detailScrollMaximum = qMax(0, int(s.networks.size()) * 53 - (listBottom - listTop));
-            m_detailScroll = qBound(0, m_detailScroll, m_detailScrollMaximum);
-            int y = listTop - m_detailScroll;
-            p.save();
-            p.setClipRect(QRectF(27, listTop, 304, listBottom - listTop), Qt::IntersectClip);
-            for (const auto &n : s.networks) {
-                if (y + 49 < listTop) {
-                    y += 53;
-                    continue;
-                }
-                if (y >= listBottom)
-                    break;
-                text(
-                    y, n.name,
-                    QStringLiteral("信号 %1% · %2")
-                        .arg(n.signal)
-                        .arg(n.connected ? QStringLiteral("已连接")
-                             : n.secure  ? QStringLiteral("安全网络")
-                                         : QStringLiteral("开放网络")),
-                    [this, n] {
-                        if (n.connected)
-                            m_system->request(SystemControls::Command::DisconnectWifi);
-                        else if (!n.profile.isEmpty())
-                            m_system->request(SystemControls::Command::ConnectWifi, n.profile);
-                        else
-                            SystemControls::openSettings("wifi");
-                    },
-                    n.connected);
-                y += 53;
+        registerHit(rect, key.isEmpty() ? text : key, text, std::move(action), enabled);
+    };
+    const auto section = [&](const QString &text) {
+        const qreal height = qMax(20.5 * u, metrics.textHeight(text, qRound(12 * u), body.width()) + 5 * u);
+        if (p) label(*p, QRectF(body.left(), y - m_detailScroll, body.width(), height), text,
+                      qRound(12 * u), true, mutedInk());
+        y += height;
+    };
+    const auto deviceRow = [&](const QString &name, const QString &icon, bool selected,
+                               const QString &key, std::function<void()> action = {}, int battery = -1,
+                               bool secured = false, bool dimmed = false, bool enabled = true) {
+        // A single native row stays compact; long names elide rather than moving the battery.
+        const qreal rowHeight = qMax(32 * u, metrics.textHeight(QStringLiteral("设备"), textSize, body.width()) + 10 * u);
+        const qreal badge = qMin(26 * u, rowHeight - 6 * u);
+        const QRectF rect(body.left(), y - m_detailScroll, body.width(), rowHeight);
+        y += rowHeight;
+        if (p && rect.intersects(viewport)) {
+            hoverRow(rect, key);
+            const QColor foreground = dimmed || !enabled ? mutedInk() : ink();
+            const QRectF circle(rect.left(), rect.center().y() - badge / 2, badge, badge);
+            p->setPen(Qt::NoPen);
+            p->setBrush(selected ? QColor(248, 253, 255) : QColor(235, 248, 255, dimmed ? 22 : 38));
+            p->drawEllipse(circle);
+            const qreal inset = badge * .17;
+            glyph(*p, circle.adjusted(inset, inset, -inset, -inset), icon,
+                  selected ? ShellPreferences::instance()->accent() : foreground);
+            qreal right = rect.right();
+            if (battery >= 0 && battery <= 100) {
+                const qreal width = 20 * u;
+                batteryGlyph(*p, QRectF(right - width, rect.top(), width, rowHeight), battery, mutedInk());
+                right -= width + 4 * u;
+                const QString percentage = QString::number(battery) + '%';
+                QFont face = font(); face.setPixelSize(textSize);
+                const qreal length = QFontMetricsF(face).horizontalAdvance(percentage);
+                label(*p, QRectF(right - length, rect.top(), length, rowHeight), percentage, textSize, false, mutedInk());
+                right -= length + 4 * u;
+            } else if (secured) {
+                const qreal size = 12 * u;
+                glyph(*p, QRectF(right - size, rect.center().y() - size / 2, size, size), "lock", mutedInk());
+                right -= size + 4 * u;
             }
-            p.restore();
-            if (s.networks.isEmpty() && s.networkError.isEmpty())
-                text(122, on ? QStringLiteral("没有发现网络") : QStringLiteral("Wi-Fi 已关闭"));
-            text(listBottom + 10, QStringLiteral("其他网络…"),
-                 QStringLiteral("使用 Windows 安全界面连接或输入凭据"),
-                 [] { SystemControls::openSettings("wifi"); });
-        } else {
-            const int listBottom = qRound(m_destination.bottom() - 80);
-            m_detailScrollMaximum = qMax(0, int(s.devices.size()) * 55 - (listBottom - listTop));
-            m_detailScroll = qBound(0, m_detailScroll, m_detailScrollMaximum);
-            int y = listTop - m_detailScroll;
-            p.save();
-            p.setClipRect(QRectF(27, listTop, 304, listBottom - listTop), Qt::IntersectClip);
-            for (const auto &d : s.devices) {
-                if (y + 49 < listTop) {
-                    y += 55;
-                    continue;
-                }
-                if (y >= listBottom)
-                    break;
-                QString status = d.connected ? QStringLiteral("已连接") : QStringLiteral("已配对");
-                if (d.connected && d.battery >= 0 && d.battery <= 100)
-                    status += QStringLiteral(" · %1%").arg(d.battery);
-                text(y, d.name, status,
-                     [] { SystemControls::openSettings("bluetooth"); }, d.connected);
-                y += 55;
-            }
-            p.restore();
-            if (s.devices.isEmpty())
-                text(y, QStringLiteral("未显示已连接或已配对的设备"),
-                     QStringLiteral("在 Windows 蓝牙设置中查看或添加设备"));
+            const qreal left = circle.right() + 8 * u;
+            const qreal width = qMax(0., right - left);
+            QFont face = font(); face.setPixelSize(textSize);
+            label(*p, QRectF(left, rect.top(), width, rowHeight),
+                  QFontMetricsF(face).elidedText(name, Qt::ElideRight, width), textSize, false, foreground);
         }
-        setting(id);
+        registerHit(rect, key, name, std::move(action), enabled);
+    };
+    if (p) {
+        // Expanded native modules use a quiet small header, without a visible back chevron.
+        const QRectF header(body.left(), metrics.panel.top() + 9 * u, body.width(), metrics.headerHeight());
+        QString title = titleFor(id);
+        if (id == "keyboard") title = QStringLiteral("键盘亮度");
+        if (!media) label(*p, header, title, textSize, true);
+        if (m_progress > .99)
+            addHit(QRectF(metrics.panel.left() + 4 * u, metrics.panel.top() + 4 * u,
+                          qMax(96 * u, header.width() * .55), header.height() + 12 * u),
+                   "headerBack", QStringLiteral("返回控制中心"), [this] { back(); });
+        if (radio) {
+            const bool on = id == "wifi" ? state.wifiOn : id == "bluetooth" ? state.bluetoothOn : false;
+            const bool available = id == "wifi" ? state.wifiAvailable : id == "bluetooth" ? state.bluetoothAvailable : false;
+            const QRectF toggle(body.right() - 54 * u, header.top(), 54 * u, 24 * u);
+            p->setPen(Qt::NoPen);
+            p->setBrush(on ? ShellPreferences::instance()->accent() : QColor(160, 190, 201, 80));
+            p->drawRoundedRect(toggle, 12 * u, 12 * u);
+            const qreal thumbWidth = 32 * u;
+            const QRectF thumb(on ? toggle.right() - thumbWidth - 2 * u : toggle.left() + 2 * u,
+                               toggle.top() + 2 * u, thumbWidth, 20 * u);
+            p->setBrush(QColor(248, 253, 255));
+            p->drawRoundedRect(thumb, 10 * u, 10 * u);
+            if (on) {
+                p->setPen(QPen(Qt::white, 1.2 * u, Qt::SolidLine, Qt::RoundCap));
+                const qreal x = toggle.left() + 11 * u;
+                p->drawLine(QPointF(x, toggle.center().y() - 3 * u), QPointF(x, toggle.center().y() + 3 * u));
+            }
+            if (m_progress > .99) addHit(toggle, "radioToggle", title, [this, id] { requestToggle(id); }, available);
+        } else if (id == "battery") {
+            QString level = state.batteryPercentage();
+            if (state.batteryPresenceKnown && !state.hasBattery) level = QStringLiteral("无电池");
+            label(*p, header, level, textSize, false, mutedInk(), Qt::AlignRight | Qt::AlignVCenter);
+        }
+        if (id == "wifi" || id == "bluetooth") line(contentTop - 6 * u);
+        if (slider) {
+            const QRectF track = metrics.slider(id);
+            const QString leading = id == "display" ? QStringLiteral("sun-min")
+                : id == "keyboard" ? QStringLiteral("light-min") : QStringLiteral("sound-min");
+            const QString trailing = id == "display" ? QStringLiteral("sun-max")
+                : id == "keyboard" ? QStringLiteral("light-max") : QStringLiteral("sound-max");
+            const QRectF low(body.left(), track.top(), 18 * u, track.height());
+            const QRectF high(body.right() - 22 * u, track.top(), 22 * u, track.height());
+            glyph(*p, low, leading, id == "keyboard" ? mutedInk() : ink());
+            glyph(*p, high, trailing, id == "keyboard" ? mutedInk() : ink());
+            if (m_progress > .99 && id != "keyboard") {
+                const bool available = id == "display" ? state.brightnessAvailable : state.audioAvailable;
+                const auto step = [this, id](int delta) {
+                    if (id == "display") m_system->requestBrightness(qBound(0, m_system->snapshot().brightness + delta, 100),
+                                                                     m_system->snapshot().brightnessId);
+                    else m_system->request(SystemControls::Command::Volume,
+                                           qBound(0, m_system->snapshot().volume + delta, 100));
+                };
+                addHit(low, "sliderDecrease", id == "display" ? QStringLiteral("调低亮度") : QStringLiteral("调低音量"), [step] { step(-6); }, available);
+                addHit(high, "sliderIncrease", id == "display" ? QStringLiteral("调高亮度") : QStringLiteral("调高音量"), [step] { step(6); }, available);
+            } else if (id == "keyboard") {
+                const qreal width = track.height() * .35;
+                QRectF groove(track.left(), track.center().y() - width / 2, track.width(), width);
+                p->setPen(Qt::NoPen); p->setBrush(QColor(195, 222, 233, 50));
+                p->drawRoundedRect(groove, width / 2, width / 2);
+            }
+        }
+        p->save();
+        p->setClipRect(viewport, Qt::IntersectClip);
+    }
+    if (id == "wifi") {
+        if (state.wifiOn) {
+            const auto known = [](const DesktopNetwork &n) { return n.connected || !n.profile.isEmpty(); };
+            const bool nameOnly = state.wifiConnected && !state.wifiName.isEmpty()
+                && std::none_of(state.networks.cbegin(), state.networks.cend(), [](const auto &n) { return n.connected; });
+            if (nameOnly || std::any_of(state.networks.cbegin(), state.networks.cend(), known)) section(QStringLiteral("已知网络"));
+            const auto drawNetwork = [&](const DesktopNetwork &n) {
+                deviceRow(n.name, "wifi", n.connected, n.name, [this, n] {
+                    if (n.connected) m_system->request(SystemControls::Command::DisconnectWifi);
+                    else if (!n.profile.isEmpty()) m_system->request(SystemControls::Command::ConnectWifi, n.profile);
+                    else SystemControls::openSettings("wifi");
+                }, -1, n.secure, !n.observed && !n.connected);
+            };
+            if (nameOnly) drawNetwork({state.wifiName, {}, 100, false, true});
+            for (const auto &n : state.networks) if (known(n)) drawNetwork(n);
+            if (p) line(y - m_detailScroll + 4 * u);
+            y += 8 * u;
+            if (!state.wifiScanLimited) textRow(QStringLiteral("其他网络"), "otherNetworks", [this] {
+                m_otherWifiExpanded = !m_otherWifiExpanded;
+                synchronizeDetailHeight(); update();
+            }, true, m_otherWifiExpanded ? QStringLiteral("chevron-down") : QStringLiteral("chevron-right"));
+            if (m_otherWifiExpanded)
+                for (const auto &n : state.networks) if (!known(n)) drawNetwork(n);
+        }
+        if (!state.networkError.isEmpty()) textRow(state.networkError, {}, {}, true);
+    } else if (id == "bluetooth") {
+        if (state.bluetoothOn) {
+            static const QHash<int, QString> icons{{1, "mouse"}, {2, "keyboard"}, {3, "headphones"}, {5, "device-computer"}};
+            for (const auto &device : state.devices) {
+                const QString icon = device.name.contains("AirPods", Qt::CaseInsensitive)
+                    ? QStringLiteral("airpods") : icons.value(device.iconKind, QStringLiteral("bluetooth"));
+                const QString operation = m_system->bluetoothOperation(device.id);
+                const QString caption = !operation.isEmpty()
+                    ? device.name + (operation == "connect" ? QStringLiteral("  正在连接…") : QStringLiteral("  正在断开…"))
+                    : device.connecting ? device.name + QStringLiteral("  正在连接…") : device.name;
+                deviceRow(caption, icon, device.connected, "bluetoothDevice:" + device.id,
+                          [this, id = device.id] { activateBluetoothDevice(id); }, device.connected ? device.battery : -1, false, !device.connected, operation.isEmpty());
+            }
+        }
+        if (!state.bluetoothError.isEmpty()) textRow(state.bluetoothError, {}, {}, true);
     } else if (id == "sound") {
-        glyph(p, QRectF(30, 122, 23, 23), "sound");
-        text(
-            166, s.muted ? QStringLiteral("取消静音") : QStringLiteral("静音"), {},
-            [this, s] { m_system->request(SystemControls::Command::Mute, !s.muted); }, s.muted);
-        line(223);
-        label(p, QRectF(35, 233, 290, 22), QStringLiteral("输出"), 13, true, mutedInk());
-        const int listTop = 265;
-        const int helpTop = qRound(m_destination.bottom()) - 170;
-        const int listBottom = helpTop - 22;
-        m_detailScrollMaximum = qMax(0, int(s.outputs.size()) * 57 - (listBottom - listTop));
-        m_detailScroll = qBound(0, m_detailScroll, m_detailScrollMaximum);
-        int y = listTop - m_detailScroll;
-        p.save();
-        p.setClipRect(QRectF(27, listTop, 306, listBottom - listTop), Qt::IntersectClip);
-        for (const auto &output : s.outputs) {
-            if (y + 49 < listTop) {
-                y += 57;
-                continue;
-            }
-            if (y >= listBottom)
-                break;
-            text(
-                y, (output.current ? QStringLiteral("✓ ") : QString{}) + output.name,
-                output.current ? QStringLiteral("当前输出")
-                               : QStringLiteral("打开 Windows 设备设置"),
-                [id = output.id] { SystemControls::openAudioOutputSettings(id); },
-                output.current);
-            y += 57;
+        section(QStringLiteral("输出"));
+        for (const auto &output : state.outputs) {
+            const bool headphones = output.name.contains("Head", Qt::CaseInsensitive) || output.name.contains(QStringLiteral("耳机"));
+            deviceRow(output.name, headphones ? QStringLiteral("headphones") : QStringLiteral("laptop"), output.current,
+                      output.name, [this, endpoint = output.id] { m_system->request(SystemControls::Command::AudioOutput, endpoint); });
         }
-        p.restore();
-        if (!s.audioAvailable)
-            text(260, s.audioError);
-        label(p, QRectF(35, helpTop, 290, 75),
-              QStringLiteral("耳机降噪、空间音频和对话感知取决于设备驱动。请使用设"
-                             "备应用或 Windows 声音设置。"),
-              12, false, mutedInk(), Qt::TextWordWrap);
-        setting(id);
+        if (!state.audioError.isEmpty()) textRow(state.audioError, {}, {}, true);
     } else if (id == "display") {
-        glyph(p, QRectF(30, 122, 23, 23), "display");
-        if (!s.brightnessAvailable)
-            label(p, QRectF(32, 163, 296, 67), s.displayError, 12, false, mutedInk(),
-                  Qt::TextWordWrap);
-        text(
-            255, QStringLiteral("深色模式"),
-            ShellPreferences::instance()->dark() ? QStringLiteral("打开") : QStringLiteral("关闭"),
-            [this] { requestToggle("dark"); }, ShellPreferences::instance()->dark());
-        text(319, QStringLiteral("夜间模式…"), QStringLiteral("Windows 夜间模式设置"),
-             [] { SystemControls::openSettings("night"); });
-        text(383, QStringLiteral("颜色与原彩显示…"), QStringLiteral("原彩显示由显示器和驱动提供"),
-             [] { SystemControls::openSettings("color"); });
-        setting(id);
-    } else if (id == "battery") {
-        const QString percentage = s.batteryPercentage();
-        QString level = percentage.isEmpty() ? QStringLiteral("电量未知") : percentage;
-        if (s.batteryPresenceKnown && !s.hasBattery)
-            level = QStringLiteral("无电池");
-        QString source;
-        if (s.acPower)
-            source = QStringLiteral("电源：电源适配器");
-        else if (s.acPowerKnown && s.hasBattery)
-            source = QStringLiteral("电源：电池");
-        text(100, level, source);
-
-        QString status;
-        if (s.charging)
-            status = QStringLiteral("正在充电");
-        else if (s.hasBattery && s.acPower)
-            status = s.battery == 100 ? QStringLiteral("已充满电")
-                                      : QStringLiteral("电池没有在充电");
-        else if (s.remainingMinutes >= 0)
-            status = QStringLiteral("预计剩余 %1 分钟").arg(s.remainingMinutes);
-        if (!status.isEmpty())
-            text(155, status);
-
-        const bool showEnergyMode = showEnergyModeInBatteryDetail(s);
-        const int energySettingsTop = showEnergyMode ? 275 : 220;
-        if (showEnergyMode) {
-            const QString mode = s.energySaverActive ? QStringLiteral("打开") : energyModeStatus(s);
-            text(210, QStringLiteral("低电量模式"), mode, {}, s.energySaverActive);
-        }
-        line(energySettingsTop - 9);
-        text(energySettingsTop, QStringLiteral("能耗设置…"), {},
-             [] { SystemControls::openSettings("power"); });
-        setting(id);
-    } else if (id == "energyMode") {
-        text(100, QStringLiteral("低电量模式"), energyModeStatus(s), {}, s.energySaverActive);
-        line(158);
-        text(166, QStringLiteral("能耗设置…"), {},
-             [] { SystemControls::openSettings("power"); });
-    } else if (id == "media") {
-        const auto &media = SystemMediaSession::instance()->snapshot();
-        QRectF art(95, 115, 170, 170);
-        if (!media.artwork.isNull())
-            p.drawImage(art, media.artwork);
-        else
-            glyph(p, art.adjusted(45, 45, -45, -45), "media");
-        label(p, QRectF(30, 306, 300, 48),
-              media.available ? media.title : QStringLiteral("无播放内容"), 20, true, {},
-              Qt::AlignCenter | Qt::TextWordWrap);
-        label(p, QRectF(30, 360, 300, 32), media.artist, 14, false, mutedInk(), Qt::AlignCenter);
-        const QStringList symbols = {"◀◀", media.playing ? "Ⅱ" : "▶", "▶▶"};
-        for (int i = 0; i < 3; ++i) {
-            QRectF r(61 + i * 81, 416, 66, 58);
-            button(p, r, symbols[i]);
-            if (m_progress > .99)
-                addHit(
-                    r, "mediaCommand" + QString::number(i), symbols[i],
-                    [i] {
-                        SystemMediaSession::instance()->sendCommand(
-                            i == 0   ? SystemMediaSession::Command::Previous
-                            : i == 1 ? SystemMediaSession::Command::TogglePlayback
-                                     : SystemMediaSession::Command::Next);
-                    },
-                    i == 0   ? media.canPrevious
-                    : i == 1 ? media.canToggle
-                             : media.canNext);
-        }
-        label(p, QRectF(35, 514, 290, 48), media.source, 12, false, mutedInk(), Qt::AlignCenter);
-    } else if (id == "focus") {
-        text(
-            118, QStringLiteral("项目免打扰"),
-            ShellPreferences::instance()->value("shell/focus").toBool() ? QStringLiteral("打开")
-                                                                        : QStringLiteral("关闭"),
-            [this] { requestToggle("focus"); },
-            ShellPreferences::instance()->value("shell/focus").toBool());
-        text(205, QStringLiteral("Windows 专注设置…"), QStringLiteral("系统通知和专注时段"),
-             [] { SystemControls::openSettings("focus"); });
-        setting(id);
-    } else if (id == "dark") {
-        text(
-            130, QStringLiteral("浅色"), {},
-            [] { ShellPreferences::instance()->setValue("shell/theme", 0); },
-            !ShellPreferences::instance()->dark());
-        text(
-            194, QStringLiteral("深色"), {},
-            [] { ShellPreferences::instance()->setValue("shell/theme", 1); },
-            ShellPreferences::instance()->dark());
-        text(258, QStringLiteral("自动"), QStringLiteral("跟随 Windows 外观"),
-             [] { ShellPreferences::instance()->setValue("shell/theme", 2); });
-    } else {
-        const QString explanation =
-            id == "nearby"     ? QStringLiteral("使用 Windows 附近共享接收与发送文件。AirDrop "
-                                                    "是设备专有协议。")
-            : id == "keyboard" ? QStringLiteral("键盘亮度由硬件驱动控制；此设备没有通用亮度接口。")
-            : id == "mirror" || id == "airplay"
-                ? QStringLiteral("通过 Windows 无线投影连接显示器。")
-                : QStringLiteral("使用 Windows 录音机创建真实录音。");
-        label(p, QRectF(34, 126, 292, 120), explanation, 16, false, {}, Qt::TextWordWrap);
-        text(301, QStringLiteral("打开…"), {}, [id] {
-            if (id == "mirror" || id == "airplay")
-                SystemControls::projectScreen();
-            else if (id == "voice")
-                QDesktopServices::openUrl(QUrl("ms-callrecording:"));
-            else
-                SystemControls::openSettings(id);
-        });
-    }
-    if (id != "battery" && !s.error.isEmpty())
-        label(p, QRectF(30, m_destination.bottom() - 100, 300, 34), s.error, 11, false,
-              QColor(255, 211, 161), Qt::TextWordWrap);
-}
-void ControlCenter::paintEdit(QPainter &p) {
-    const EditorMetrics metrics(font());
-    const QRectF body = m_destination.adjusted(metrics.inset, metrics.inset, -metrics.inset, -metrics.inset);
-    const QRectF backButton(body.topLeft(), QSizeF(metrics.headerHeight, metrics.headerHeight));
-    glyph(p, backButton, "back");
-    addHit(backButton, "editBack", QStringLiteral("返回"), [this] { back(); });
-    label(p, QRectF(backButton.right() + metrics.gap, body.top(),
-                    body.width() - backButton.width() - metrics.gap, metrics.headerHeight),
-          titleFor("edit"), metrics.titleSize, true);
-    const QStringList hidden = hiddenControls();
-    const auto order = controlOrder();
-    qreal listTop = body.top() + metrics.headerHeight + metrics.gap;
-    if (metrics.suggestionHeight > 0) {
-        const auto &state = m_system->snapshot();
-        const QPair<QString, bool> suggestions[] = {
-            {QStringLiteral("sound"), state.audioAvailable},
-            {QStringLiteral("display"), state.brightnessAvailable},
-            {QStringLiteral("wifi"), state.wifiAvailable},
-            {QStringLiteral("bluetooth"), state.bluetoothAvailable},
-            {QStringLiteral("energyMode"), state.energySaverKnown}
-        };
-        QString suggested;
-        for (const auto &[id, available] : suggestions) {
-            if (available && hidden.contains(id)) {
-                suggested = id;
-                break;
+        const qreal gap = 14 * u;
+        const QStringList names{QStringLiteral("深色模式")};
+        const qreal cellWidth = qMax(0., (body.width() + 10 * u - (names.size() - 1) * gap) / names.size());
+        const QStringList icons{QStringLiteral("dark"), QStringLiteral("night"), QStringLiteral("true-tone")};
+        const qreal diameter = 36 * u;
+        const int captionSize = qRound(12 * u);
+        const qreal captionHeight = qMax(14.5 * u, metrics.textHeight(QStringLiteral("打开"), captionSize, cellWidth));
+        qreal cellHeight = diameter + 4 * u + captionHeight * 2;
+        for (int i = 0; i < names.size(); ++i)
+            cellHeight = qMax(cellHeight, diameter + 4 * u + qMax(captionHeight, metrics.textHeight(names[i], captionSize, cellWidth)) + captionHeight);
+        for (int i = 0; i < names.size(); ++i) {
+            const bool active = i == 0 && ShellPreferences::instance()->dark();
+            const QRectF cell(body.left() - 5 * u + i * (cellWidth + gap), y - m_detailScroll, cellWidth, cellHeight);
+            if (p && cell.intersects(viewport)) {
+                const QRectF badge(cell.center().x() - diameter / 2, cell.top(), diameter, diameter);
+                p->setPen(Qt::NoPen); p->setBrush(active ? QColor(248, 253, 255) : QColor(235, 248, 255, 35));
+                p->drawEllipse(badge);
+                glyph(*p, badge.adjusted(8 * u, 8 * u, -8 * u, -8 * u), icons[i], active ? QColor(18, 23, 28) : ink());
+                const qreal nameHeight = qMax(captionHeight, metrics.textHeight(names[i], captionSize, cellWidth));
+                label(*p, QRectF(cell.left(), badge.bottom() + 4 * u, cellWidth, nameHeight), names[i], captionSize, false,
+                      i == 2 ? mutedInk() : ink(), Qt::AlignCenter | Qt::TextWordWrap);
+                label(*p, QRectF(cell.left(), badge.bottom() + 4 * u + nameHeight, cellWidth, captionHeight),
+                      i == 0 ? (active ? QStringLiteral("打开") : QStringLiteral("关闭"))
+                             : i == 1 ? QStringLiteral("设置…") : QStringLiteral("不支持"),
+                      captionSize, false, mutedInk(), Qt::AlignCenter);
             }
+            registerHit(cell, "displayOption:" + icons[i], names[i], [this, i] {
+                if (i == 0) requestToggle("dark");
+                else if (i == 1) SystemControls::openSettings("night");
+            }, i != 2);
         }
-        const QRectF suggestion(body.left(), listTop, body.width(), metrics.rowHeight);
-        label(p, suggestion,
-              suggested.isEmpty() ? QStringLiteral("已显示所有适用控制")
-                                  : QStringLiteral("建议添加：%1  ＋").arg(titleFor(suggested)),
-              metrics.rowTextSize, false, mutedInk());
-        if (!suggested.isEmpty())
-            addHit(suggestion, "suggested:" + suggested, QStringLiteral("添加建议控制"),
-                   [suggested] {
-                       setControlVisible(suggested, true);
-                   });
-        listTop += metrics.suggestionHeight;
+        y += cellHeight;
+        if (!state.brightnessAvailable && !state.displayError.isEmpty()) textRow(state.displayError, {}, {}, true);
+    } else if (id == "focus") {
+        const bool active = ShellPreferences::instance()->value("shell/focus").toBool();
+        deviceRow(QStringLiteral("勿扰模式"), "focus", active, "focusDoNotDisturb", [this] { requestToggle("focus"); });
+
+    } else if (id == "battery" || id == "energyMode") {
+        if (id == "battery") {
+            if (state.acPowerKnown && state.hasBattery)
+                textRow(state.acPower ? QStringLiteral("电源：电源适配器") : QStringLiteral("电源：电池"), {}, {}, true);
+            if (state.hasBattery && state.acPower)
+                textRow(state.charging ? QStringLiteral("正在充电") : state.battery == 100 ? QStringLiteral("已充满电")
+                                                                                       : QStringLiteral("电池没有在充电"), {}, {}, true);
+            if (state.hasBattery && !state.acPower && state.remainingMinutes >= 0)
+                textRow(QStringLiteral("预计剩余 %1 分钟").arg(state.remainingMinutes), {}, {}, true);
+        }
+        if (id == "energyMode" || showEnergyModeInBatteryDetail(state)) {
+            if (p) line(y - m_detailScroll + 6 * u);
+            y += 14 * u;
+            section(QStringLiteral("能耗模式"));
+            deviceRow(QStringLiteral("低电量"), "battery", state.energySaverActive, "energyModeSettings",
+                      [] { SystemControls::openSettings("power"); });
+        }
+    } else if (id == "nearby") {
+        // AirDrop has no interoperable Windows transport. Do not show a working radio or fictional peers.
+        // Its disabled header is the complete off-state surface on macOS.
+    } else if (media) {
+        const qreal artSize = body.width() * .4;
+        const qreal gap = 14 * u;
+        const QRectF art(body.left(), y - m_detailScroll, artSize, artSize);
+        const QRectF info(art.right() + gap, art.top(), qMax(0., body.right() - art.right() - gap), artSize);
+        const auto &current = SystemMediaSession::instance()->snapshot();
+        if (p) {
+            if (!current.artwork.isNull()) {
+                p->save(); QPainterPath clip; clip.addRoundedRect(art, 6 * u, 6 * u);
+                p->setClipPath(clip, Qt::IntersectClip); p->drawImage(art, current.artwork); p->restore();
+            } else glyph(*p, art.adjusted(artSize / 4, artSize / 4, -artSize / 4, -artSize / 4), "music");
+            QFont face = font(); face.setPixelSize(textSize); face.setWeight(QFont::DemiBold);
+            const qreal height = QFontMetricsF(face).height();
+            label(*p, QRectF(info.left(), info.top(), info.width(), height),
+                  QFontMetricsF(face).elidedText(current.available ? current.title : QStringLiteral("无播放内容"), Qt::ElideRight, info.width()), textSize, true);
+            face.setWeight(QFont::Normal);
+            label(*p, QRectF(info.left(), info.top() + height, info.width(), height),
+                  QFontMetricsF(face).elidedText(current.artist, Qt::ElideRight, info.width()), textSize, false, mutedInk());
+        }
+        const QStringList symbols{"media-prev", current.playing ? "media-pause" : "media-play", "media-next"};
+        const QStringList names{QStringLiteral("上一首"), current.playing ? QStringLiteral("暂停") : QStringLiteral("播放"), QStringLiteral("下一首")};
+        for (int i = 0; i < symbols.size(); ++i) {
+            const qreal size = 26 * u;
+            const QRectF control(info.left() + i * (info.width() - size) / 2,
+                                 info.top() + 48 * u, size, size);
+            const bool enabled = i == 0 ? current.canPrevious : i == 1 ? current.canToggle : current.canNext;
+            if (p) glyph(*p, control, symbols[i], enabled ? ink() : mutedInk());
+            registerHit(control, "mediaCommand" + QString::number(i), names[i], [i] {
+                SystemMediaSession::instance()->sendCommand(i == 0 ? SystemMediaSession::Command::Previous
+                    : i == 1 ? SystemMediaSession::Command::TogglePlayback : SystemMediaSession::Command::Next);
+            }, enabled);
+        }
+        if (p && current.available && current.durationMs > 0) {
+            const qreal progress = qBound(0., qreal(current.positionMs) / current.durationMs, 1.);
+            const QRectF track(info.left(), info.bottom() - 23 * u, info.width(), 4 * u);
+            p->setPen(Qt::NoPen); p->setBrush(QColor(195, 222, 233, 50)); p->drawRoundedRect(track, 2 * u, 2 * u);
+            p->setBrush(ShellPreferences::instance()->accent());
+            p->drawRoundedRect(QRectF(track.topLeft(), QSizeF(track.width() * progress, track.height())), 2 * u, 2 * u);
+            const auto time = [](qint64 value) { return QStringLiteral("%1:%2").arg(value / 60000, 2, 10, QChar('0')).arg(value / 1000 % 60, 2, 10, QChar('0')); };
+            const QRectF labels(info.left(), track.bottom() + 2 * u, info.width(), 13 * u);
+            label(*p, labels, time(current.positionMs), qRound(11 * u), false, mutedInk());
+            label(*p, labels, QStringLiteral("−") + time(qMax(qint64(0), current.durationMs - current.positionMs)), qRound(11 * u), false, mutedInk(), Qt::AlignRight | Qt::AlignVCenter);
+        }
+        y += artSize + 14 * u;
+    } else if (id == "voice") {
+        textRow(QStringLiteral("打开语音备忘录…"), "voiceOpen", [] { QDesktopServices::openUrl(QUrl("ms-callrecording:")); });
+    } else if (id == "dark") {
+        const QStringList names{QStringLiteral("浅色"), QStringLiteral("深色"), QStringLiteral("自动")};
+        const int mode = ShellPreferences::instance()->value("shell/theme", 2).toInt();
+        for (int i = 0; i < names.size(); ++i)
+            deviceRow(names[i], "dark", mode == i, names[i], [i] { ShellPreferences::instance()->setValue("shell/theme", i); });
     }
-    const QRectF list(body.left(), listTop, body.width(), qMax(0., body.bottom() - metrics.footerHeight - listTop));
-    m_detailScrollMaximum = qMax(0, qCeil(order.size() * metrics.rowHeight - list.height()));
-    m_detailScroll = qBound(0, m_detailScroll, m_detailScrollMaximum);
-    const qreal arrowSize = metrics.rowHeight - metrics.gap;
-    p.save();
-    p.setClipRect(list, Qt::IntersectClip);
-    for (qsizetype index = 0; index < order.size(); ++index) {
-        const auto id = order.at(index);
-        const qreal y = list.top() + index * metrics.rowHeight - m_detailScroll;
-        const QRectF row(list.left(), y, list.width(), metrics.rowHeight);
-        if (!row.intersects(list))
-            continue;
-        const QRectF down(row.right() - arrowSize, y + metrics.gap / 2, arrowSize, arrowSize);
-        const QRectF up = down.translated(-arrowSize - metrics.gap, 0);
-        const QRectF name(row.left(), row.top(), up.left() - row.left() - metrics.gap, row.height());
-        label(p, name,
-              (hidden.contains(id) ? QStringLiteral("○  ") : QStringLiteral("✓  ")) + titleFor(id),
-              metrics.rowTextSize);
-        button(p, up, QStringLiteral("↑"));
-        button(p, down, QStringLiteral("↓"));
-        addHit(name.intersected(list), "visibility:" + id, titleFor(id), [id] {
-            setControlVisible(id, hiddenControls().contains(id));
+    if (!state.error.isEmpty()) textRow(state.error, {}, {}, true);
+    if (p) {
+        p->restore();
+        m_detailScrollMaximum = qMax(0, qCeil(y - contentBottom));
+        const int next = qBound(0, m_detailScroll, m_detailScrollMaximum);
+        if (next != m_detailScroll) { m_detailScroll = next; update(); }
+        if (hasSettings) {
+            const qreal footerTop = m_destination.bottom() - footerHeight;
+            line(footerTop + 6 * u);
+            const QRectF footer(body.left(), footerTop + 12 * u, body.width(), qMax(22 * u, footerHeight - 20 * u));
+            label(*p, footer, settingsTitle, textSize);
+            if (m_progress > .99) addHit(footer, "nativeSettings", settingsTitle, [settingsId] { SystemControls::openSettings(settingsId); });
+        }
+    }
+    return y - metrics.panel.top() + (hasSettings ? footerHeight : 0);
+}
+
+void ControlCenter::activateBluetoothDevice(const QString &id) {
+    if (!m_system->bluetoothOperation(id).isEmpty()) return;
+    const auto &devices = m_system->snapshot().devices;
+    const auto device = std::find_if(devices.cbegin(), devices.cend(), [&id](const auto &value) { return value.id == id; });
+    if (device == devices.cend()) return;
+    m_system->request(device->connected || device->connecting ? SystemControls::Command::DisconnectBluetooth
+                                                            : SystemControls::Command::ConnectBluetooth, id);
+    update();
+}
+void ControlCenter::activateControl(const QString &id) {
+    if (id == "screenshot") { hide(); m_action("screenshot"); }
+    else if (id == "stage") m_action("toggleStage");
+    else if (id == "airplay") {
+        auto *prefs = ShellPreferences::instance();
+        prefs->setValue("shell/dock/autoHide", !prefs->value("shell/dock/autoHide").toBool());
+    } else if (id == "dark") requestToggle(id);
+    else if (id == "mute") m_system->request(SystemControls::Command::Mute, !m_system->snapshot().muted);
+    else if (id == "lock") SystemControls::lockScreen();
+    else if (id == "settings") SystemControls::openSettings("windows");
+    else if (id == "input") SystemControls::openSettings("input");
+    else if (id == "desktop") { hide(); m_action("showDesktop"); }
+    else if (id == "notifications") { hide(); m_action("notifications"); }
+    else openDetail(id);
+}
+void ControlCenter::startEditing() {
+    if (m_editing) { if(m_gallery) {m_gallery->show();m_gallery->raise();} return; }
+    m_animation.stop();m_heightAnimation.stop();m_detail.clear();m_progress=0;m_rootFrame={};
+    m_editing=true;m_editItem.clear();m_editDragging=m_editResizing=false;
+    if(m_bar) {m_anchorItem.clear();m_bar->setControlPanelOpen(true);updateAnchorFromBar();}
+    if(!m_gallery) m_gallery=new ControlGallery(this,[this](const QString &id){addControl(id);},[this]{
+            if (!isActiveWindow() && m_gallery && !m_gallery->isActiveWindow()) dismiss();
+            else finishEditing();
+        },
+        [this](QPainter &p,const QRectF &rect,const QString &id){
+            p.save();p.translate(rect.topLeft());p.scale(1/referenceUnit,1/referenceUnit);
+            paintTile(p,{id,titleFor(id),QRectF(QPointF(),rect.size()*referenceUnit),-1},true);p.restore();
         });
-        if (index > 0 && up.intersects(list))
-            addHit(up.intersected(list), "up:" + id, QStringLiteral("上移"), [this, id] { reorder(id, -1); });
-        if (index + 1 < order.size() && down.intersects(list))
-            addHit(down.intersected(list), "down:" + id, QStringLiteral("下移"), [this, id] { reorder(id, 1); });
-    }
-    p.restore();
-    const qreal resetWidth = qMin(body.width(), metrics.buttonWidth);
-    const QRectF reset(body.center().x() - resetWidth / 2, body.bottom() - metrics.buttonHeight,
-                       resetWidth, metrics.buttonHeight);
-    button(p, reset, QStringLiteral("恢复默认控制"));
-    addHit(reset, "resetControls", QStringLiteral("恢复默认"), [] {
-        auto *p = ShellPreferences::instance();
-        p->setValue("shell/controls/order", defaultControls());
-        p->setValue("shell/controls/hidden", QStringList{"battery"});
-        p->setValue("shell/controls/energyModeVisible", false);
-    });
+    updateGallery();updateShapes();updateSliders();update();
+    auto *target=m_targetScreen?m_targetScreen.data():QGuiApplication::primaryScreen();
+    if(target)m_gallery->open(target->availableGeometry(),geometry());
+    setProperty("controlEditing",true);
 }
-void ControlCenter::reorder(const QString &id, int direction) {
-    auto *prefs = ShellPreferences::instance();
-    auto order = controlOrder();
-    const int index = order.indexOf(id), next = index + direction;
-    if (index >= 0 && next >= 0 && next < order.size()) {
-        order.swapItemsAt(index, next);
-        prefs->setValue("shell/controls/order", order);
+void ControlCenter::finishEditing() {
+    if(!m_editing) return;
+    if (m_gridAnimation.state() == QAbstractAnimation::Running) m_gridAnimation.setCurrentTime(m_gridAnimation.duration());
+    m_editing=false;m_editDragging=m_editResizing=false;m_editItem.clear();m_dropCell=QPoint(-1,-1);
+    if(m_gallery)m_gallery->hide();
+    setProperty("controlEditing",false);updateShapes();updateSliders();update();
+}
+void ControlCenter::updateGallery() {
+    if(!m_gallery)return;
+    QVector<ControlGalleryItem> catalog;
+    for(const auto &id:availableControls()) catalog.append({id,titleFor(id),categoryFor(id),id,initialSpan(id)});
+    m_gallery->setCatalog(std::move(catalog));
+}
+QPoint ControlCenter::gridCell(const QPointF &position, bool nearest) const {
+    const qreal gap=ShellAppearance::number("control.tileGap");
+    const qreal width=(canvasWidth-2*detailInset+gap)/gridColumns-gap;
+    const qreal top=ShellAppearance::number("control.gridTop");
+    const auto snap = [nearest](qreal value) { return nearest ? qRound(value) : qFloor(value); };
+    return QPoint(qBound(0,snap((position.x()-detailInset)/(width+gap)),gridColumns-1),
+                  qBound(0,snap((position.y()-top)/(ShellAppearance::number("control.tileHeight")+gap)),31));
+}
+QRectF ControlCenter::gridRect(const QPoint &cell,const QSize &span) const {
+    const qreal gap=ShellAppearance::number("control.tileGap");
+    const qreal width=(canvasWidth-2*detailInset+gap)/gridColumns-gap;
+    const qreal height=ShellAppearance::number("control.tileHeight");
+    return QRectF(detailInset+cell.x()*(width+gap),ShellAppearance::number("control.gridTop")+cell.y()*(height+gap),
+                  span.width()*(width+gap)-gap,span.height()*(height+gap)-gap);
+}
+void ControlCenter::addControl(const QString &id,const QPoint &cell) {
+    if(!availableControls().contains(id))return;
+    setControlVisible(id,true);
+    if(cell.x()>=0)moveControl(id,cell);
+    buildTiles();updateShapes();update();
+}
+void ControlCenter::moveControl(const QString &id,const QPoint &cell) {
+    if(!availableControls().contains(id))return;
+    const QSize span=savedSpan(id);
+    const QPoint target(qBound(0,cell.x(),gridColumns-span.width()),qBound(0,cell.y(),31));
+    auto *prefs=ShellPreferences::instance();
+    auto positions=prefs->value("shell/controls/positions").toMap();
+    for(const auto &tile:m_tiles)
+        if(tile.id!=id&&QRect(tile.cell,tile.span).intersects(QRect(target,span)))positions.remove(tile.id);
+    positions.insert(id,QStringLiteral("%1,%2").arg(target.x()).arg(target.y()));
+    auto order=controlOrder();order.removeAll(id);order.prepend(id);
+    prefs->setValue("shell/controls/positions",positions);prefs->setValue("shell/controls/order",order);
+    buildTiles();updateShapes();update();
+}
+void ControlCenter::resizeControl(const QString &id,const QSize &requested) {
+    if(!availableControls().contains(id))return;
+    const QSize span = ControlLayout::normalizedSize(id, requested);
+    const auto found=std::find_if(m_tiles.cbegin(),m_tiles.cend(),[&id](const Tile &tile){return tile.id==id;});
+    const QPoint originalCell=found!=m_tiles.cend()?found->cell:QPoint(-1,-1);
+    auto *prefs=ShellPreferences::instance();auto sizes=prefs->value("shell/controls/sizes").toMap();
+    sizes.insert(id,QStringLiteral("%1x%2").arg(span.width()).arg(span.height()));
+    prefs->setValue("shell/controls/sizes",sizes);
+    if(originalCell.x()>=0)moveControl(id,originalCell);
+    buildTiles();updateShapes();update();
+}
+void ControlCenter::paintEditorHandles(QPainter &p) {
+    const qreal size=20*referenceUnit;
+    for(const auto &tile:m_tiles) {
+        const QRectF remove(tile.rect.left()-2*referenceUnit,tile.rect.top()-2*referenceUnit,size,size);
+        p.setPen(QPen(QColor(225,240,250,40),.5));p.setBrush(darkModeEnabled()?QColor(35,51,58):QColor(226,236,243));
+        p.drawEllipse(remove);glyph(p,remove.adjusted(5,5,-5,-5),"minus");
+        addHit(remove,"remove:"+tile.id,QStringLiteral("移除%1").arg(tile.title),[this,id=tile.id]{setControlVisible(id,false);buildTiles();updateShapes();update();});
+        const QRectF resize(tile.rect.right()-size,tile.rect.bottom()-size,size,size);
+        glyph(p,resize.adjusted(3,3,-3,-3),"expand");
+        addHit(resize,"resize:"+tile.id,QStringLiteral("调整%1大小").arg(tile.title),[this,id=tile.id]{
+            resizeControl(id, ControlLayout::nextSize(id, savedSpan(id)));
+        });
+    }
+    if(m_dropCell.x()>=0) {
+        const QSize span=m_editResizing?m_resizeSpan:(!m_editItem.isEmpty()?savedSpan(m_editItem):QSize(1,1));
+        const QRectF target=gridRect(QPoint(qMin(m_dropCell.x(),gridColumns-span.width()),m_dropCell.y()),span);
+        QColor fill=ShellPreferences::instance()->accent();fill.setAlpha(45);
+        p.setBrush(fill);p.setPen(QPen(ShellPreferences::instance()->accent(),1.5));p.drawRoundedRect(target,16*referenceUnit,16*referenceUnit);
     }
 }
+void ControlCenter::mousePressEvent(QMouseEvent *event) {
+    m_editItem.clear();m_editDragging=m_editResizing=false;m_dropCell=QPoint(-1,-1);
+    if (m_editing) m_gridAnimation.stop();
+    if(m_editing&&event->button()==Qt::LeftButton) {
+        const QPointF position=event->position()/m_scale;
+        const int hit=hitAt(event->position());
+        if(hit>=0&&m_hits[hit].id.startsWith("remove:")){ShellSurface::mousePressEvent(event);return;}
+        for(const auto &tile:m_tiles) if(tile.rect.contains(position)) {
+            m_editItem=tile.id;m_editPress=position;m_resizeSpan=tile.span;
+            m_editResizing=hit>=0&&m_hits[hit].id.startsWith("resize:");break;
+        }
+    }
+    ShellSurface::mousePressEvent(event);
+}
+void ControlCenter::mouseMoveEvent(QMouseEvent *event) {
+    if(m_editing&&!m_editItem.isEmpty()&&(event->buttons()&Qt::LeftButton)) {
+        const QPointF position=event->position()/m_scale;
+        if(QLineF(m_editPress,position).length()*m_scale>=QApplication::startDragDistance())m_editDragging=true;
+        if(m_editDragging) {
+            const auto found=std::find_if(m_tiles.cbegin(),m_tiles.cend(),[this](const Tile &tile){return tile.id==m_editItem;});
+            if(found==m_tiles.cend()){m_editItem.clear();return;}
+            if(m_editResizing) {
+                const QPoint cell=gridCell(position);
+                const QSizeF desired(qMax(1,cell.x()-found->cell.x()+1), qMax(1,cell.y()-found->cell.y()+1));
+                m_resizeSpan = ControlLayout::closestSize(m_editItem, desired);
+                m_dropCell=found->cell;
+            } else m_dropCell=gridCell(position-(m_editPress-found->rect.topLeft()), true);
+            update();event->accept();return;
+        }
+    }
+    ShellSurface::mouseMoveEvent(event);
+}
+void ControlCenter::mouseReleaseEvent(QMouseEvent *event) {
+    if(m_editing&&m_editDragging&&!m_editItem.isEmpty()&&event->button()==Qt::LeftButton) {
+        const QString id=m_editItem;const QPoint cell=m_dropCell;const QSize span=m_resizeSpan;const bool resize=m_editResizing;
+        m_editItem.clear();m_editDragging=m_editResizing=false;m_dropCell=QPoint(-1,-1);
+        if(resize)resizeControl(id,span);else moveControl(id,cell);
+        event->accept();return;
+    }
+    m_editItem.clear();m_editDragging=m_editResizing=false;m_dropCell=QPoint(-1,-1);
+    ShellSurface::mouseReleaseEvent(event);
+}
+void ControlCenter::dragEnterEvent(QDragEnterEvent *event) {
+    const QString id=QString::fromUtf8(event->mimeData()->data("application/x-macdows-control"));
+    if(m_editing&&availableControls().contains(id))event->acceptProposedAction();
+}
+void ControlCenter::dragMoveEvent(QDragMoveEvent *event) {
+    const QString id=QString::fromUtf8(event->mimeData()->data("application/x-macdows-control"));
+    if(!m_editing||!availableControls().contains(id))return;
+    m_editItem=id;m_dropCell=gridCell(event->position()/m_scale);update();event->acceptProposedAction();
+}
+void ControlCenter::dragLeaveEvent(QDragLeaveEvent *event) {
+    m_editItem.clear(); m_dropCell = QPoint(-1,-1); update(); event->accept();
+}
+
+void ControlCenter::dropEvent(QDropEvent *event) {
+    const QString id=QString::fromUtf8(event->mimeData()->data("application/x-macdows-control"));
+    if(!m_editing||!availableControls().contains(id))return;
+    const QPoint cell=gridCell(event->position()/m_scale);
+    m_dropCell=QPoint(-1,-1);m_editItem.clear();addControl(id,cell);event->acceptProposedAction();
+}
+
 void ControlCenter::resizeEvent(QResizeEvent *e) {
     ShellSurface::resizeEvent(e);
     updateShapes();
 }
 void ControlCenter::hideEvent(QHideEvent *e) {
+    finishEditing();
     m_visibilityAnimation.stop();
     m_dismissing = false;
     setWindowOpacity(1);
@@ -1408,6 +1747,7 @@ void ControlCenter::showEvent(QShowEvent *e) {
     updateSliders();
 }
 void ControlCenter::keyPressEvent(QKeyEvent *e) {
+    if (m_editing && e->key() == Qt::Key_Escape) { finishEditing(); return; }
     if (!m_detail.isEmpty() && (e->key() == Qt::Key_PageUp || e->key() == Qt::Key_PageDown)) {
         m_detailScroll = qBound(0, m_detailScroll + (e->key() == Qt::Key_PageUp ? -320 : 320),
                                 m_detailScrollMaximum);
@@ -1438,6 +1778,27 @@ void ControlCenter::contextMenuEvent(QContextMenuEvent *e) {
     auto *menu = LiquidGlassMenu::reusable(this, QStringLiteral("context"));
     if (!menu)
         return;
+    if (m_detail.isEmpty()) {
+        const QPointF position = e->pos() / m_scale;
+        const auto found = std::find_if(m_tiles.cbegin(), m_tiles.cend(), [&position](const Tile &tile) { return tile.rect.contains(position); });
+        if (found != m_tiles.cend()) {
+            const QString id = found->id;
+            const auto sizes = ControlLayout::supportedSizes(id);
+            menu->addSection(QStringLiteral("大小"));
+            const QStringList names{QStringLiteral("小"), QStringLiteral("中"), QStringLiteral("大")};
+            for (int i = 0; i < names.size(); ++i) {
+                auto *action = menu->addAction(names[i]);
+                action->setEnabled(i < sizes.size()); action->setCheckable(true);
+                action->setChecked(i < sizes.size() && savedSpan(id) == sizes[i]);
+                if (i < sizes.size()) connect(action, &QAction::triggered, menu, [this, id, span = sizes[i]] { resizeControl(id, span); });
+            }
+            menu->addSeparator();
+            connect(menu->addAction(QStringLiteral("移除")), &QAction::triggered, menu, [this, id] {
+                setControlVisible(id, false); buildTiles(); updateShapes(); update();
+            });
+            menu->addSeparator();
+        }
+    }
     connect(menu->addAction(QStringLiteral("编辑控制…")), &QAction::triggered, menu,
             [this] { openDetail("edit"); });
     menu->popup(e->globalPos());

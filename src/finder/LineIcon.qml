@@ -1,5 +1,4 @@
 import QtQuick 6.5
-import QtQuick.Effects 6.5
 
 Item {
     id: root
@@ -11,10 +10,8 @@ Item {
 
     Image {
         anchors.fill: parent
-        source: root.name ? "qrc:/finder-glyphs/" + root.name + ".png" : ""
+        source: root.name ? "image://finder-glyphs/" + String(root.color).slice(1) + "/" + root.name : ""
         fillMode: Image.PreserveAspectFit
         mipmap: true
-        layer.enabled: root.name !== ""
-        layer.effect: MultiEffect { colorization: 1; colorizationColor: root.color }
     }
 }

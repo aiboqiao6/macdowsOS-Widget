@@ -22,6 +22,7 @@
 #include <QElapsedTimer>
 #include <QGuiApplication>
 #include <QPainter>
+#include <QPixmapCache>
 #include <QScreen>
 #include <QVector>
 #include "app/appsettings.h"
@@ -44,6 +45,22 @@ constexpr auto kIconProperty = "liquidGlassMenuIcon";
 constexpr auto kRasterProperty = "liquidGlassMenuRaster";
 // 与设置页下拉菜单同一套弹簧：progress 峰值 1.0659，缩放峰值 0.60 + 0.40 × 1.0659 ≈ 1.026。
 // 静止时缩放保持 1.0（面板填满窗口），只有回弹瞬间短暂超出，由窗口边界裁掉。
+
+void drawMenuSymbol(QPainter &painter, const QRectF &box, const QString &name, const QColor &color)
+{
+    const QString key = QStringLiteral("menu-symbol-%1-%2").arg(name, color.name(QColor::HexArgb));
+    QPixmap symbol;
+    if (!QPixmapCache::find(key, &symbol)) {
+        if (!symbol.load(QStringLiteral(":/finder-glyphs/%1.png").arg(name)))
+            return;
+        QPainter tint(&symbol);
+        tint.setCompositionMode(QPainter::CompositionMode_SourceIn);
+        tint.fillRect(symbol.rect(), color);
+        tint.end();
+        QPixmapCache::insert(key, symbol);
+    }
+    painter.drawPixmap(box, symbol, symbol.rect());
+}
 
 void drawIcon(QPainter& painter, const QRectF& box, LiquidGlassMenu::Icon icon)
 {
@@ -317,14 +334,19 @@ public:
         setFocusPolicy(Qt::NoFocus);
         setAnimationEnabled(false);
         setLiquidGlassSurface(LiquidGlassStyle::Surface::ContextMenu);
+        setAppKitMenuCompositionEnabled(true, menu->m_presentation == LiquidGlassMenu::Presentation::MenuBar);
         synchronizeMaterial();
         m_object = addGlassObject({}, QSizeF(menu->size()));
         setGlassObjectCornerRadius(m_object, float(menuMetric("menu.radius")));
+        m_selectionObject = addGlassObject({}, {});
+        setGlassObjectContinuousCorners(m_selectionObject, true);
+        setGlassObjectVisible(m_selectionObject, false);
     }
     void synchronizeMaterial()
     {
         reloadMaterialFromSettings(ShellPreferences::instance()->dark(), true);
     }
+    float backdropCaptureScale() const { return backdropRenderScale(); }
     void fit(const QRect& bounds)
     {
         setGeometry(bounds);
@@ -360,7 +382,41 @@ public:
         m_surfaceOpacity = next;
         setGlassPresentationOpacity(float(next));
     }
+    bool drawsSelection(const QAction* action) const
+    {
+        return materialStyle() == LiquidGlassStyle::Style::LiquidGlass
+            && m_menu->m_style.pillHighlight && action && action == m_menu->activeAction()
+            && action->isVisible() && action->isEnabled() && !action->isSeparator()
+            && !QRectF(m_menu->actionGeometry(const_cast<QAction*>(action))).adjusted(
+                menuMetric("menu.highlightInset"), menuMetric("menu.highlightInset"),
+                -menuMetric("menu.highlightInset"), -menuMetric("menu.highlightInset")).isEmpty();
+    }
 protected:
+    void paintGL() override
+    {
+        const QAction* action = m_menu->activeAction();
+        const bool selected = drawsSelection(action);
+        setGlassObjectVisible(m_selectionObject, selected);
+        if (selected) {
+            const qreal scale = openScale();
+            const qreal inset = menuMetric("menu.highlightInset");
+            const QRectF row = QRectF(m_menu->actionGeometry(const_cast<QAction*>(action)))
+                .adjusted(inset, inset, -inset, -inset);
+            const qreal padding = menuPixels("menu.panelInset");
+            setGlassObjectGeometry(m_selectionObject,
+                panelRect().topLeft() + openOffset() + (row.topLeft() - QPointF(padding, padding)) * scale,
+                row.size() * scale);
+            // Native menu selection: radius 4 and continuous corners (26B131, 0x18ab706d4).
+            setGlassObjectCornerRadius(m_selectionObject, float(menuMetric("menu.highlightRadius") * scale));
+            const bool dark = darkModeEnabled();
+            // NSVisualEffectViewColorMatrixImpl (26B131): emphasized materials
+            // 35/36 set the accent as CALayer.backgroundColor and clear its filter.
+            const QColor accent = ShellAppearance::color("menu.selectionAccent", dark);
+            setGlassObjectFill(m_selectionObject, accent, accent, Qt::transparent, 0.0f,
+                QRectF(panelRect().topLeft() + openOffset(), panelRect().size() * scale), float(m_radius * scale));
+        }
+        QtGlassFlowScene::paintGL();
+    }
     void paintOverlay(QPainter& painter) override
     {
         painter.save();
@@ -428,6 +484,7 @@ private:
     }
     LiquidGlassMenu* m_menu;
     int m_object = -1;
+    int m_selectionObject = -1;
     QSize m_bounds;
     QPointF m_openAnchor{0.0, 0.0};
     qreal m_progress = 1.0;
@@ -916,7 +973,10 @@ QPoint LiquidGlassMenu::preparePopup(const QPoint& position, const QRect& anchor
         // 弹出路径上不做同步抓屏：它要抓取整个菜单区域并合成下层玻璃快照，
         // 会把菜单的出现推迟 100 ms 以上。先用壁纸切片立即出图，
         // 真实捕获在弹出后的第一帧由 refreshBackdrop 补上，期间正处在淡入过程中。
-        const qreal scale = output->devicePixelRatio() * qMin(1.0f, m_renderScale);
+        const auto material = LiquidGlassStyle::styleFromIndex(settings.value(
+            QStringLiteral("material/style"), LiquidGlassStyle::styleIndex(LiquidGlassStyle::kDefaultStyle)).toInt());
+        const qreal scale = output->devicePixelRatio()
+            * LiquidGlassStyle::menuBackdropScale(material, qMin(1.0f, m_renderScale));
         QImage backdrop = LiquidGlassWidget::desktopWallpaper(captureArea, scale);
         if (backdrop.isNull()) {
             backdrop = QImage(QSize(qMax(1, qRound(extent.width() * scale)),
@@ -1038,7 +1098,7 @@ void LiquidGlassMenu::refreshBackdrop()
     m_frameAvailable = false;
     const quint64 generation = m_generation;
     const QRect area = geometry();
-    const qreal scale = devicePixelRatioF() * m_surface->renderScale();
+    const qreal scale = devicePixelRatioF() * m_surface->backdropCaptureScale();
     DesktopCapture::request(area, scale, m_registeredWindow, this,
         [this, generation, area](DesktopCapture::Frame frame) {
             if (generation != m_generation)
@@ -1118,9 +1178,20 @@ void LiquidGlassMenu::paintContents(QPainter& painter)
     // 表现为首行被撑高、分割线偏下、第二行被面板底边裁掉。
     painter.translate(-menuPixels("menu.panelInset"), -menuPixels("menu.panelInset"));
 
+    const auto menuActions = actions();
+    const bool menuBar = m_presentation == Presentation::MenuBar;
+    const bool hasLeadingGlyph = menuBar && std::any_of(menuActions.cbegin(), menuActions.cend(),
+        [](const QAction* action) {
+            return action->isVisible() && !action->isSeparator()
+                && (action->isCheckable() || !action->icon().isNull() || action->property(kIconProperty).isValid());
+        });
+    const qreal leading = hasLeadingGlyph
+        ? qMax(qreal(m_style.textInset), menuMetric("menu.iconInset") + menuMetric("menu.iconSize") + 5)
+        : m_style.textInset;
+
     QVector<QRectF> itemRows;
     QVector<QRectF> separatorRows;
-    for (const QAction* action : actions()) {
+    for (const QAction* action : menuActions) {
         if (!action->isVisible())
             continue;
         const QRectF geometry = actionGeometry(const_cast<QAction*>(action));
@@ -1151,7 +1222,7 @@ void LiquidGlassMenu::paintContents(QPainter& painter)
                              QPointF(width() - inset, separator.center().y()));
     }
 
-    for (const QAction* action : actions()) {
+    for (const QAction* action : menuActions) {
         const QRectF item = actionGeometry(const_cast<QAction*>(action));
         if (!action->isVisible() || item.isEmpty() || action->isSeparator())
             continue;
@@ -1160,9 +1231,10 @@ void LiquidGlassMenu::paintContents(QPainter& painter)
             rowFont.setBold(true);
         painter.setFont(rowFont);
         const bool selected = action == activeAction() && action->isEnabled();
-        if (selected) {
+        const bool nativeSelection = m_surface->drawsSelection(action);
+        if (selected && !nativeSelection) {
             if (m_style.pillHighlight) {
-                // 液态玻璃：内缩的圆角高亮块，带一条上沿细线。
+                // Other material styles retain their existing painted highlight.
                 QLinearGradient highlight(item.topLeft(), item.bottomLeft());
                 highlight.setColorAt(0, ShellAppearance::color("menu.highlightTop", dark));
                 highlight.setColorAt(1, ShellAppearance::color("menu.highlightBottom", dark));
@@ -1194,23 +1266,17 @@ void LiquidGlassMenu::paintContents(QPainter& painter)
         const bool customIcon = action->property(kIconProperty).isValid();
         const auto icon = static_cast<Icon>(action->property(kIconProperty).toInt());
         const QColor color = !action->isEnabled() ? ShellAppearance::color("menu.disabled", dark)
+            : nativeSelection ? ShellAppearance::color("menu.selectedForeground", dark)
             : customIcon && icon == Icon::Remove ? ShellAppearance::color("menu.destructive", dark) : ShellAppearance::color("menu.foreground", dark);
         painter.setPen(color);
         const qreal iconSize = menuMetric("menu.iconSize");
         const QRectF iconBox(item.left() + menuMetric("menu.iconInset"),
                              item.center().y() - iconSize / 2, iconSize, iconSize);
         if (action->isCheckable() && action->isChecked()) {
-            QPen checkPen(color, menuMetric("menu.checkStroke"), Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin);
-            painter.save();
-            painter.setPen(checkPen);
-            // The check path is normalized to the configured icon box.
-            painter.translate(iconBox.topLeft());
-            painter.scale(iconSize / 16, iconSize / 16);
-            painter.drawPolyline(QPolygonF{QPointF(2, 8), QPointF(6, 12), QPointF(14, 3)});
-            painter.restore();
+            drawMenuSymbol(painter, iconBox, QStringLiteral("checkmark"), color);
         } else if (!action->icon().isNull()) {
             action->icon().paint(&painter, iconBox.toRect(), Qt::AlignCenter,
-                action->isEnabled() ? QIcon::Normal : QIcon::Disabled,
+                !action->isEnabled() ? QIcon::Disabled : nativeSelection ? QIcon::Selected : QIcon::Normal,
                 action->isChecked() ? QIcon::On : QIcon::Off);
         } else if (customIcon) {
             drawIcon(painter, iconBox, icon);
@@ -1219,24 +1285,22 @@ void LiquidGlassMenu::paintContents(QPainter& painter)
         QString shortcut = action->text().section(QLatin1Char('\t'), 1);
         if (shortcut.isEmpty()) shortcut = action->shortcut().toString(QKeySequence::NativeText);
         const qreal shortcutWidth = shortcut.isEmpty() ? 0 : painter.fontMetrics().horizontalAdvance(shortcut) + menuMetric("menu.shortcutGap");
-        const bool menuBar = m_presentation == Presentation::MenuBar;
-        const qreal leading = menuBar && (action->isChecked() || !action->icon().isNull() || customIcon)
-            ? qMax(qreal(m_style.textInset), iconBox.right() - item.left() + 5) : m_style.textInset;
         const qreal trailing = m_style.textRightInset;
-        const QRectF titleRect = item.adjusted(leading, 0, -trailing - shortcutWidth
-            - (action->menu() ? menuMetric("menu.submenuReserve") : 0), 0);
+        const qreal submenuReserve = action->menu() ? menuMetric("menu.submenuReserve") : 0;
+        const QRectF titleRect = item.adjusted(leading, 0, -trailing - shortcutWidth - submenuReserve, 0);
         painter.drawText(titleRect, Qt::AlignLeft | Qt::AlignVCenter | Qt::TextShowMnemonic,
                          menuBar ? painter.fontMetrics().elidedText(label, Qt::ElideRight,
                              qMax(0, qFloor(titleRect.width())), Qt::TextShowMnemonic) : label);
         if (!shortcut.isEmpty()) {
-            painter.setPen(action->isEnabled() ? ShellAppearance::color("menu.shortcut", dark) : color);
-            painter.drawText(item.adjusted(leading, 0, -trailing, 0), Qt::AlignRight | Qt::AlignVCenter, shortcut);
+            painter.setPen(action->isEnabled() && !nativeSelection ? ShellAppearance::color("menu.shortcut", dark) : color);
+            painter.drawText(item.adjusted(leading, 0, -trailing - (menuBar ? submenuReserve : 0), 0), Qt::AlignRight | Qt::AlignVCenter, shortcut);
         }
         if (action->menu()) {
-            painter.setPen(QPen(color, menuMetric("menu.submenuStroke"), Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
-            const QPointF tip(item.right() - (menuBar ? trailing : menuMetric("menu.submenuInset")), item.center().y());
             const qreal glyph = menuMetric("menu.submenuGlyph");
-            painter.drawPolyline(QPolygonF{tip + QPointF(-glyph, -glyph), tip, tip + QPointF(-glyph, glyph)});
+            const qreal size = glyph * 3;
+            const qreal right = item.right() - (menuBar ? trailing : menuMetric("menu.submenuInset"));
+            drawMenuSymbol(painter, QRectF(right - size + glyph / 2, item.center().y() - size / 2,
+                                          size, size), QStringLiteral("chevron-right"), color);
         }
 
     }

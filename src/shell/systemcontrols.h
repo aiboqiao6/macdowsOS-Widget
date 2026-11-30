@@ -10,19 +10,24 @@
 #include <functional>
 #include <atomic>
 #include <memory>
+class BluetoothConnections;
 struct DesktopNetwork {
     QString name, profile;
     int signal = 0;
     bool secure = false, connected = false;
+    bool observed = true;
 };
 struct DesktopDevice {
     QString id, name;
     bool connected = false;
     int battery = -1;
     bool fromPowerSnapshot = false;
+    int iconKind = 4;
+    bool connecting = false;
     bool operator==(const DesktopDevice& other) const {
         return id == other.id && name == other.name && connected == other.connected
-            && battery == other.battery && fromPowerSnapshot == other.fromPowerSnapshot;
+            && battery == other.battery && fromPowerSnapshot == other.fromPowerSnapshot
+            && iconKind == other.iconKind && connecting == other.connecting;
     }
 };
 struct DesktopAudioOutput {
@@ -33,6 +38,7 @@ struct SystemControlSnapshot {
     bool wifiAvailable = false, wifiOn = false, bluetoothAvailable = false, bluetoothOn = false;
     bool wifiConnected = false, wifiConnectionKnown = false;
     QString wifiName, wifiAdapter, networkError, bluetoothError;
+    bool wifiScanLimited = false;
     QString wifiStatus() const;
     void mergeDevicePower(const QVector<PowerDevices::Device>& readings);
     QVector<DesktopNetwork> networks;
@@ -59,11 +65,14 @@ class SystemControls final : public QObject {
         Refresh,
         Wifi,
         Bluetooth,
+        ConnectBluetooth,
+        DisconnectBluetooth,
         ConnectWifi,
         DisconnectWifi,
         Volume,
         Mute,
-        Brightness
+        Brightness,
+        AudioOutput
     };
     using Backend = std::function<SystemControlSnapshot(Command, const QVariant &)>;
     using PowerSource = std::function<QFuture<QVector<PowerDevices::Device>>(int maximumAgeMs)>;
@@ -72,6 +81,7 @@ class SystemControls final : public QObject {
     const SystemControlSnapshot &snapshot() const { return m_state; }
     void request(Command command = Command::Refresh, const QVariant &argument = {});
     void requestBrightness(int level, const QString &targetId);
+    QString bluetoothOperation(const QString &deviceId) const;
     void setDetailsVisible(bool visible, const QString &control = {},
                            const QString &brightnessScreen = {});
     void setEnabled(bool enabled);
@@ -79,6 +89,7 @@ class SystemControls final : public QObject {
     static bool openSettings(const QString &control);
     static bool openAudioOutputSettings(const QString &endpointId);
     static bool projectScreen();
+    static bool lockScreen();
     static bool openNotificationCenter();
   signals:
     void changed();
@@ -95,7 +106,8 @@ class SystemControls final : public QObject {
         bool readWifiNetworks = false;
     };
     static SystemControlSnapshot perform(Request request, SystemControlSnapshot previous,
-                                         const std::shared_ptr<std::atomic_bool>& alive);
+                                         const std::shared_ptr<std::atomic_bool>& alive,
+                                         const std::shared_ptr<BluetoothConnections>& bluetooth);
     void enqueue(Request request);
     void start(Request request);
     void startPolling();
@@ -104,6 +116,8 @@ class SystemControls final : public QObject {
     class AudioOutputNotifications;
     std::unique_ptr<AudioOutputNotifications> m_audioOutputNotifications;
 #endif
+    std::shared_ptr<BluetoothConnections> m_bluetoothConnections;
+    QString m_activeBluetoothId;
     Backend m_backend;
     std::shared_ptr<std::atomic_bool> m_workAlive = std::make_shared<std::atomic_bool>(true);
     bool m_workActive = false;

@@ -368,9 +368,14 @@ SearchPanel::SearchPanel(ApplicationCatalog *apps, std::function<void(const QStr
     : ShellSurface("desktopSpotlight", true), m_apps(apps), m_menuBar(menuBar),
       m_action(std::move(action)) {
     setAccessibleName(QStringLiteral("聚焦搜索与启动台"));
+    setGlassObjectContinuousCorners(0, true);
     setDismissOnOutside(true);
-    for (int i = 0; i < 4; ++i)
+    for (int i = 0; i < 4; ++i) {
         m_quickObjects.append(addGlassObject({}, {}));
+        // Spotlight's omitted cornerRadius uses Capsule with the default
+        // RoundedCornerStyle.continuous (26B131, 0x2adf1123c / 0x2adf127a0).
+        setGlassObjectContinuousCorners(m_quickObjects.back(), true);
+    }
     const auto resizeDuration = qCeil(resultResizeSpring().duration * 1000);
     m_resultResize.setDuration(resizeDuration);
     m_resultResize.setStartValue(0.0);
@@ -1151,7 +1156,7 @@ void SearchPanel::layoutSurface() {
         if (small && quickButton > 0) {
             const QRect button = quickButtonRect(i);
             setGlassObjectGeometry(m_quickObjects[i], button.topLeft(), button.size());
-            setGlassObjectCornerRadius(m_quickObjects[i], button.width() / 2.);
+            setGlassObjectCornerRadius(m_quickObjects[i], qMin(button.width(), button.height()) / 2.);
         }
     }
 }

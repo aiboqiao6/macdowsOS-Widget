@@ -15,6 +15,7 @@ uniform vec2 u_objCenter;     // 标准化设备坐标，范围为负一到一�
 uniform vec2 u_objHalfSize;   // 标准化设备坐标下的半尺寸。
 uniform vec2 u_objHalfSizePx; // 原生像素半尺寸。
 uniform float u_cornerRadiusPx;
+uniform bool u_squareCorners;
 uniform float u_powerFactor;
 uniform vec2 u_objectRotation; // cos/sin of clockwise widget-space angle
 uniform int u_pointerSide; // 0 none, 1 bottom, 2 left, 3 right, 4 top
@@ -82,31 +83,81 @@ float sdRoundedBox(vec2 p, vec2 halfSize, float radius) {
 
 #ifdef DOCK_SHELF
 uniform vec4 u_dockRefraction; // Inner/outer height, then inner/outer amount in device pixels.
-// QuartzCore's equal-radius continuous contour (SDF mode 4).
-float sdContinuousRoundedBox(vec2 p, vec2 halfSize, float radius) {
-    if (radius <= 0.0)
-        return sdRoundedBox(p, halfSize, 0.0);
+uniform vec4 u_dockRefractionMix; // Distance thresholds in device pixels, outer opacity, unused.
+const float dockSampleEpsilon = 0.000001;
 
-    const float cornerScale = 1.528665;
+vec3 dockSampleColor(vec3 rgb) {
+    return rgb * step(vec3(dockSampleEpsilon), abs(rgb));
+}
+#endif
+
+#ifdef CONTEXT_MENU
+uniform bool u_controlCenterComposition;
+uniform vec4 u_controlRefraction;
+uniform vec4 u_controlRefractionMix;
+uniform vec4 u_controlYcc;
+uniform bool u_appKitMenuComposition;
+uniform vec4 u_menuBackdropFill;
+uniform float u_menuBackdropSaturation;
+uniform float u_menuBackdropLimit;
+uniform bool u_continuousCorners;
+uniform bool u_objectFillEnabled;
+uniform vec4 u_objectFillTop;
+uniform vec4 u_objectFillBottom;
+uniform vec4 u_objectFillRim;
+uniform float u_objectFillRimWidth;
+uniform float u_objectFillOpacity;
+uniform vec4 u_objectFillClip;
+uniform float u_objectFillClipRadius;
+#endif
+
+#if defined(CONTEXT_MENU) || defined(DOCK_SHELF)
+// Round the corner distance to binary16 as AIR does. GLSL 1.20 has no half type.
+float roundCornerDistance(float distance) {
+    float magnitude = abs(distance);
+    float stepSize = exp2(max(floor(log2(max(magnitude, 0.00006103515625))), -14.0) - 10.0);
+    float scaled = magnitude / stepSize;
+    float lower = floor(scaled);
+    float fraction = scaled - lower;
+    float roundUp = fraction == 0.5 ? mod(lower, 2.0) : step(0.5, fraction);
+    return sign(distance) * (lower + roundUp) * stepSize;
+}
+
+// QuartzCore's equal-radius continuous contour (SDF mode 4).
+vec3 continuousRoundedBox(vec2 p, vec2 halfSize, float radius) {
+    const float cornerScale = 1.528664947;
     float extent = radius * cornerScale;
-    vec2 blend = clamp(2.891557 * (1.0 - 2.0 * halfSize / extent), 0.0, 1.0);
     vec2 edge = abs(p) - halfSize;
-    vec2 corner = max(edge / extent + 1.0, vec2(0.0));
+    // 26B131: 0x18dfc9670 doubles halfSize, then multiplies by -1.4457785176.
+    // The factor of two is already absorbed into 2.8915570352 below.
+    vec2 blend = radius > 0.0
+        ? clamp(2.8915570352 * (1.0 - halfSize / extent), 0.0, 1.0) : vec2(0.0);
+    float innerExtent = mix(extent, radius, max(blend.x, blend.y));
+    vec2 innerCorner = edge + innerExtent;
+    vec2 positiveCorner = max(innerCorner, vec2(0.0));
+    float positiveLength = length(positiveCorner);
+    vec2 cornerNormal = positiveLength > 0.0 ? positiveCorner / positiveLength
+        : (innerCorner.x > innerCorner.y ? vec2(1.0, 0.0) : vec2(0.0, 1.0));
+    cornerNormal *= vec2(p.x >= 0.0 ? 1.0 : -1.0, p.y >= 0.0 ? 1.0 : -1.0);
+    if (radius <= 0.0)
+        return vec3(sdRoundedBox(p, halfSize, 0.0), cornerNormal);
+
+    vec2 corner = max((edge + extent) / extent, vec2(0.0));
     float cornerLength = length(corner);
     float major = max(corner.x, corner.y);
     float t = major > 0.0 ? min(corner.x, corner.y) / major : 0.0;
     float polynomial = (((-0.926054 * t + 3.156010) * t - 3.641220) * t
         + 1.268030) * t + 0.268531;
-    float continuousDistance = cornerLength
+    float continuousDistance = (cornerLength + 1.0)
         - 1.0 / (1.0 - t * t * min(cornerLength, 1.0) * polynomial);
 
     // Tight bounds blend each axis toward a circular corner.
-    float circularDistance = (length(max(corner * cornerScale - 0.528665, vec2(0.0)))
-        - 1.0) / cornerScale;
+    float circularDistance = length(max(corner * cornerScale - 0.5286650062, vec2(0.0)))
+        * 0.654165566 + 0.345834434;
     float betweenAxes = clamp(corner.y > corner.x ? t - 0.5 : 1.5 - t, 0.0, 1.0);
-    float cornerDistance = mix(continuousDistance, circularDistance, mix(blend.x, blend.y, betweenAxes));
-    float innerExtent = mix(extent, radius, max(blend.x, blend.y));
-    return min(max(edge.x, edge.y) + innerExtent, 0.0) + extent * cornerDistance;
+    float distance = mix(continuousDistance, circularDistance, mix(blend.x, blend.y, betweenAxes)) - 1.0;
+    distance = min(max(innerCorner.x, innerCorner.y), 0.0) + extent * roundCornerDistance(distance);
+    return vec3(distance, cornerNormal);
 }
 #endif
 
@@ -135,12 +186,7 @@ float sdTriangle(vec2 p, vec2 a, vec2 b, vec2 c) {
     bool inside=orientation*cross2(e0,v0)>=0.0 && orientation*cross2(e1,v1)>=0.0 && orientation*cross2(e2,v2)>=0.0;
     return sqrt(min(dot(q0,q0),min(dot(q1,q1),dot(q2,q2))))*(inside ? -1.0 : 1.0);
 }
-float sdObject(vec2 p) {
-#ifdef DOCK_SHELF
-    float distance = sdContinuousRoundedBox(p, u_objHalfSizePx, u_cornerRadiusPx);
-#else
-    float distance = sdRoundedBox(p, u_objHalfSizePx, u_cornerRadiusPx);
-#endif
+float sdObject(vec2 p, float distance) {
     if (u_pointerSide == 0) return distance;
     vec2 halfSize=u_objHalfSizePx;
     vec2 canonical=p;
@@ -167,36 +213,124 @@ float smin(float a, float b, float k) {
 #if defined(CONTEXT_MENU) || defined(DOCK_SHELF)
 void main() {
     vec2 localP = objectLocal(v_texcoord * 2.0 - 1.0);
-    float distPx = -sdObject(localP * u_objHalfSizePx);
+    vec2 localPx = localP * u_objHalfSizePx;
+#ifdef DOCK_SHELF
+    vec3 contour = continuousRoundedBox(localPx, u_objHalfSizePx, u_cornerRadiusPx);
+    float distPx = -sdObject(localPx, contour.x);
+#else
+    float shapeDistance = u_continuousCorners
+        ? continuousRoundedBox(localPx, u_objHalfSizePx, u_cornerRadiusPx).x
+        : sdRoundedBox(localPx, u_objHalfSizePx, u_cornerRadiusPx);
+    float distPx = -sdObject(localPx, shapeDistance);
+#endif
     vec2 gradient = vec2(dFdx(distPx), dFdy(distPx));
 #ifdef DOCK_SHELF
     float fw = max(abs(gradient.x) + abs(gradient.y), 0.0001);
     float coverage = clamp(0.5 + distPx / fw, 0.0, 1.0);
 #else
     float fw = max((abs(gradient.x) + abs(gradient.y)) * u_edgeAaScale, 0.0003);
-    float coverage = smoothstep(-fw, fw, distPx);
+    // QuartzCore glass_background_sdf_r_lpf uses analytic pixel coverage for
+    // the material as well as its foreground. Sampling quality does not widen it.
+    float nativeWidth = max(abs(gradient.x) + abs(gradient.y), 0.0001);
+    float nativeCoverage = clamp(0.5 + distPx / nativeWidth, 0.0, 1.0);
+    float coverage = u_materialStyle == 0 ? nativeCoverage : smoothstep(-fw, fw, distPx);
+    if (u_objectFillEnabled) {
+        coverage = nativeCoverage;
+        if (u_objectFillClip.z > 0.0 && u_objectFillClip.w > 0.0) {
+            float clipDistance = -sdRoundedBox(localPx - u_objectFillClip.xy,
+                u_objectFillClip.zw, u_objectFillClipRadius);
+            float clipWidth = max(abs(dFdx(clipDistance)) + abs(dFdy(clipDistance)), 0.0001);
+            coverage = min(coverage, clamp(0.5 + clipDistance / clipWidth, 0.0, 1.0));
+        }
+        if (coverage <= 0.0)
+            discard;
+        vec4 fill = mix(u_objectFillBottom, u_objectFillTop, clamp(localP.y * 0.5 + 0.5, 0.0, 1.0));
+        float rim = u_objectFillRimWidth > 0.0
+            ? 1.0 - clamp(0.5 + (distPx - u_objectFillRimWidth) / nativeWidth, 0.0, 1.0) : 0.0;
+        float rimAlpha = u_objectFillRim.a * rim;
+        float alpha = rimAlpha + fill.a * (1.0 - rimAlpha);
+        vec3 premultiplied = u_objectFillRim.rgb * rimAlpha + fill.rgb * fill.a * (1.0 - rimAlpha);
+        gl_FragColor = vec4(premultiplied / max(alpha, 0.000001),
+                           alpha * coverage * u_objectFillOpacity);
+        return;
+    }
 #endif
     if (coverage <= 0.0)
         discard;
+
+#ifdef CONTEXT_MENU
+    if (u_controlCenterComposition && u_materialStyle == 0) {
+        // ControlCenterRecipe (macOS 26B131), resolved native two-lobe refraction.
+        vec3 contour = continuousRoundedBox(localPx, u_objHalfSizePx, u_cornerRadiusPx);
+        vec2 outward = contour.yz;
+        if (u_objectRotation.x != 1.0 || u_objectRotation.y != 0.0)
+            outward = vec2(u_objectRotation.x * outward.x + u_objectRotation.y * outward.y,
+                           u_objectRotation.x * outward.y - u_objectRotation.y * outward.x);
+        vec2 normalNdc = outward * u_objHalfSize / u_objHalfSizePx;
+        vec2 t = clamp(distPx / max(u_controlRefraction.xy, vec2(.0001)), 0.0, 1.0);
+        vec2 displacement = u_controlRefraction.zw * (1.0 - sqrt(t * (2.0 - t)));
+        vec2 base = objectWorld(localP);
+        vec3 inner = texture2D(u_blurredTex, backdropUV(base + normalNdc * displacement.x)).rgb;
+        float weight = u_controlRefractionMix.z * clamp((-distPx - u_controlRefractionMix.x)
+            / max(.0001, u_controlRefractionMix.y - u_controlRefractionMix.x), 0.0, 1.0);
+        vec3 outer = texture2D(u_blurredTex, backdropUV(base + normalNdc * displacement.y)).rgb;
+        vec3 source = mix(inner, outer, weight);
+        float luma = dot(source, vec3(.2126, .7152, .0722));
+        vec3 saturated = mix(vec3(luma), source, u_controlYcc.z);
+        vec3 color = clamp(vec3(u_controlYcc.x) + saturated * (u_controlYcc.y - u_controlYcc.x), 0.0, 1.0);
+        gl_FragColor = applyUserStyle(vec4(color, coverage * u_opacity));
+        return;
+    }
+    if (u_appKitMenuComposition && u_materialStyle == 0) {
+        // NSVisualEffectViewCoreUIImpl materials 24 / 5: sample without lensing.
+        vec3 source = texture2D(u_blurredTex, backdropUV(objectWorld(localP))).rgb;
+        // QuartzCore colorSaturate, 0x18deb30a0. The red diagonal uses
+        // 0.7873, not 1 - 0.2126; retain the native matrix coefficients.
+        float amount = u_menuBackdropSaturation;
+        vec3 weights = vec3(0.2126, 0.7152, 0.0722);
+        vec3 offDiagonal = weights - amount * weights;
+        vec3 diagonal = vec3(0.2126, 0.7152, 0.0722)
+            + amount * vec3(0.7873, 0.2848, 0.9278);
+        vec3 saturated = vec3(dot(source, vec3(diagonal.x, offDiagonal.y, offDiagonal.z)),
+                              dot(source, vec3(offDiagonal.x, diagonal.y, offDiagonal.z)),
+                              dot(source, vec3(offDiagonal.x, offDiagonal.y, diagonal.z)));
+        vec3 color = mix(saturated, u_menuBackdropFill.rgb, u_menuBackdropFill.a);
+        color = u_darkMode ? max(color, vec3(u_menuBackdropLimit))
+                           : min(color, vec3(u_menuBackdropLimit));
+        gl_FragColor = applyUserStyle(vec4(color, coverage * u_opacity));
+        return;
+    }
+#endif
 
     float depthPx = max(distPx, 0.0);
     float rimDepth = depthPx / max(u_devicePixelRatio, 1.0);
     vec2 normal = -gradient / max(length(gradient), 0.000001);
 #ifdef DOCK_SHELF
     vec2 base = objectWorld(localP);
-    vec3 backdrop = texture2D(u_blurredTex, backdropUV(base)).rgb;
-    if (u_materialStyle == 0 && u_fPower > 0.0) {
+    vec4 backdrop;
+    if (u_materialStyle == 0) {
         // QuartzCore glass_background_sdf_r_lpf, with resolved lobe parameters.
         vec2 height = max(u_dockRefraction.xy, vec2(0.0001));
         vec2 t = clamp(depthPx / height, 0.0, 1.0);
         vec2 displacement = u_dockRefraction.zw * (1.0 - sqrt(t * (2.0 - t)));
-        vec2 normalNdc = normal * u_objHalfSize / u_objHalfSizePx;
-        backdrop = texture2D(u_blurredTex, backdropUV(base + normalNdc * displacement.x)).rgb;
-        float outerWeight = 0.20 * clamp(1.0 - distPx, 0.0, 1.0);
-        if (outerWeight > 0.0) {
-            vec3 outer = texture2D(u_blurredTex, backdropUV(base + normalNdc * displacement.y)).rgb;
-            backdrop = mix(backdrop, outer, outerWeight);
+        vec2 refractionNormal = normal;
+        if (-distPx == contour.x) {
+            refractionNormal = vec2(u_objectRotation.x * contour.y + u_objectRotation.y * contour.z,
+                                    u_objectRotation.x * contour.z - u_objectRotation.y * contour.y);
         }
+        vec2 normalNdc = refractionNormal * u_objHalfSize / u_objHalfSizePx;
+        vec4 inner = texture2D(u_blurredTex, backdropUV(base + normalNdc * displacement.x));
+        backdrop = vec4(dockSampleColor(inner.rgb) / max(inner.a, dockSampleEpsilon), 1.0);
+        float outerWeight = u_dockRefractionMix.z * clamp(
+            (-distPx - u_dockRefractionMix.x)
+                / (u_dockRefractionMix.y - u_dockRefractionMix.x), 0.0, 1.0);
+        if (outerWeight > 0.0) {
+            // QuartzCore mixes all four channels with the premultiplied outer sample.
+            vec4 outer = texture2D(u_blurredTex, backdropUV(base + normalNdc * displacement.y));
+            backdrop = mix(backdrop, vec4(dockSampleColor(outer.rgb), outer.a), outerWeight);
+        }
+    } else {
+        backdrop = vec4(texture2D(u_blurredTex, backdropUV(base)).rgb, 1.0);
     }
 #else
     float lensDecay = max(u_cornerRadiusPx * 0.17, min(u_objHalfSizePx.x, u_objHalfSizePx.y) * 0.033);
@@ -209,9 +343,12 @@ void main() {
 #ifdef DOCK_SHELF
     // A light smoke tint transmits the desktop color, with reflections at the thin outer rim.
     float transmission = mix(u_materialStyle == 1 ? 0.30 : 0.46, 0.80, u_liquidGlassTransparency);
-    vec3 color = mix(vec3(0.083, 0.112, 0.084), backdrop, transmission);
+    // The Qt blend state expects straight RGB and applies the alpha itself.
+    vec3 backdropColor = backdrop.rgb / max(backdrop.a, dockSampleEpsilon);
+    vec3 color = mix(vec3(0.083, 0.112, 0.084), backdropColor, transmission);
     float rim = 1.0 - smoothstep(0.0, 1.25, rimDepth);
     color = mix(color, vec3(1.0), rim * mix(0.08, 0.21, abs(normal.y)));
+    coverage *= backdrop.a;
 #else
     float luminance = dot(backdrop, vec3(0.2126, 0.7152, 0.0722));
     vec3 saturated = mix(vec3(luminance), backdrop, 1.354);
@@ -234,9 +371,11 @@ void main() {
     vec2 localP = objectLocal(fragNDC);
 
     float d;
-    if (u_cornerRadiusPx > 0.0 || u_pointerSide != 0) {
+    bool boxContour = u_squareCorners || u_cornerRadiusPx > 0.0 || u_pointerSide != 0;
+    if (boxContour) {
         float scalePx = max(min(u_objHalfSizePx.x, u_objHalfSizePx.y), 1.0);
-        d = sdObject(localP * u_objHalfSizePx) / scalePx;
+        vec2 localPx = localP * u_objHalfSizePx;
+        d = sdObject(localPx, sdRoundedBox(localPx, u_objHalfSizePx, u_cornerRadiusPx)) / scalePx;
     } else {
         d = sdSuperellipse(localP, u_powerFactor, 1.0);
     }
@@ -291,7 +430,7 @@ void main() {
     // 距离场梯度换算为原生像素，宽卡片和小数 DPI 使用同一曲面厚度。
     float gradientLength = max(length(surfaceGradient), 0.000001);
     vec2 normal = surfaceGradient / gradientLength;
-    float depthScale = u_cornerRadiusPx > 0.0 && u_numConnections == 0
+    float depthScale = (u_squareCorners || u_cornerRadiusPx > 0.0) && u_numConnections == 0
         ? min(u_objHalfSizePx.x, u_objHalfSizePx.y) : 1.0 / gradientLength;
     float depthPx = max(dist * depthScale, 0.0);
     // 窄边缘径向折射形成凸面透镜；厚度由圆角决定，不随面板面积无界增长。

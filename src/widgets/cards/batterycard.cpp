@@ -5,6 +5,7 @@
 #include "rendering/responsivelayout.h"
 #include <QPainter>
 #include <QPainterPath>
+#include <QPixmapCache>
 #include <QtMath>
 
 using namespace CardMetrics;
@@ -22,131 +23,40 @@ QFont batteryFont(qreal pixels, QFont::Weight weight = QFont::Normal)
     return font;
 }
 
-// 三种电池布局共用设备图标，尺寸随圆环或列表行高缩放。
-void drawDeviceIcon(QPainter& painter, const QPointF& center, qreal radius,
-                    int iconKind, bool connected)
+// Native AppKit/SF alpha templates are shared with Control Center.
+void drawNativeBatteryGlyph(QPainter &painter, const QRectF &rect, const QString &name, const QColor &color)
 {
-    if (!connected && iconKind != 0)
-        return;
-    painter.save();
-    const ResponsiveLayout::Metrics metrics(QRectF(center.x() - radius,
-        center.y() - radius, radius * 2.0, radius * 2.0));
-    const QColor color = connected ? CardInk::chrome(kBatteryForeground) : CardInk::chrome(QColor(226, 229, 228, 55));
-    painter.setPen(QPen(color, metrics.stroke(painter, .0275), Qt::SolidLine,
-                       Qt::RoundCap, Qt::RoundJoin));
-    painter.setBrush(Qt::NoBrush);
-    if (iconKind == 0) {
-        const QRectF screen(center.x() - radius * .415, center.y() - radius * .28,
-                            radius * .83, radius * .56);
-        painter.setBrush(CardInk::chrome(QColor(226, 229, 228, connected ? 34 : 12)));
-        painter.drawRoundedRect(screen, radius * .035, radius * .035);
-        painter.drawLine(QPointF(center.x() - radius * .065, screen.top() + radius * .025),
-                         QPointF(center.x() + radius * .065, screen.top() + radius * .025));
-        painter.setPen(QPen(color, metrics.stroke(painter, .04), Qt::SolidLine,
-                           Qt::RoundCap, Qt::RoundJoin));
-        painter.drawLine(QPointF(center.x() - radius * .52, screen.bottom()),
-                         QPointF(center.x() + radius * .52, screen.bottom()));
-    } else if (iconKind == 1) {
-        const QRectF mouse(center.x() - radius * .27, center.y() - radius * .42,
-                           radius * .54, radius * .84);
-        QPainterPath body;
-        body.addRoundedRect(mouse, radius * .26, radius * .26);
-        // 镂空按键分隔，让现有玻璃背景透过图标。
-        QPainterPath seams;
-        seams.addRect(QRectF(mouse.left(), center.y() - radius * .16,
-                             mouse.width(), radius * .04));
-        seams.addRect(QRectF(center.x() - radius * .02, mouse.top(),
-                             radius * .04, radius * .30));
-        painter.fillPath(body.subtracted(seams), color);
-    } else if (iconKind == 2) {
-        const QRectF keyboard(center.x() - radius * .39, center.y() - radius * .21,
-                              radius * .78, radius * .42);
-        painter.setBrush(CardInk::chrome(QColor(226, 229, 228, 34)));
-        painter.drawRoundedRect(keyboard, radius * .07, radius * .07);
-        painter.drawLine(keyboard.bottomLeft() + QPointF(radius * .12, -radius * .10),
-                         keyboard.bottomRight() + QPointF(-radius * .12, -radius * .10));
-    } else if (iconKind == 3) {
-        painter.drawArc(QRectF(center.x() - radius * .31, center.y() - radius * .31,
-                              radius * .62, radius * .62), 0, 180 * 16);
-        painter.drawLine(QPointF(center.x() - radius * .31, center.y()),
-                         QPointF(center.x() - radius * .31, center.y() + radius * .28));
-        painter.drawLine(QPointF(center.x() + radius * .31, center.y()),
-                         QPointF(center.x() + radius * .31, center.y() + radius * .28));
-    } else if (iconKind >= 0) {
-        painter.setBrush(CardInk::chrome(QColor(226, 229, 228, 34)));
-        painter.drawRoundedRect(QRectF(center.x() - radius * .24, center.y() - radius * .34,
-                                      radius * .48, radius * .68), radius * .10, radius * .10);
+    const QString key = QStringLiteral("battery-native-%1-%2").arg(name, color.name(QColor::HexArgb));
+    QPixmap image;
+    if (!QPixmapCache::find(key, &image)) {
+        image.load(QStringLiteral(":/desktop/status/%1.png").arg(name));
+        if (image.isNull()) return;
+        QPainter tint(&image);
+        tint.setCompositionMode(QPainter::CompositionMode_SourceIn);
+        tint.fillRect(image.rect(), color); tint.end();
+        QPixmapCache::insert(key, image);
     }
+    const QSizeF size = QSizeF(image.size()).scaled(rect.size(), Qt::KeepAspectRatio);
+    painter.save(); painter.setRenderHint(QPainter::SmoothPixmapTransform);
+    painter.drawPixmap(QRectF(rect.center() - QPointF(size.width(), size.height()) / 2, size), image, image.rect());
     painter.restore();
+}
+void drawDeviceIcon(QPainter &painter, const QPointF &center, qreal radius, int kind, bool connected)
+{
+    if (!connected && kind != 0) return;
+    const QString icon = kind == 0 || kind == 5 ? QStringLiteral("device-computer")
+        : kind == 1 ? QStringLiteral("mouse") : kind == 2 ? QStringLiteral("keyboard")
+        : kind == 3 ? QStringLiteral("headphones") : QStringLiteral("bluetooth");
+    const QColor color = connected ? CardInk::chrome(kBatteryForeground) : CardInk::chrome(QColor(226, 229, 228, 55));
+    drawNativeBatteryGlyph(painter, QRectF(center.x() - radius * .52, center.y() - radius * .52, radius * 1.04, radius * 1.04), icon, color);
 }
 }
 
 void DesktopWidget::drawBatteryIcon(QPainter& painter, const QRectF& rect, int level, bool charging)
 {
-    painter.save();
-    painter.setRenderHint(QPainter::Antialiasing, GraphicsQuality::enabled());
-    const ResponsiveLayout::Metrics metrics(rect);
-
-    const qreal radius = rect.height() * 0.21;
-    const qreal edge = metrics.stroke(painter, .012);
-    QRectF body = rect.adjusted(edge, edge, -rect.height() * 0.105, -edge);
-    QPainterPath bodyPath;
-    bodyPath.addRoundedRect(body, radius, radius);
-
-    QLinearGradient shell(0, body.top(), 0, body.bottom());
-    shell.setColorAt(0.0, CardInk::chrome(QColor(255, 255, 255, 220)));
-    shell.setColorAt(0.45, CardInk::chrome(QColor(221, 227, 236, 165)));
-    shell.setColorAt(1.0, CardInk::chrome(QColor(157, 166, 180, 160)));
-    painter.fillPath(bodyPath, shell);
-
-    const qreal inset = metrics.size(.09);
-    QRectF levelRect = body.adjusted(inset, inset, -inset, -inset);
-    levelRect.setWidth(levelRect.width() * level / 100.0);
-    if (level > 0) {
-        QPainterPath levelPath;
-        levelPath.addRoundedRect(levelRect, radius * 0.68, radius * 0.68);
-        QLinearGradient fill(levelRect.topLeft(), levelRect.bottomRight());
-        if (level <= 20) {
-            fill.setColorAt(0.0, CardInk::accent(QColor(255, 142, 91)));
-            fill.setColorAt(1.0, CardInk::accent(QColor(235, 58, 82)));
-        } else if (charging) {
-            fill.setColorAt(0.0, CardInk::chrome(QColor(255, 255, 255, 235)));
-            fill.setColorAt(1.0, CardInk::chrome(QColor(255, 255, 255, 235)));
-        } else {
-            fill.setColorAt(0.0, CardInk::chrome(QColor(255, 255, 255, 235)));
-            fill.setColorAt(1.0, CardInk::chrome(QColor(255, 255, 255, 235)));
-        }
-        painter.fillPath(levelPath, fill);
-    }
-
-    QRectF terminal(body.right() + metrics.size(.02),
-                    body.center().y() - rect.height() * .16,
-                    rect.height() * .105, rect.height() * .32);
-    painter.setPen(Qt::NoPen);
-    painter.setBrush(CardInk::chrome(QColor(208, 215, 225, 190)));
-    painter.drawRoundedRect(terminal, terminal.width() * .5, terminal.width() * .5);
-
-    painter.setPen(QPen(CardInk::chrome(QColor(255, 255, 255, 160)),
-                        metrics.stroke(painter, .012)));
-    painter.setBrush(Qt::NoBrush);
-    painter.drawPath(bodyPath);
-
-    if (charging) {
-        QPainterPath bolt;
-        const qreal cx = body.center().x();
-        const qreal cy = body.center().y();
-        bolt.moveTo(cx + rect.width() * .015, cy - rect.height() * .24);
-        bolt.lineTo(cx - rect.width() * .095, cy + rect.height() * .015);
-        bolt.lineTo(cx - rect.width() * .005, cy + rect.height() * .015);
-        bolt.lineTo(cx - rect.width() * .065, cy + rect.height() * .25);
-        bolt.lineTo(cx + rect.width() * .12, cy - rect.height() * .055);
-        bolt.lineTo(cx + rect.width() * .025, cy - rect.height() * .055);
-        bolt.closeSubpath();
-        painter.setBrush(CardInk::chrome(QColor(255, 255, 255, 235)));
-        painter.setPen(Qt::NoPen);
-        painter.drawPath(bolt);
-    }
-    painter.restore();
+    const int bucket = level < 0 ? 0 : qBound(0, (level + 12) / 25 * 25, 100);
+    const QString icon = charging ? QStringLiteral("battery-charging") : QStringLiteral("battery-level-%1").arg(bucket);
+    drawNativeBatteryGlyph(painter, rect, icon, CardInk::chrome(kBatteryForeground));
 }
 
 void DesktopWidget::drawDeviceRing(QPainter& painter, const QPointF& center, qreal radius,

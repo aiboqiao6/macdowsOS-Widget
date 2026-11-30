@@ -203,6 +203,8 @@ int iconKindForBluetoothDevice(const QString& name, ULONG classOfDevice)
     }
     if (major == COD_MAJOR_AUDIO)
         return 3;
+    if (major == 0x01)
+        return 5;
     return 4;
 }
 QVector<Device> pairedBluetoothEndpoints()
@@ -252,6 +254,8 @@ QVector<Device> pairedBluetoothEndpoints()
                 device.connected = winrt::unbox_value_or<bool>(
                     property(L"System.Devices.Aep.IsConnected"), false);
                 device.paired = true;
+                device.nativeId = QString::fromWCharArray(endpoint.Id().c_str());
+                device.lowEnergy = type.contains(QStringLiteral("bb7bb05e"), Qt::CaseInsensitive);
                 device.iconKind = iconKindForBluetoothDevice(device.name, 0);
                 const auto battery = property(L"System.Devices.BatteryLife").try_as<IPropertyValue>();
                 if (battery) {
@@ -296,6 +300,17 @@ Status powerStatus()
     }
 #endif
     return result;
+}
+
+int bluetoothIconKind(const QString &name, unsigned long deviceClass)
+{
+#ifdef Q_OS_WIN
+    return iconKindForBluetoothDevice(name, deviceClass);
+#else
+    Q_UNUSED(name);
+    Q_UNUSED(deviceClass);
+    return 4;
+#endif
 }
 
 QString normalizedBluetoothAddress(const QString& value)
@@ -354,6 +369,10 @@ QVector<Device> mergeDeviceReadings(const QVector<Device>& readings, int limit, 
             auto& current = merged[*existing];
             current.connected |= device.connected;
             current.paired |= device.paired;
+            if (current.nativeId.isEmpty() || device.lowEnergy) {
+                current.nativeId = device.nativeId;
+                current.lowEnergy = device.lowEnergy;
+            }
             if (current.iconKind == 4) current.iconKind = device.iconKind;
             if (!conflictingLevels.contains(identity)) {
                 if (current.level >= 0 && device.level >= 0 && current.level != device.level) {
@@ -372,6 +391,15 @@ QVector<Device> mergeDeviceReadings(const QVector<Device>& readings, int limit, 
             if ((device.connected ? 0 : device.paired ? 1 : 2) == priority && result.size() < limit)
                 result.append(device);
     return result;
+}
+
+QVector<Device> pairedBluetoothDevices()
+{
+#ifdef Q_OS_WIN
+    return pairedBluetoothEndpoints();
+#else
+    return {};
+#endif
 }
 
 QVector<Device> deviceSnapshot()

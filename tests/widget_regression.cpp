@@ -76,6 +76,9 @@
 #include "shell/menubarwindow.h"
 #include "shell/searchpanel.h"
 #include "shell/controlcenter.h"
+#include "shell/controlgallery.h"
+#include <QDragEnterEvent>
+#include <QDropEvent>
 #include "shell/notificationstore.h"
 #include "shell/notificationpanel.h"
 #include "shell/desktopcontroller.h"
@@ -2413,6 +2416,12 @@ private slots:
         holdFrame();
         QTest::keyClick(bar.m_menu, Qt::Key_Right);
         QTRY_COMPARE(bar.m_openMenu, QStringLiteral("view"));
+        const auto viewActions = bar.m_menu->actions();
+        QVERIFY(viewActions.size() >= 8);
+        QCOMPARE(viewActions[6]->text(), QStringLiteral("整理方式"));
+        QVERIFY(viewActions[6]->menu());
+        QCOMPARE(viewActions[7]->text(), QStringLiteral("排序方式"));
+        QVERIFY(viewActions[7]->menu());
         QVERIFY(bar.m_menu->activeAction());
         QVERIFY(bar.m_menu->activeAction()->isEnabled());
         QVERIFY(!bar.m_menu->activeAction()->isSeparator());
@@ -3302,7 +3311,9 @@ private slots:
             if (hit.id == last) {
                 visible = true;
                 QVERIFY(center.rect().contains(hit.rect.toAlignedRect()));
-                QVERIFY(hit.rect.bottom() < (center.m_destination.bottom()-54)*center.m_scale);
+                for (const auto &footer : center.m_hits)
+                    if (footer.id == "nativeSettings")
+                        QVERIFY(hit.rect.bottom() <= footer.rect.top());
             }
         QVERIFY(visible);
         *count = 0; system.request();
@@ -3320,6 +3331,7 @@ private slots:
         auto count = std::make_shared<std::atomic<int>>(1);
         SystemControls system(nullptr, [count](auto, const auto&) {
             SystemControlSnapshot state;
+            state.wifiAvailable = state.wifiOn = true;
             state.bluetoothAvailable = state.bluetoothOn = true;
             state.audioAvailable = state.brightnessAvailable = true;
             for (int i = 0; i < *count; ++i) state.devices.append({QString::number(i+1), QString::number(i), true});
@@ -3331,7 +3343,7 @@ private slots:
         prefs->setValue("shell/motion", false);
         center.open("control", {}, QGuiApplication::primaryScreen());
         QVERIFY(QTest::qWaitForWindowExposed(&center));
-        for (const auto& control : QStringList{"bluetooth", "wifi", "sound", "display", "edit"}) {
+        for (const auto& control : QStringList{"bluetooth", "wifi", "sound", "display"}) {
             center.openDetail(control);
             QCOMPARE(center.detail(), control);
             QCOMPARE(center.transitionProgress(), 1.);
@@ -3341,7 +3353,7 @@ private slots:
             center.grabFramebuffer();
             bool back = false;
             for (const auto& hit : center.m_hits) back |= hit.id == "controlBack";
-            QVERIFY(back || control == "edit");
+            QVERIFY(!back);
             center.back();
             QVERIFY(center.detail().isEmpty());
             QCOMPARE(center.transitionProgress(), 0.);
@@ -3563,9 +3575,11 @@ private slots:
         clickBar(wifiButton);
         QCOMPARE(center->detail(), QStringLiteral("wifi"));
         QCOMPARE(center->transitionProgress(), 1.);
-        QCOMPARE(center->geometry().topRight(), anchored);
+        const QPoint wifiAnchor = center->geometry().topRight();
+        QCOMPARE(wifiAnchor.y(), wifiButton.bottom() + 1 + qRound(ShellAppearance::number("control.anchorGap")));
+        QVERIFY(wifiAnchor.x() < anchored.x());
         prefs->setValue("shell/controls/hidden", QStringList());
-        QCOMPARE(center->geometry().topRight(), anchored);
+        QCOMPARE(center->geometry().topRight(), wifiAnchor);
         center->back();
         QCOMPARE(center->geometry().topRight(), anchored);
         QVERIFY(center->detail().isEmpty());
@@ -3712,7 +3726,7 @@ private slots:
             const auto groove = slider->style()->subControlRect(QStyle::CC_Slider, &option,
                                                                QStyle::SC_SliderGroove, slider);
             QCOMPARE(groove.height(), expanded ? 6 : 4);
-            const int handleLength = expanded ? 20 : 18;
+            const int handleLength = expanded ? 16 : 18;
             const auto handle = slider->style()->subControlRect(QStyle::CC_Slider, &option,
                                                                QStyle::SC_SliderHandle, slider);
             QCOMPARE(handle.width(), handleLength);
@@ -3736,6 +3750,12 @@ private slots:
                 const QPoint before(qFloor(edge - 1.5), groove.center().y());
                 const QPoint after(qCeil(edge + 1), groove.center().y());
                 const auto image = renderTrack(value);
+                if (expanded) {
+                    // Native expanded sliders have a round thumb across this edge;
+                    // the compact filled-track boundary assertion does not apply.
+                    QVERIFY(image.pixelColor(before).alpha() > 0);
+                    continue;
+                }
                 QVERIFY(full.pixelColor(before) != empty.pixelColor(before));
                 QCOMPARE(image.pixelColor(before), full.pixelColor(before));
                 QCOMPARE(image.pixelColor(after), empty.pixelColor(after));
@@ -4159,9 +4179,31 @@ private slots:
     }
 
     void desktopNotificationsHonorFocusAndClearGroupsWithoutPermissions() {
-        auto* prefs=ShellPreferences::instance();prefs->setValue("shell/focus",false);prefs->setValue("shell/notifications/history",true);NotificationStore notices;notices.clearAll();notices.post("First","Actual event one");notices.post("Second","Actual event two");QCOMPARE(notices.notifications().size(),2);
-        prefs->setValue("shell/focus",true);notices.post("Suppressed","Focus mode");QCOMPARE(notices.notifications().size(),2);prefs->setValue("shell/focus",false);notices.clear(notices.notifications().first().id);QCOMPARE(notices.notifications().size(),1);notices.clearGroup("macdowsOS.Desktop");QVERIFY(notices.notifications().isEmpty());
-        notices.connectSystem();QVERIFY(!notices.connected());QVERIFY(notices.systemStatus().contains(QStringLiteral("不支持系统通知监听")));
+        auto *prefs = ShellPreferences::instance();
+        prefs->setValue("shell/focus", false);
+        prefs->setValue("shell/notifications/history", true);
+        NotificationStore notices;
+        notices.m_readBackend = [](const QStringList &) {
+            NotificationStore::Read result;
+            result.permissionDenied = true;
+            return result;
+        };
+        notices.refreshSystem();
+        QTRY_COMPARE(notices.systemStatus(), QStringLiteral("未获得系统通知权限"));
+        QVERIFY(!notices.connected());
+
+        notices.clearAll();
+        notices.post("First", "Actual event one");
+        notices.post("Second", "Actual event two");
+        QCOMPARE(notices.notifications().size(), 2);
+        prefs->setValue("shell/focus", true);
+        notices.post("Suppressed", "Focus mode");
+        QCOMPARE(notices.notifications().size(), 2);
+        prefs->setValue("shell/focus", false);
+        notices.clear(notices.notifications().first().id);
+        QCOMPARE(notices.notifications().size(), 1);
+        notices.clearGroup("macdowsOS.Desktop");
+        QVERIFY(notices.notifications().isEmpty());
     }
 
     void desktopNotificationGlassTracksCurrentRowsAndClipsOnScroll() {
@@ -6634,9 +6676,8 @@ private slots:
     void desktopControlEditorPillUsesGlassAndTracksCustomizedLayout() {
         QFETCH(QString, layout);
         auto *prefs = ShellPreferences::instance();
-        const QStringList controls{"wifi",  "media", "bluetooth",  "nearby",   "focus", "airplay",
-                                   "music", "dark",  "screenshot", "keyboard", "stage", "mirror",
-                                   "voice", "sound", "display",    "battery"};
+        const QStringList controls{"wifi", "media", "bluetooth", "focus", "airplay", "dark", "screenshot", "stage", "mirror",
+                                   "sound", "display", "battery", "energyMode", "mute", "lock", "desktop", "settings", "notifications", "input"};
         prefs->setValue("shell/controls/hidden", layout == "empty" ? controls
                                                  : layout == "all-controls"
                                                      ? QStringList{}
@@ -6675,15 +6716,17 @@ private slots:
         QVERIFY(qAbs(center.m_objects[0].cornerRadius - expected.height() / 2 * center.m_scale) <
                 .01);
         if (layout == "all-controls")
-            QVERIFY(center.m_rootHeight > 680);
+            QVERIFY(!center.m_tiles.isEmpty());
         if (layout == "empty")
             QVERIFY(center.m_tiles.isEmpty());
         QVERIFY(frame.save(QString("artifacts/desktop-control-editor-pill-%1.png").arg(layout)));
         const auto objectCount = center.m_objects.size();
         center.openDetail("edit");
-        QCOMPARE(center.m_source, expected);
-        QTRY_COMPARE_WITH_TIMEOUT(center.transitionProgress(), 1., 1000);
+        QVERIFY(center.isEditing());
+        QCOMPARE(center.transitionProgress(), 0.);
+        QVERIFY(center.m_gallery && center.m_gallery->isVisible());
         center.back();
+        QVERIFY(!center.isEditing());
         QTRY_COMPARE_WITH_TIMEOUT(center.detail(), QString{}, 1000);
         QCOMPARE(center.m_objects.size(), objectCount);
         QCOMPARE(QRectF(center.m_objects[0].position, center.m_objects[0].size),
@@ -6701,16 +6744,16 @@ private slots:
             for(const auto& item:center.m_tiles) if(item.id==id) return item.rect;
             return {};
         };
-        QCOMPARE(center.m_tiles.size(),15);
+        QCOMPARE(center.m_tiles.size(),11);
         const auto frame = center.grab().toImage();
         for(const auto& item:center.m_tiles) {
             const QPoint sample = (item.rect.center()*center.m_scale*frame.devicePixelRatio()).toPoint();
             QVERIFY2(qAlpha(frame.pixel(sample))>80,qPrintable(item.id));
         }
         QVERIFY(frame.save("artifacts/desktop-control-all-tiles.png"));
-        QCOMPARE(tile("media").height(), 160.);
-        for(const auto& id:QStringList{"airplay","music","dark","screenshot","stage","mirror"})
-            QCOMPARE(tile(id).size(), QSizeF(73, 73));
+        QVERIFY(qAbs(tile("media").height() * center.m_scale - 140.) < 1.);
+        for(const auto& id:QStringList{"airplay","dark","screenshot","stage","mirror"})
+            QVERIFY(qAbs(tile(id).height() * center.m_scale - 64.) < 1.);
         QCOMPARE(tile("display").width(),336.);
         const auto objectCount = center.m_objects.size();
         for(int i=0; i<50; ++i) {
@@ -6720,29 +6763,235 @@ private slots:
         QCOMPARE(center.m_objects.size(),objectCount);
         QVERIFY(tile("display").top()>tile("sound").bottom());
         center.openDetail("edit");
-        QTRY_COMPARE_WITH_TIMEOUT(center.transitionProgress(),1.,1000);
+        QVERIFY(center.isEditing());
+        QCOMPARE(center.transitionProgress(),0.);
+        QVERIFY(center.m_gallery && center.m_gallery->isVisible());
         center.grabFramebuffer();
         int actions=0;
-        for(const auto& hit:center.m_hits)
-            if(hit.id.startsWith("visibility:")) {
-                ++actions;
-                QVERIFY(hit.rect.bottom() < center.m_destination.bottom() * center.m_scale);
-            }
-        QCOMPARE(actions, 17);
-        QVERIFY(std::any_of(center.m_hits.cbegin(), center.m_hits.cend(), [](const auto &hit) {
-            return hit.id == QStringLiteral("visibility:energyMode");
-        }));
+        for(const auto& hit:center.m_hits) if(hit.id.startsWith("remove:")) ++actions;
+        QCOMPARE(actions,center.m_tiles.size());
+        center.m_gallery->grabFramebuffer();
+        QVERIFY(std::any_of(center.m_gallery->m_hits.cbegin(),center.m_gallery->m_hits.cend(),[](const auto &hit){return hit.id.startsWith("add:");}));
         center.grab().save("artifacts/desktop-control-editor.png");
     }
 
-    void desktopControlCenterSoundRowsOpenTheirWindowsEndpoints() {
+
+
+    void desktopControlCenterEditorDragsResizesAddsAndPersists() {
+        auto *prefs=ShellPreferences::instance();
+        prefs->setValue("shell/motion",false);
+        prefs->setValue("shell/controls/order",QStringList{});
+        prefs->setValue("shell/controls/hidden",QStringList{"battery"});
+        prefs->setValue("shell/controls/added",QStringList{});
+        prefs->setValue("shell/controls/positions",QVariantMap{});
+        prefs->setValue("shell/controls/sizes",QVariantMap{});
+        SystemControls system(nullptr,[](auto,const auto &){
+            SystemControlSnapshot state;state.wifiAvailable=state.wifiOn=state.bluetoothAvailable=state.bluetoothOn=true;
+            state.audioAvailable=state.brightnessAvailable=state.hasBattery=true;return state;
+        });
+        system.request();QTRY_VERIFY(system.snapshot().initialized);
+        ControlCenter center(&system,[](const QString &){});
+        center.setDismissOnOutside(false);center.open("control",{},QGuiApplication::primaryScreen());
+        QVERIFY(QTest::qWaitForWindowExposed(&center));
+        for(const auto &tile:center.m_tiles)QVERIFY((!QStringList{"nearby","music","keyboard","voice"}.contains(tile.id)));
+        center.startEditing();QVERIFY(center.isEditing());QVERIFY(center.m_gallery&&center.m_gallery->isVisible());
+        const auto findTile=[&](const QString &id){
+            for(const auto &tile:center.m_tiles)if(tile.id==id)return tile;
+            return ControlCenter::Tile{};
+        };
+        const auto drag=[&](const QPointF &start,const QPointF &finish){
+            QTest::mousePress(&center,Qt::LeftButton,Qt::NoModifier,(start*center.m_scale).toPoint());
+            const QPoint local=(finish*center.m_scale).toPoint();
+            QMouseEvent move(QEvent::MouseMove,local,center.mapToGlobal(local),Qt::NoButton,Qt::LeftButton,Qt::NoModifier);
+            QCoreApplication::sendEvent(&center,&move);
+            QTest::mouseRelease(&center,Qt::LeftButton,Qt::NoModifier,local);
+            center.grabFramebuffer();
+        };
+        center.grabFramebuffer();
+        for (const auto &hit : center.m_hits) QVERIFY(hit.id != "editControls");
+        center.resizeControl("sound", QSize(1, 1));
+        center.resizeControl("display", QSize(1, 1));
+        QVERIFY(!center.m_volume->isVisible());
+        QVERIFY(!center.m_brightness->isVisible());
+        center.resizeControl("sound", QSize(2, 1));
+        center.resizeControl("display", QSize(4, 1));
+        auto original=findTile("bluetooth");QVERIFY(!original.id.isEmpty());
+        const QPointF start=original.rect.center();
+        const QPointF destination=center.gridRect(QPoint(0,3),original.span).topLeft()+(start-original.rect.topLeft());
+        drag(start,destination);
+        QCOMPARE(findTile("bluetooth").cell,QPoint(0,3));
+        center.grabFramebuffer();
+        auto moved=findTile("bluetooth");
+        drag(moved.rect.bottomRight()-QPointF(8,8),center.gridRect(moved.cell,QSize(4,1)).bottomRight()-QPointF(8,8));
+        QCOMPARE(findTile("bluetooth").span,QSize(4,1));
+        QMimeData mime;mime.setData("application/x-macdows-control","lock");
+        const QPoint drop=(center.gridRect(QPoint(2,1),QSize(1,1)).center()*center.m_scale).toPoint();
+        QDragEnterEvent enter(drop,Qt::CopyAction,&mime,Qt::LeftButton,Qt::NoModifier);QApplication::sendEvent(&center,&enter);QVERIFY(enter.isAccepted());
+        QDropEvent release(drop,Qt::CopyAction,&mime,Qt::LeftButton,Qt::NoModifier);QApplication::sendEvent(&center,&release);QVERIFY(release.isAccepted());
+        QVERIFY(!findTile("lock").id.isEmpty());
+        for(qsizetype i=0;i<center.m_tiles.size();++i)for(qsizetype j=i+1;j<center.m_tiles.size();++j)
+            QVERIFY(!center.m_tiles[i].rect.intersects(center.m_tiles[j].rect));
+        auto *search=center.m_gallery->findChild<QLineEdit*>("controlGallerySearch");QVERIFY(search);search->setText(QStringLiteral("锁定"));
+        center.m_gallery->grabFramebuffer();
+        int matches=0;for(const auto &hit:center.m_gallery->m_hits)if(hit.id.startsWith("add:")){QCOMPARE(hit.id,QString("add:lock"));++matches;}
+        QCOMPARE(matches,1);search->clear();
+        const QString out=qEnvironmentVariable("MACDOWS_CONTROL_REFERENCE");
+        if(!out.isEmpty()){
+            QDir().mkpath(out);
+            QVERIFY(center.grab().save(QDir(out).filePath("windows-editor-grid.png")));
+            QVERIFY(center.m_gallery->grab().save(QDir(out).filePath("windows-editor-gallery.png")));
+        }
+        center.finishEditing();QVERIFY(!center.isEditing());QVERIFY(!center.m_gallery->isVisible());
+        prefs->reload();
+        QCOMPARE(prefs->value("shell/controls/sizes").toMap().value("bluetooth").toString(),QString("4x1"));
+        QVERIFY(prefs->value("shell/controls/added").toStringList().contains("lock"));
+        ControlCenter restored(&system,[](const QString &){});
+        bool recovered=false;for(const auto &tile:restored.m_tiles)if(tile.id=="lock")recovered=true;
+        QVERIFY(recovered);
+        center.hide();
+    }
+    void desktopControlCenterChildTitleAndMenuBarReturnWithoutButtons() {
+        auto *prefs=ShellPreferences::instance();prefs->setValue("shell/motion",false);prefs->setValue("shell/dock/enabled",false);
+        DesktopController desktop(nullptr,false);auto *bar=desktop.menuBar();
+        QVERIFY(QTest::qWaitForWindowExposed(bar));bar->grabFramebuffer();
+        const auto clickBar=[&]{QTest::mouseClick(bar,Qt::LeftButton,Qt::NoModifier,bar->mapFromGlobal(bar->anchorFor("control").center()));};
+        clickBar();ControlCenter *center=nullptr;
+        for(auto *window:QApplication::topLevelWidgets())if((center=dynamic_cast<ControlCenter*>(window)))break;
+        QVERIFY(center);QVERIFY(center->isVisible());
+        QTRY_VERIFY(!center->m_system->m_workActive);
+        center->m_system->m_backend=[](auto,const auto &){SystemControlSnapshot state;state.wifiAvailable=state.wifiOn=state.bluetoothAvailable=state.bluetoothOn=true;return state;};
+        center->m_system->request();QTRY_VERIFY(center->m_system->snapshot().wifiAvailable);
+        for(const auto &id:QStringList{"wifi","bluetooth"}) {
+            center->openDetail(id);center->grabFramebuffer();QCOMPARE(center->detail(),id);
+            QPoint point;bool found=false;
+            for(const auto &hit:center->m_hits)if(hit.id=="headerBack"){point=hit.rect.center().toPoint();found=true;}
+            QVERIFY(found);QTest::mouseClick(center,Qt::LeftButton,Qt::NoModifier,point);QVERIFY(center->detail().isEmpty());
+            center->openDetail(id);clickBar();QVERIFY(center->isVisible());QVERIFY(center->detail().isEmpty());
+        }
+        center->startEditing();QVERIFY(center->isEditing());clickBar();QVERIFY(!center->isEditing());QVERIFY(center->isVisible());
+        clickBar();QVERIFY(!center->isVisible());
+    }
+    void desktopControlCenterDoesNotMislabelSavedWifiAsScanResults() {
+        SystemControls system(nullptr,[](auto,const auto &){
+            SystemControlSnapshot state;state.wifiAvailable=state.wifiOn=state.wifiScanLimited=true;
+            state.networkError=QStringLiteral("当前显示已保存网络；附近网络扫描受系统权限限制。");
+            state.networks={{"Saved profile","profile",-1,true,false,false}};return state;
+        });
+        system.request();QTRY_VERIFY(system.snapshot().initialized);
+        ControlCenter center(&system,[](const QString &){});center.setDismissOnOutside(false);
+        center.open("wifi",{},QGuiApplication::primaryScreen());QVERIFY(QTest::qWaitForWindowExposed(&center));
+        QTRY_COMPARE(center.transitionProgress(),1.);center.grabFramebuffer();
+        bool profile=false;
+        for(const auto &hit:center.m_hits){QVERIFY(hit.id!="otherNetworks");if(hit.id=="Saved profile")profile=true;}
+        QVERIFY(profile);center.hide();
+    }
+
+    void desktopControlCenterNativeReferencePanels() {
+        const QString directory = qEnvironmentVariable("MACDOWS_CONTROL_REFERENCE");
+        if (directory.isEmpty()) QSKIP("Set MACDOWS_CONTROL_REFERENCE for native panel visual inspection");
+        QDir().mkpath(directory);
+        auto *prefs = ShellPreferences::instance();
+        prefs->setValue("shell/motion", false);
+        prefs->setValue("shell/theme", 1);
+        prefs->setValue("shell/controls/hidden", QStringList{"battery"});
+        SystemControls system(nullptr, [](auto command, const QVariant &value) {
+            SystemControlSnapshot state;
+            state.wifiAvailable = state.wifiOn = state.wifiConnected = true;
+            state.bluetoothAvailable = state.bluetoothOn = true;
+            state.wifiName = QStringLiteral("TP-LINK_5G_4-709");
+            state.networks = {{state.wifiName, "connected", 100, true, true}, {"Nearby fixture", {}, 60, true, false}};
+            state.devices = {{"1", QStringLiteral("Maus@LOFREE"), true, 35, false, 1},
+                             {"2", QStringLiteral("雾蓝回针MistBlueSt的Ma..."), false, -1, false, 5},
+                             {"3", QStringLiteral("AirPods Pro - Find My"), false, -1, false, 3},
+                             {"4", "BOW5.0", false, -1, false, 2}, {"5", "KONKA", false, -1, false, 3}};
+            state.audioAvailable = state.brightnessAvailable = true;
+            state.volume = 0; state.brightness = 46;
+            state.outputs = {{"laptop", QStringLiteral("MacBook Air扬声器"), true}};
+            state.batteryPresenceKnown = state.hasBattery = state.acPowerKnown = state.acPower = state.charging = true;
+            state.battery = 95;
+            if (command == SystemControls::Command::Volume) state.volume = value.toInt();
+            return state;
+        });
+        system.request(); QTRY_VERIFY(system.snapshot().initialized);
+        ControlCenter center(&system, [](const QString &) {});
+        center.setDismissOnOutside(false);
+        QJsonArray panels;
+        for (const auto &id : QStringList{"control", "wifi", "bluetooth", "sound", "display", "focus", "mirror", "media", "battery"}) {
+            center.hide();
+            center.open(id, {}, QGuiApplication::primaryScreen());
+            QVERIFY(QTest::qWaitForWindowExposed(&center));
+            QTest::qWait(50);
+            const auto framebuffer = center.grab().toImage();
+            QVERIFY(!framebuffer.isNull());
+            QRectF panel = center.m_destination;
+            if (id == "control") panel = QRectF(0, 0, 360, center.m_rootHeight);
+            const qreal pixels = center.m_scale * framebuffer.devicePixelRatio();
+            // Use native point size for review; DPI and backdrop are independent.
+            QImage frame = framebuffer.copy(QRectF(panel.topLeft() * pixels, panel.size() * pixels).toAlignedRect());
+            frame = frame.scaled(qRound(panel.width() * center.m_scale), qRound(panel.height() * center.m_scale),
+                                 Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
+            QVERIFY(frame.save(QDir(directory).filePath("windows-" + id + ".png")));
+            QJsonArray hits;
+            for (const auto &hit : center.m_hits)
+                hits.append(QJsonObject{{"id", hit.id}, {"x", hit.rect.x()}, {"y", hit.rect.y()},
+                    {"width", hit.rect.width()}, {"height", hit.rect.height()}, {"enabled", hit.enabled}});
+            panels.append(QJsonObject{{"id", id}, {"width", frame.width()}, {"height", frame.height()}, {"hits", hits}});
+            if (id == "display") {
+                bool dark = false;
+                for (const auto &hit : center.m_hits) if (hit.id == "displayOption:dark") dark = hit.enabled;
+                QVERIFY(dark);
+            }
+        }
+        center.hide();
+        QFile output(QDir(directory).filePath("windows-panels.json"));
+        QVERIFY(output.open(QIODevice::WriteOnly)); output.write(QJsonDocument(panels).toJson());
+    }
+
+    void desktopStatusPanelKeepsLongDeviceNamesInOneRow() {
+        const QString name(165, QLatin1Char('W'));
+        SystemControls system(nullptr, [name](auto, const auto &) {
+            SystemControlSnapshot state;
+            state.bluetoothAvailable = state.bluetoothOn = true;
+            state.devices.append({QStringLiteral("first"), QStringLiteral("Short name"), true, 78});
+            state.devices.append({QStringLiteral("second"), name, true, 50});
+            return state;
+        });
+        system.request();
+        QTRY_COMPARE(system.snapshot().devices.size(), 2);
+        ControlCenter center(&system, [](const QString &) {});
+        center.m_detail = "bluetooth";
+        center.m_progress = 1.;
+        center.m_destination = QRectF(12, 4, 336, center.detailHeight("bluetooth"));
+        QPicture commands;
+        QPainter painter(&commands);
+        center.paintDetail(painter);
+        painter.end();
+        const auto boundsOf = [&](const QString &id) {
+            for (const auto &hit : center.m_hits)
+                if (hit.id == id)
+                    return hit.rect;
+            return QRectF();
+        };
+        const auto first = boundsOf("Short name");
+        const auto second = boundsOf(name);
+        const auto footer = boundsOf("nativeSettings");
+        QVERIFY(!first.isEmpty() && !second.isEmpty() && !footer.isEmpty());
+        QVERIFY(first.bottom() <= second.top());
+        QCOMPARE(second.height(), first.height());
+        QVERIFY(second.bottom() < footer.top());
+        QCOMPARE(center.m_detailScrollMaximum, 0);
+    }
+
+    void desktopControlCenterSoundRowsSelectTheRequestedEndpoint() {
         const QString speakers = "{0.0.0.00000000}.{aaaaaaaa-0000-1111-2222-bbbbbbbbbbbb}";
         const QString headphones = "{0.0.0.00000000}.{cccccccc-0000-1111-2222-dddddddddddd}";
-        SystemControls system(nullptr, [speakers, headphones](auto, const auto &) {
+        auto selected = std::make_shared<QString>();
+        SystemControls system(nullptr, [speakers, headphones, selected](auto command, const QVariant &argument) {
+            if (command == SystemControls::Command::AudioOutput) *selected = argument.toString();
             SystemControlSnapshot state;
             state.audioAvailable = true;
-            state.outputs.append({speakers, "Speakers", true});
-            state.outputs.append({headphones, "Headphones", false});
+            state.outputs.append({speakers, "Speakers", *selected != headphones});
+            state.outputs.append({headphones, "Headphones", *selected == headphones});
             return state;
         });
         system.request();
@@ -6752,26 +7001,17 @@ private slots:
         center.m_destination = QRectF(0, 0, 360, 590);
         center.m_progress = 1.;
         QPicture commands;
-        QPainter painter(&commands);
-        center.paintDetail(painter);
-        painter.end();
-
-        SettingsUrlReceiver receiver;
-        QDesktopServices::setUrlHandler("ms-settings", &receiver, "receive");
-        const auto reset = qScopeGuard([] { QDesktopServices::unsetUrlHandler("ms-settings"); });
-        for (const auto &hit : center.m_hits) {
-            if (hit.id.contains("Speakers") || hit.id == "Headphones")
-                hit.activate();
-        }
-        QCOMPARE(receiver.urls.size(), 2);
-        for (const auto &url : receiver.urls) {
-            QCOMPARE(url.scheme(), QStringLiteral("ms-settings"));
-            QCOMPARE(url.path(), QStringLiteral("sound-properties"));
-        }
-        QCOMPARE(QUrlQuery(receiver.urls[0]).queryItemValue("endpointId", QUrl::FullyDecoded), speakers);
-        QCOMPARE(QUrlQuery(receiver.urls[1]).queryItemValue("endpointId", QUrl::FullyDecoded), headphones);
-        QVERIFY(SystemControls::openAudioOutputSettings({}));
-        QCOMPARE(receiver.urls.constLast(), QUrl("ms-settings:sound"));
+        QPainter painter(&commands); center.paintDetail(painter); painter.end();
+        const auto choose = [&](const QString &id) {
+            for (const auto &hit : center.m_hits) if (hit.id == id) { hit.activate(); return true; }
+            return false;
+        };
+        QVERIFY(choose("Headphones"));
+        QTRY_VERIFY(system.snapshot().outputs.constLast().current);
+        QCOMPARE(*selected, headphones);
+        QVERIFY(choose("Speakers"));
+        QTRY_VERIFY(system.snapshot().outputs.constFirst().current);
+        QCOMPARE(*selected, speakers);
     }
 
     void desktopControlCenterScrollsLongListsAndReopensRoot() {
@@ -6788,16 +7028,30 @@ private slots:
         QTRY_COMPARE_WITH_TIMEOUT(center.transitionProgress(),1.,1200);
         QVERIFY(center.m_rootFrame.isNull());
         QTRY_VERIFY_WITH_TIMEOUT(!system.snapshot().networks.isEmpty(),1200);
+        QTRY_COMPARE_WITH_TIMEOUT(center.m_destination.height(), center.detailHeight("wifi"), 1200);
         center.grabFramebuffer();
         QVERIFY(center.m_detailScrollMaximum>0);
         QTest::keyClick(&center,Qt::Key_PageDown);
         QVERIFY(center.m_detailScroll>0);
         center.grabFramebuffer();
-        for(const auto& hit:center.m_hits)
-            if(hit.id.startsWith("Network")) {
-                QVERIFY(hit.rect.top()>=110*center.m_scale-1);
-                QVERIFY(hit.rect.bottom()<=518*center.m_scale+1);
-            }
+        const auto boundsOf = [&](const QString &id) {
+            for (const auto &hit : center.m_hits)
+                if (hit.id == id)
+                    return hit.rect;
+            return QRectF();
+        };
+        const auto headerSwitch = boundsOf("radioToggle");
+        const auto settings = boundsOf("nativeSettings");
+        QVERIFY(!headerSwitch.isEmpty() && !settings.isEmpty());
+        bool networkVisible = false;
+        for (const auto &hit : center.m_hits) {
+            if (!hit.id.startsWith("Network"))
+                continue;
+            networkVisible = true;
+            QVERIFY(hit.rect.top() >= headerSwitch.bottom());
+            QVERIFY(hit.rect.bottom() <= settings.top());
+        }
+        QVERIFY(networkVisible);
         center.hide();
         center.open("control",{},QGuiApplication::primaryScreen());
         QVERIFY(center.detail().isEmpty());
@@ -9867,6 +10121,21 @@ private slots:
         QVERIFY(browserStack->width() >= ShellAppearance::number("finder.columns.width"));
         QCOMPARE(browserStack->mapToScene(QPointF(browserStack->width(), 0)).x(),
                  preview->mapToScene(QPointF()).x());
+        const auto previewMenuItem = [&] {
+            for (const auto &item : entries("view")) {
+                const auto row = item.toMap();
+                if (row.value("command").toString() == "preview")
+                    return row;
+            }
+            return QVariantMap();
+        };
+        QCOMPARE(previewMenuItem().value("text").toString(), QStringLiteral("隐藏预览\t⇧⌘P"));
+        QVERIFY(QMetaObject::invokeMethod(window, "performFinderCommand", Q_ARG(QVariant, QString("view:3"))));
+        QTRY_VERIFY(!preview->isVisible());
+        QVERIFY(!previewMenuItem().value("enabled").toBool());
+        QCOMPARE(previewMenuItem().value("text").toString(), QStringLiteral("显示预览\t⇧⌘P"));
+        QVERIFY(QMetaObject::invokeMethod(window, "performFinderCommand", Q_ARG(QVariant, QString("view:1"))));
+        QTRY_VERIFY(preview->isVisible());
         QTRY_VERIFY(editor->mapToScene(QPointF(editor->width(), 0)).x()
                     <= toolbar->mapToScene(QPointF(toolbar->width(), 0)).x());
         QVERIFY(window->setProperty("sidebarWidth", int(regularSidebar)));
@@ -15262,11 +15531,15 @@ private slots:
         QVERIFY(screen->geometry().contains(captureArea));
 
         dock.setRefractionPower(LiquidGlassStyle::kRefractionPower);
-        const auto refraction = LiquidGlassStyle::dockRefraction(92, LiquidGlassStyle::kRefractionPower);
+        const auto refraction = LiquidGlassStyle::dockRefraction(92, LiquidGlassStyle::kRefractionPower, false);
+        const auto darkRefraction = LiquidGlassStyle::dockRefraction(92, LiquidGlassStyle::kRefractionPower, true);
+        QVERIFY(refraction.innerHeight > darkRefraction.innerHeight);
+        QVERIFY(refraction.innerAmount < darkRefraction.innerAmount);
+        QCOMPARE(refraction.outerAmount, darkRefraction.outerAmount);
         QCOMPARE(dock.backdropSamplingMargin(),
                  qCeil((qCeil(4.0f * 0.25f * 1.95f * 3.0f) * 2 + 1)
                               / (dock.devicePixelRatioF() * 0.25f) + refraction.outerAmount));
-        const auto capped = LiquidGlassStyle::dockRefraction(400, LiquidGlassStyle::kRefractionPower);
+        const auto capped = LiquidGlassStyle::dockRefraction(400, LiquidGlassStyle::kRefractionPower, false);
         QCOMPARE(capped.innerHeight, 20.0f);
         QCOMPARE(capped.innerAmount, -60.0f);
         dock.setRefractionPower(0.0f);

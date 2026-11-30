@@ -49,6 +49,14 @@ public:
     static MaterialParameters normalizedMaterialParameters(const MaterialParameters& parameters);
 
     enum class PointerSide { None = 0, Bottom = 1, Left = 2, Right = 3, Top = 4 };
+    // A painted foreground layer can share the native SDF contour without
+    // refracting the backdrop a second time (for example a menu selection).
+    struct ObjectFill {
+        QColor top, bottom, rim;
+        float rimWidth = 0.0f;
+        QRectF clipRect;
+        float clipRadius = 0.0f;
+    };
     struct GlassObject {
         QPointF position;
         QSizeF size;
@@ -56,6 +64,9 @@ public:
         float cornerRadius;
         QPointF dragOffset;
         bool visible;
+        bool squareCorners = false;
+        bool continuousCorners = false;
+        std::optional<ObjectFill> fill;
         float rotation = 0;
         PointerSide pointerSide = PointerSide::None;
         float pointerOffset = 0, pointerWidth = 0, pointerDepth = 0, pointerOverlap = 0;
@@ -77,7 +88,7 @@ public:
                        float power = LiquidGlassStyle::kShapePower);
     void setGlassObjectGeometry(int index, const QPointF &pos,
                                 const QSizeF &size);
-    void setGlassObjectCornerRadius(int index, float radius);
+    void setGlassObjectCornerRadius(int index, float radius, bool squareWhenZero = false);
     void setGlassObjectVisible(int index, bool visible);
     void setGlassObjectRotation(int index, float degrees);
     void setGlassObjectPointer(int index, PointerSide side, float offset = 0,
@@ -147,6 +158,12 @@ signals:
 
 protected:
     void setLiquidGlassSurface(LiquidGlassStyle::Surface surface);
+    void setAppKitMenuCompositionEnabled(bool enabled, bool menuBar = false);
+    void setControlCenterCompositionEnabled(bool enabled);
+    void setGlassObjectContinuousCorners(int index, bool enabled);
+    void setGlassObjectFill(int index, const QColor& top, const QColor& bottom,
+                            const QColor& rim, float rimWidth,
+                            const QRectF& clipRect = {}, float clipRadius = 0.0f);
     void setBackgroundImage(const QImage &image, const QRect &sourceRect);
     int backdropSamplingMargin() const;
     void initializeGL() override;
@@ -156,6 +173,7 @@ protected:
     void hideEvent(QHideEvent *event) override;
     virtual void paintOverlay(QPainter &painter);
     void setGlassClipRect(const QRectF &rect);
+    float backdropRenderScale() const;
     void mousePressEvent(QMouseEvent *event) override;
     void mouseMoveEvent(QMouseEvent *event) override;
     void mouseReleaseEvent(QMouseEvent *event) override;
@@ -172,7 +190,6 @@ private:
     void releaseFullscreenQuad(QOpenGLShaderProgram* program);
     void drawFullscreenQuad(QOpenGLShaderProgram *prog);
     QOpenGLShaderProgram* blurProgram(int sampleCount);
-    float backdropRenderScale() const;
     QSize backdropPixelSize(const QSize &nativeSize) const;
     bool createFBOs(int w, int h);
     bool prepareAntialiasingTarget(const QSize& nativeSize);
@@ -241,6 +258,9 @@ private:
     bool m_wallpaperTintEnabled = true;
     int m_appliedIconStyle = -1;
     LiquidGlassStyle::Surface m_liquidGlassSurface = LiquidGlassStyle::Surface::Standard;
+    bool m_controlCenterCompositionEnabled = false;
+    bool m_appKitMenuCompositionEnabled = false;
+    bool m_appKitMenuBarMaterial = false;
     float m_liquidGlassTransparency = LiquidGlassStyle::kDefaultTransparency;
     float m_frost = 0.0f;
     float m_saturation = 1.0f;

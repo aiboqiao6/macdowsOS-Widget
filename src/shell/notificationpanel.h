@@ -45,6 +45,7 @@ class NotificationPanel final : public ShellSurface {
     QRectF dismissButton(const QRectF &notice) const;
     QRectF contentRect() const;
     QRectF editButton() const;
+    QRectF clearButton() const;
     struct WidgetCard {
         QString id, name;
         QImage image;

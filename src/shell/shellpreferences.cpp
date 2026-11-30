@@ -107,15 +107,13 @@ const QList<ShellSetting> &ShellPreferences::schema() {
                                                         {"wifi", "Wi-Fi"},
                                                         {"bluetooth", "蓝牙"},
                                                         {"battery", "电池"},
-                                                        {"nearby", "附近共享"},
                                                         {"focus", "专注模式"},
                                                         {"mirror", "屏幕镜像"},
                                                         {"display", "显示器"},
                                                         {"sound", "声音"},
                                                         {"media", "播放中"},
                                                         {"user", "快速用户切换"},
-                                                        {"input", "文字输入"},
-                                                        {"backup", "备份"}}) {
+                                                        {"input", "文字输入"}}) {
             add(qPrintable("shell/bar/" + item.first), qPrintable(item.second), "MenuBar",
                 "菜单栏控制", S::Choice,
                 (item.first == "search" || item.first == "wifi" || item.first == "battery" ||
@@ -256,14 +254,15 @@ void ShellPreferences::reload() {
         for (const QString &key :
              {QString("shell/dock/pins"), QString("shell/dock/folders"), QString("shell/recent"), QString("shell/controls/order"),
               QString("shell/sidebar/widgets"), QString("shell/controls/hidden"),
-              QString("shell/controls/energyModeVisible"),
+              QString("shell/controls/energyModeVisible"), QString("shell/controls/sizes"),
+              QString("shell/controls/positions"), QString("shell/controls/added"),
               QString("shell/search/categories"), QString("shell/search/clearedClipboardIds"),
               QString("shell/sidebar/customized"),
               QString("shell/notifications/systemConnected"), QString("shell/notifications/grouping")}) {
             auto value = s.value(key);
             if (value.isValid() &&
                 QStringList{"shell/dock/pins", "shell/recent", "shell/controls/order",
-                            "shell/sidebar/widgets", "shell/controls/hidden", "shell/search/clearedClipboardIds"}
+                            "shell/sidebar/widgets", "shell/controls/hidden", "shell/controls/added", "shell/search/clearedClipboardIds"}
                     .contains(key))
                 value = value.toStringList();
             next.insert(key, value);

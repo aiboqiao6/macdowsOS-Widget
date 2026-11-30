@@ -1,3 +1,4 @@
+#include "platform/startupregistration.h"
 #include "ui/macdialog.h"
 #include "ui/textcontrols.h"
 #include "widgets/desktopwidget.h"
@@ -20,6 +21,7 @@
 #include <QDir>
 #include <QHBoxLayout>
 #include <QLabel>
+#include <QMessageBox>
 #include <QLineEdit>
 #include <QPushButton>
 #include <QSettings>
@@ -405,9 +407,12 @@ void DesktopWidget::showSettingsDialog()
     connect(lowPower, &QCheckBox::toggled, &dialog, applyInteraction);
     connect(startup, &QCheckBox::toggled, &dialog, [=](bool enabled) {
         setStartupEnabled(enabled);
+        const bool actual = isStartupEnabled();
+        const QSignalBlocker startupBlocker(startup);
+        startup->setChecked(actual);
         if (m_startupAction) {
             QSignalBlocker blocker(m_startupAction);
-            m_startupAction->setChecked(enabled);
+            m_startupAction->setChecked(actual);
         }
     });
     QEventLoop settingsLoop;
@@ -426,40 +431,20 @@ void DesktopWidget::showSettingsDialog()
 
 bool DesktopWidget::isStartupEnabled()
 {
-#ifdef Q_OS_WIN
-    QSettings runKey(QStringLiteral("HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Run"),
-                    QSettings::NativeFormat);
-    return runKey.contains(QStringLiteral("macdowsOS Desktop"))
-           || runKey.contains(QStringLiteral("macdowsOS Widget"))
-           || runKey.contains(QStringLiteral("macdowsOSBattery"));
-#else
-    return false;
-#endif
+    return StartupRegistration::enabled();
 }
 
 void DesktopWidget::setStartupEnabled(bool enabled)
 {
-#ifdef Q_OS_WIN
-    QSettings runKey(QStringLiteral("HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Run"),
-                    QSettings::NativeFormat);
-    constexpr auto kStartupName = "macdowsOS Desktop";
-    if (enabled) {
-        const QString path = QDir::toNativeSeparators(QCoreApplication::applicationFilePath());
-        runKey.setValue(QString::fromLatin1(kStartupName), QStringLiteral("\"%1\"").arg(path));
-    } else {
-        runKey.remove(QString::fromLatin1(kStartupName));
-        runKey.remove(QStringLiteral("macdowsOSBattery"));
-    }
-    runKey.remove(QStringLiteral("macdowsOS Widget"));
-    runKey.sync();
+    QString error;
+    const bool saved = StartupRegistration::configure(enabled, QCoreApplication::applicationFilePath(), &error);
+    const bool actual = StartupRegistration::enabled();
     if (m_startupAction) {
         const QSignalBlocker blocker(m_startupAction);
-        m_startupAction->setChecked(enabled);
+        m_startupAction->setChecked(actual);
     }
-    AppSettings().setValue(QStringLiteral("startup/enabled"), enabled);
-#else
-    Q_UNUSED(enabled);
-#endif
+    AppSettings().setValue(QStringLiteral("startup/enabled"), actual);
+    if (!saved) QMessageBox::warning(nullptr, QStringLiteral("登录时自动启动"), error);
 }
 
 void DesktopWidget::showAboutDialog()

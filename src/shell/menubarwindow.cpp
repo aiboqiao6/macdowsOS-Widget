@@ -1,3 +1,6 @@
+#include <QDragEnterEvent>
+#include <QDropEvent>
+#include <QMimeData>
 #include "menubarwindow.h"
 #include "shellmotion.h"
 #include <QCursor>
@@ -93,12 +96,11 @@ void populateFinderMenu(LiquidGlassMenu *menu, const QVariantList &entries, QWin
         const bool enabled = entry.value("enabled", true).toBool()
             && (command != QStringLiteral("shell:window:restore") || canRestoreTile);
         const auto children = entry.value("children").toList();
-        if (!children.isEmpty()) {
+        if (entry.contains("children")) {
             auto *submenu = new LiquidGlassMenu(menu->font(), menu, LiquidGlassMenu::Presentation::MenuBar);
             submenu->setTitle(title);
             submenu->setHostWindow(host);
-            submenu->setEnabled(enabled);
-            menu->addMenu(submenu);
+            menu->addMenu(submenu)->setEnabled(enabled && !children.isEmpty());
             populateFinderMenu(submenu, children, host, dispatch, canRestoreTile);
             continue;
         }
@@ -152,28 +154,7 @@ const QHash<QString, QString> &applicationMenus() {
     return menus;
 }
 
-bool drawReferenceIcon(QPainter &p, const QRectF &box, const QString &id, const QColor &ink) {
-    static const QSet<QString> referenceIcons{"system", "media", "display", "battery-charging",
-                                             "wifi", "search", "control"};
-    if (!referenceIcons.contains(id))
-        return false;
-    const QString key = QStringLiteral("finder-bar-%1-%2").arg(id, ink.name(QColor::HexArgb));
-    QPixmap glyph;
-    if (!QPixmapCache::find(key, &glyph)) {
-        glyph.load(QStringLiteral(":/desktop/bar-%1.png").arg(id));
-        if (glyph.isNull())
-            return false;
-        QPainter tint(&glyph);
-        tint.setCompositionMode(QPainter::CompositionMode_SourceIn);
-        tint.fillRect(glyph.rect(), ink);
-        tint.end();
-        QPixmapCache::insert(key, glyph);
-    }
-    const QSizeF size = QSizeF(glyph.size()).scaled(box.size(), Qt::KeepAspectRatio);
-    p.drawPixmap(QRectF(box.center() - QPointF(size.width(), size.height()) / 2, size),
-                 glyph, glyph.rect());
-    return true;
-}
+
 }
 
 MenuBarWindow::MenuBarWindow(ApplicationCatalog *apps, WindowModel *windows, SystemControls *system,
@@ -181,6 +162,7 @@ MenuBarWindow::MenuBarWindow(ApplicationCatalog *apps, WindowModel *windows, Sys
     : ShellSurface("desktopMenuBar"), m_apps(apps), m_windows(windows), m_system(system),
       m_action(std::move(action)) {
     setAccessibleName(QStringLiteral("菜单栏"));
+    setAcceptDrops(true);
     setProperty("windowTransitionsExcluded", true);
     setGlassRadius(0);
     connect(windows, &WindowModel::changed, this, &MenuBarWindow::rebuild);
@@ -447,9 +429,16 @@ void MenuBarWindow::rebuild() {
         add(id, title, regularMetrics.horizontalAdvance(title) + 2 * pad);
     }
     const auto &state = m_system->snapshot();
+    static const QHash<QString, QString> statusTitles{
+        {"search", "聚焦搜索"}, {"wifi", "Wi‑Fi"}, {"battery", "电池"},
+        {"display", "显示器"}, {"media", "播放中"}, {"sound", "声音"},
+        {"bluetooth", "蓝牙"}, {"focus", "专注模式"}, {"mirror", "屏幕镜像"},
+        {"nearby", "隔空投送"}, {"user", "快速用户切换"}, {"input", "输入法"},
+        {"backup", "时间机器"}
+    };
     for (const QString &id :
          QStringList{"search", "wifi", "battery", "display", "media", "sound", "bluetooth",
-                     "focus", "mirror", "nearby", "user", "input", "backup"}) {
+                     "focus", "mirror", "user", "input"}) {
         const int policy = prefs->value("shell/bar/" + id).toInt();
         bool usingNow = true;
         if (id == "wifi")
@@ -473,7 +462,7 @@ void MenuBarWindow::rebuild() {
         const qreal size = iconItemWidth + (text.isEmpty() ? 0 : regularMetrics.horizontalAdvance(text) + pad);
         if (right - size < left)
             continue;
-        QString title = id;
+        QString title = statusTitles.value(id, id);
         if (id == "battery") {
             title = state.batteryPercentage();
             if (title.isEmpty())
@@ -658,7 +647,7 @@ QRect MenuBarWindow::anchorFor(const QString &id) const {
 QScreen *MenuBarWindow::targetScreen() const { return m_targetScreen; }
 
 void MenuBarWindow::updateControlAnchor() {
-    const QRect anchor = anchorFor("control");
+    const QRect anchor = anchorFor(m_controlItem.isEmpty() ? QStringLiteral("control") : m_controlItem);
     if (anchor == m_controlAnchor)
         return;
     m_controlAnchor = anchor;
@@ -1146,3 +1135,14 @@ bool MenuBarWindow::nativeEvent(const QByteArray &kind, void *message, qintptr *
 }
 
 
+
+void MenuBarWindow::dragEnterEvent(QDragEnterEvent *event) {
+    const QString id = QString::fromUtf8(event->mimeData()->data("application/x-macdows-control"));
+    if (QStringList{"wifi", "bluetooth", "media", "sound", "display", "focus", "mirror", "battery"}.contains(id))
+        event->acceptProposedAction();
+}
+void MenuBarWindow::dropEvent(QDropEvent *event) {
+    const QString id = QString::fromUtf8(event->mimeData()->data("application/x-macdows-control"));
+    if (!QStringList{"wifi", "bluetooth", "media", "sound", "display", "focus", "mirror", "battery"}.contains(id)) return;
+    if (ShellPreferences::instance()->setValue("shell/bar/" + id, 1)) event->acceptProposedAction();
+}
