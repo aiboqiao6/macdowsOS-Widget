@@ -1,6 +1,7 @@
 #pragma once
 
 #include "settingsappearance.h"
+#include "shell/shellappearance.h"
 
 #include <QAbstractScrollArea>
 #include <QApplication>
@@ -11,6 +12,7 @@
 #include <QWheelEvent>
 #include <QWidget>
 #include <functional>
+#include <cmath>
 
 // Settings motion. Durations and curves are measured from the reference recording
 // of the macOS-style settings window: a page change is a pure cross-fade with no
@@ -24,30 +26,35 @@
 namespace SettingsAppearance {
 namespace Motion {
 // Milliseconds at speed 1.
-constexpr int page = 130;       // outgoing page dissolve on a page change
-constexpr int hover = 180;      // pointer entering or leaving a control
-constexpr int press = 90;       // pointer down on a control
-constexpr int state = 180;      // checked/unchecked, selection ink and toggle knob
-constexpr int scroll = 260;     // shortest wheel glide
-constexpr int scrollLongest = 420;
-constexpr qreal scrollPerPixel = 0.5;   // extra glide time per scrolled pixel
+inline int page() { return qRound(ShellAppearance::number("motion.settingsPageMs")); }       // outgoing page dissolve on a page change
+inline int hover() { return qRound(ShellAppearance::number("motion.settingsHoverMs")); }      // pointer entering or leaving a control
+inline int press() { return qRound(ShellAppearance::number("motion.settingsPressMs")); }       // pointer down on a control
+inline int state() { return qRound(ShellAppearance::number("motion.settingsStateMs")); }      // checked/unchecked, selection ink and toggle knob
+inline int scroll() { return qRound(ShellAppearance::number("motion.settingsScrollMs")); }     // shortest wheel glide
+inline int scrollLongest() { return qRound(ShellAppearance::number("motion.settingsScrollLongestMs")); }
+inline qreal scrollPerPixel() { return ShellAppearance::number("motion.settingsScrollPerPixel"); }   // extra glide time per scrolled pixel
 // Select popup. The real-device reference is a spring with an initial velocity,
 // not a tween: the panel is already half way within 40 ms, overshoots the final
 // size by about 2 % around 120 ms and settles by roughly 250 ms. The initial
-// velocity is what gives the fast attack; the under-damped ratio gives the
-// rebound. Numbers below come from integrating this exact step response.
-constexpr qreal popupScaleFrom = 0.60;        // grows from 60 % of its final size
-constexpr qreal popupStiffnessIn = 450;       // presentation spring (slower, same shape)
-constexpr qreal popupDampingIn = 26.5;        // zeta ~ 0.62 -> ~3 % overshoot at ~170 ms, settles by ~470 ms
-constexpr qreal popupInitialVelocity = 5.0;   // normalized units per second
-constexpr qreal popupStiffnessOut = 1200;     // dismissal spring, critically damped
-constexpr qreal popupDampingOut = 70;
-constexpr qreal popupOpacityBias = 0.10;      // opacity floor at the first frame
-constexpr qreal popupOpacityGain = 0.90;      // opacity completes before the scale settles
+// velocity gives the fast attack; both menu paths read the same configurable
+// spring parameters from the desktop theme.
+inline qreal popupScaleFrom() { return ShellAppearance::number("motion.popupScaleFrom"); }
+inline qreal popupStiffnessIn() { return ShellAppearance::number("motion.popupStiffnessIn"); }
+inline qreal popupDampingIn() { return ShellAppearance::number("motion.popupDampingIn"); }
+inline qreal popupInitialVelocity() { return ShellAppearance::number("motion.popupInitialVelocity"); }
+inline qreal popupStiffnessOut() { return ShellAppearance::number("motion.popupStiffnessOut"); }
+inline qreal popupDampingOut() { return ShellAppearance::number("motion.popupDampingOut"); }
+// Bound the integration step by the spring/damper timescale so valid custom
+// parameters cannot destabilize the numerical solver.
+inline qreal popupIntegrationStep(qreal stiffness, qreal damping) {
+    return qMin(ShellAppearance::number("motion.popupIntegrationStepMs") / 1000.0,
+                1.0 / (std::sqrt(stiffness) + damping));
+}
 }
 
 inline qreal motionSpeed(const QWidget* window)
 {
+    if (qApp->property("desktopReduceMotion").toBool()) return 0;
     const qreal value = values(window).value(QStringLiteral("motionSpeed"), 1).toDouble();
     return std::isfinite(value) ? qBound(qreal(0), value, qreal(4)) : 1;
 }
@@ -55,6 +62,7 @@ inline qreal motionSpeed(const QWidget* window)
 // One duration knob for the whole window. Zero disables animation outright.
 inline int motion(const QWidget* window, int milliseconds)
 {
+    if (qApp->property("desktopReduceMotion").toBool()) return 0;
     const qreal speed = motionSpeed(window);
     return speed <= 0 ? 0 : qMax(1, qRound(milliseconds * speed));
 }
@@ -124,7 +132,7 @@ private:
 
     QWidget* m_host = nullptr;
     qreal m_value = 0;
-    int m_duration = Motion::state;
+    int m_duration = Motion::state();
     QEasingCurve m_curve = QEasingCurve::OutCubic;
     QVariantAnimation* m_animation = nullptr;
 };
@@ -216,8 +224,8 @@ inline void SmoothScroll::glide(qreal delta)
     m_animation->setStartValue(qreal(bar->value()));
     m_animation->setEndValue(m_target);
     m_animation->setDuration(motion(m_area,
-        qBound(Motion::scroll, qRound(Motion::scroll + qAbs(distance) * Motion::scrollPerPixel),
-            Motion::scrollLongest)));
+        qBound(Motion::scroll(), qRound(Motion::scroll() + qAbs(distance) * Motion::scrollPerPixel()),
+            Motion::scrollLongest())));
     m_animation->setEasingCurve(QEasingCurve::OutCubic);
     m_animation->start();
 }

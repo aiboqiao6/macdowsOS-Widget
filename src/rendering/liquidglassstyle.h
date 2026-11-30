@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include "shell/shellappearance.h"
 
 // 所有玻璃表面共用光学参数；亮暗模式改变透光与反光，画质档位只控制采样密度。
 namespace LiquidGlassStyle {
@@ -9,7 +10,31 @@ inline constexpr float kRefractionPower = 1.32f;
 inline constexpr float kBlurRadius = 1.15f;
 inline constexpr int kBlurIterations = 2;
 inline constexpr float kNoiseAmount = 0.008f;
-inline constexpr float kCardCornerRadius = 52.0f;
+// DesignLibrary ClearSpec initializes the Dock material's backdrop scale to one quarter.
+inline constexpr float kDockBackdropScale = 0.25f;
+
+struct DockRefraction {
+    float innerHeight;
+    float innerAmount;
+    float outerHeight;
+    float outerAmount;
+};
+
+// DesignLibrary ClearSpec supplies these ranges. DockRecipe.Other replaces the
+// normalized coefficients. The shelf is one SDF element, so both distance
+// inputs use its short side. The user setting scales the resolved amounts.
+inline constexpr DockRefraction dockRefraction(float shelfDepth, float power)
+{
+    const float strength = power / kRefractionPower;
+    return {std::min(20.0f, 0.08f * shelfDepth),
+            std::max(-60.0f, -0.18f * shelfDepth) * strength,
+            0.13f * shelfDepth,
+            0.42f * shelfDepth * strength};
+}
+inline float cardCornerRadius() { return float(ShellAppearance::number("widget.cornerRadius")); }
+// 兼容旧调用点的别名；菜单不再持有独立材质预设。
+inline constexpr float kMenuBlurRadius = kBlurRadius;
+inline constexpr int kMenuBlurIterations = kBlurIterations;
 
 // 材质样式决定表面的光学模型，画质档位只控制采样密度。
 // 液态玻璃靠曲面折射、边缘反光和超椭圆轮廓形成透镜感；
@@ -18,6 +43,10 @@ inline constexpr float kCardCornerRadius = 52.0f;
 enum class Style { LiquidGlass = 0, Ios18Blur = 1 };
 inline constexpr Style kDefaultStyle = Style::LiquidGlass;
 inline constexpr int kStyleCount = 2;
+
+enum class Surface { Standard = 0, DesktopCard = 1, Gallery = 2, ContextMenu = 3, Alert = 4, Dock = 5 };
+inline constexpr float kDefaultTransparency = 1.0f;
+inline constexpr auto kTransparencySetting = "material/transparency";
 
 // 样式预设。前五项是材质页可调的参数，其余由样式本身决定、不对外暴露：
 // frost 是叠在磨砂之上的中性色洗强度，saturation 是背景饱和度倍率，
@@ -36,7 +65,7 @@ struct StyleOptics {
 
 // 亮色模式把表面抬成半透明白磨砂，卡片内容同时改用深色墨（见 widgets/cardink.h）；
 // 暗色模式保留原来的深玻璃与浅色文字。
-// lightSurface 只对卡片开放：右键菜单、图库等面板保持深色表面，否则它们的浅色文字会失去对比。
+// 支持亮色底板的宿主通过 lightSurface 选用浅色洗色。
 // iOS 18 的磨砂比液态玻璃重得多：更大的高斯半径配合三次迭代，
 // 让壁纸只剩下明暗与色彩，这正是它在真机上的观感。
 inline constexpr StyleOptics optics(Style style, bool dark, bool lightSurface = false)

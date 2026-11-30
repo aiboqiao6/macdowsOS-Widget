@@ -17,9 +17,9 @@ namespace ResponsiveLayout {
 
 // 按最终设备像素栅格化文字并保留字形微调，字体缓存分辨率独立于背景画质。
 inline bool drawHighQualityText(QPainter& painter, const QPointF& baseline,
-                                const QString& value)
+                                const QString& value, bool phonetic = false)
 {
-    return ClearTypeText::draw(painter, baseline, value);
+    return ClearTypeText::draw(painter, baseline, value, phonetic);
 }
 
 class Metrics
@@ -61,7 +61,7 @@ private:
 
 // 根据字形度量定位基线，避免矩形文字绘制裁掉上下伸出的笔画。
 inline QRectF drawSingleLine(QPainter& painter, const QRectF& area,
-                             Qt::Alignment alignment, const QString& value)
+                             Qt::Alignment alignment, const QString& value, bool phonetic = false)
 {
     if (value.isEmpty() || area.isEmpty())
         return {};
@@ -69,7 +69,11 @@ inline QRectF drawSingleLine(QPainter& painter, const QRectF& area,
     const QFont originalFont = painter.font();
     QFont fittedFont = originalFont;
     QFontMetricsF metrics(fittedFont);
-    qreal textWidth = metrics.tightBoundingRect(value).width();
+    const auto textBounds = [&](const QFont& font) {
+        return phonetic ? ClearTypeText::phoneticBounds(font, value)
+                        : QFontMetricsF(font).tightBoundingRect(value);
+    };
+    qreal textWidth = textBounds(fittedFont).width();
     if (textWidth > area.width() && area.width() > 0.0) {
         const qreal factor = area.width() / textWidth;
         if (fittedFont.pixelSize() > 0)
@@ -79,10 +83,10 @@ inline QRectF drawSingleLine(QPainter& painter, const QRectF& area,
                 fittedFont.pointSizeF() * factor));
         painter.setFont(fittedFont);
         metrics = QFontMetricsF(fittedFont);
-        textWidth = metrics.tightBoundingRect(value).width();
+        textWidth = textBounds(fittedFont).width();
     }
 
-    const QRectF glyphBounds = metrics.tightBoundingRect(value);
+    const QRectF glyphBounds = textBounds(fittedFont);
     qreal x = area.left();
     if (alignment.testFlag(Qt::AlignHCenter))
         x = area.center().x() - (glyphBounds.left() + glyphBounds.right()) * .5;
@@ -100,7 +104,7 @@ inline QRectF drawSingleLine(QPainter& painter, const QRectF& area,
     const bool previousTextAntialiasing = painter.testRenderHint(QPainter::TextAntialiasing);
     painter.setRenderHint(QPainter::TextAntialiasing,
         !(fittedFont.styleStrategy() & QFont::NoAntialias));
-    drawHighQualityText(painter, QPointF(x, baseline), value);
+    drawHighQualityText(painter, QPointF(x, baseline), value, phonetic);
     painter.setRenderHint(QPainter::TextAntialiasing, previousTextAntialiasing);
     painter.setFont(originalFont);
     return glyphBounds.translated(x, baseline);

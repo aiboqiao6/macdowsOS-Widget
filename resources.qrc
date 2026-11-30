@@ -1,7 +1,59 @@
 <RCC>
+    <qresource prefix="/desktop">
+        <file alias="theme.json">src/shell/assets/shell-theme.json</file>
+        <file alias="bar-system.png">src/shell/assets/bar-system.png</file>
+        <file alias="bar-media.png">src/shell/assets/bar-media.png</file>
+        <file alias="bar-display.png">src/shell/assets/bar-display.png</file>
+        <file alias="bar-battery-charging.png">src/shell/assets/bar-battery-charging.png</file>
+        <file alias="bar-wifi.png">src/shell/assets/bar-wifi.png</file>
+        <file alias="bar-search.png">src/shell/assets/bar-search.png</file>
+        <file alias="bar-control.png">src/shell/assets/bar-control.png</file>
+        <file alias="application.png">src/shell/assets/application.png</file>
+        <file alias="applications.png">src/shell/assets/applications.png</file>
+        <file alias="chatgpt.png">src/shell/assets/chatgpt.png</file>
+        <file alias="chrome.png">src/shell/assets/chrome.png</file>
+        <file alias="computer.png">src/shell/assets/computer.png</file>
+        <file alias="downloads.png">src/shell/assets/downloads.png</file>
+        <file alias="edge.png">src/shell/assets/edge.png</file>
+        <file alias="finder.png">src/shell/assets/finder.png</file>
+        <file alias="folder.png">src/shell/assets/folder.png</file>
+        <file alias="launchpad.png">src/shell/assets/launchpad.png</file>
+        <file alias="music.png">src/shell/assets/music.png</file>
+        <file alias="settings.png">src/shell/assets/settings.png</file>
+        <file alias="terminal.png">src/shell/assets/terminal.png</file>
+        <file alias="trash-full-dark.png">src/shell/assets/trash-full-dark.png</file>
+        <file alias="trash-full.png">src/shell/assets/trash-full.png</file>
+        <file alias="trash.png">src/shell/assets/trash.png</file>
+        <file alias="vscode.png">src/shell/assets/vscode.png</file>
+    </qresource>
+    <qresource prefix="/dock">
+        <file alias="chatgpt.png">src/shell/assets/dock/chatgpt.png</file>
+        <file alias="chrome.png">src/shell/assets/dock/chrome.png</file>
+        <file alias="claude.png">src/shell/assets/dock/claude.png</file>
+        <file alias="discord.png">src/shell/assets/dock/discord.png</file>
+        <file alias="finder.png">src/shell/assets/dock/finder.png</file>
+        <file alias="firefox.png">src/shell/assets/dock/firefox.png</file>
+        <file alias="ghostty.png">src/shell/assets/dock/ghostty.png</file>
+        <file alias="kitty.png">src/shell/assets/dock/kitty.png</file>
+        <file alias="launchpad.png">src/shell/assets/dock/launchpad.png</file>
+        <file alias="mail.png">src/shell/assets/dock/mail.png</file>
+        <file alias="obsidian.png">src/shell/assets/dock/obsidian.png</file>
+        <file alias="safari.png">src/shell/assets/dock/safari.png</file>
+        <file alias="settings.png">src/shell/assets/dock/settings.png</file>
+        <file alias="spotify.png">src/shell/assets/dock/spotify.png</file>
+        <file alias="steam.png">src/shell/assets/dock/steam.png</file>
+        <file alias="telegram.png">src/shell/assets/dock/telegram.png</file>
+        <file alias="vscode.png">src/shell/assets/dock/vscode.png</file>
+        <file alias="wechat.png">src/shell/assets/dock/wechat.png</file>
+        <file alias="whatsapp.png">src/shell/assets/dock/whatsapp.png</file>
+        <file alias="windows-app.png">src/shell/assets/dock/windows-app.png</file>
+        <file alias="zoom.png">src/shell/assets/dock/zoom.png</file>
+    </qresource>
     <qresource prefix="/settings">
         <file alias="theme.json">src/ui/assets/settings-theme.json</file>
         <file alias="settings.qss">src/ui/assets/settings.qss</file>
+        <file alias="chevron-left.svg">src/ui/assets/chevron-left.svg</file>
+        <file alias="chevron-right.svg">src/ui/assets/chevron-right.svg</file>
         <file alias="chevron-down.svg">src/ui/assets/chevron-down.svg</file>
         <file alias="chevron-up.svg">src/ui/assets/chevron-up.svg</file>
         <file alias="toggle-off.svg">src/ui/assets/toggle-off.svg</file>
@@ -9,55 +61,55 @@
         <file alias="toggle-disabled.svg">src/ui/assets/toggle-disabled.svg</file>
     </qresource>
     <qresource prefix="/fonts">
-        <file alias="pingfang0.ttf">pingfang0.ttf</file>
+        <file alias="pingfang0.ttf">assets/fonts/pingfang0.ttf</file>
     </qresource>
     <qresource prefix="/">
-        <file>weather/00.png</file>
-        <file>weather/00n.png</file>
-        <file>weather/01.png</file>
-        <file>weather/01n.png</file>
-        <file>weather/02.png</file>
-        <file>weather/03.png</file>
-        <file>weather/03n.png</file>
-        <file>weather/04.png</file>
-        <file>weather/05.png</file>
-        <file>weather/06.png</file>
-        <file>weather/07.png</file>
-        <file>weather/08.png</file>
-        <file>weather/09.png</file>
-        <file>weather/10.png</file>
-        <file>weather/11.png</file>
-        <file>weather/12.png</file>
-        <file>weather/13.png</file>
-        <file>weather/13n.png</file>
-        <file>weather/14.png</file>
-        <file>weather/15.png</file>
-        <file>weather/16.png</file>
-        <file>weather/17.png</file>
-        <file>weather/18.png</file>
-        <file>weather/19.png</file>
-        <file>weather/20.png</file>
-        <file>weather/21.png</file>
-        <file>weather/22.png</file>
-        <file>weather/23.png</file>
-        <file>weather/24.png</file>
-        <file>weather/25.png</file>
-        <file>weather/26.png</file>
-        <file>weather/27.png</file>
-        <file>weather/28.png</file>
-        <file>weather/29.png</file>
-        <file>weather/30.png</file>
-        <file>weather/31.png</file>
-        <file>weather/32.png</file>
-        <file>weather/33.png</file>
-        <file>weather/49.png</file>
-        <file>weather/53.png</file>
-        <file>weather/54.png</file>
-        <file>weather/55.png</file>
-        <file>weather/56.png</file>
-        <file>weather/57.png</file>
-        <file>weather/58.png</file>
-        <file>weather/301.png</file>
-        <file>weather/302.png</file>
+        <file alias="weather/00.png">assets/weather/00.png</file>
+        <file alias="weather/00n.png">assets/weather/00n.png</file>
+        <file alias="weather/01.png">assets/weather/01.png</file>
+        <file alias="weather/01n.png">assets/weather/01n.png</file>
+        <file alias="weather/02.png">assets/weather/02.png</file>
+        <file alias="weather/03.png">assets/weather/03.png</file>
+        <file alias="weather/03n.png">assets/weather/03n.png</file>
+        <file alias="weather/04.png">assets/weather/04.png</file>
+        <file alias="weather/05.png">assets/weather/05.png</file>
+        <file alias="weather/06.png">assets/weather/06.png</file>
+        <file alias="weather/07.png">assets/weather/07.png</file>
+        <file alias="weather/08.png">assets/weather/08.png</file>
+        <file alias="weather/09.png">assets/weather/09.png</file>
+        <file alias="weather/10.png">assets/weather/10.png</file>
+        <file alias="weather/11.png">assets/weather/11.png</file>
+        <file alias="weather/12.png">assets/weather/12.png</file>
+        <file alias="weather/13.png">assets/weather/13.png</file>
+        <file alias="weather/13n.png">assets/weather/13n.png</file>
+        <file alias="weather/14.png">assets/weather/14.png</file>
+        <file alias="weather/15.png">assets/weather/15.png</file>
+        <file alias="weather/16.png">assets/weather/16.png</file>
+        <file alias="weather/17.png">assets/weather/17.png</file>
+        <file alias="weather/18.png">assets/weather/18.png</file>
+        <file alias="weather/19.png">assets/weather/19.png</file>
+        <file alias="weather/20.png">assets/weather/20.png</file>
+        <file alias="weather/21.png">assets/weather/21.png</file>
+        <file alias="weather/22.png">assets/weather/22.png</file>
+        <file alias="weather/23.png">assets/weather/23.png</file>
+        <file alias="weather/24.png">assets/weather/24.png</file>
+        <file alias="weather/25.png">assets/weather/25.png</file>
+        <file alias="weather/26.png">assets/weather/26.png</file>
+        <file alias="weather/27.png">assets/weather/27.png</file>
+        <file alias="weather/28.png">assets/weather/28.png</file>
+        <file alias="weather/29.png">assets/weather/29.png</file>
+        <file alias="weather/30.png">assets/weather/30.png</file>
+        <file alias="weather/31.png">assets/weather/31.png</file>
+        <file alias="weather/32.png">assets/weather/32.png</file>
+        <file alias="weather/33.png">assets/weather/33.png</file>
+        <file alias="weather/49.png">assets/weather/49.png</file>
+        <file alias="weather/53.png">assets/weather/53.png</file>
+        <file alias="weather/54.png">assets/weather/54.png</file>
+        <file alias="weather/55.png">assets/weather/55.png</file>
+        <file alias="weather/56.png">assets/weather/56.png</file>
+        <file alias="weather/57.png">assets/weather/57.png</file>
+        <file alias="weather/58.png">assets/weather/58.png</file>
+        <file alias="weather/301.png">assets/weather/301.png</file>
+        <file alias="weather/302.png">assets/weather/302.png</file>
     </qresource>
 </RCC>

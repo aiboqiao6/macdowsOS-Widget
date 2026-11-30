@@ -8,12 +8,13 @@
 #include <QPoint>
 #include <QRect>
 #include <QTimer>
+#include <QPointer>
 
+class QPropertyAnimation;
 class QFrame;
 class QEvent;
 class QShowEvent;
 class QPainter;
-class QPropertyAnimation;
 class QMouseEvent;
 class QGridLayout;
 class QHBoxLayout;
@@ -21,6 +22,7 @@ class QVBoxLayout;
 class QScrollArea;
 class QPushButton;
 class QLabel;
+class QAction;
 class QLineEdit;
 
 // 无边框图库通过鼠标捕获管理拖动，退出或中断时不会误判为桌面放置。
@@ -34,6 +36,7 @@ public:
     static void refreshCustomWidgets();
     void reloadCustomWidgets();
     void updateScreenLayout();
+    void showGallery();
 
     // 图库隐藏时捕获完整桌面，再由共享玻璃管线处理模糊和折射。
     void prepareBackdrop();
@@ -63,9 +66,13 @@ private:
     void paintOverlay(QPainter& painter) override;
     void closeGallery();
     void refreshBackdrop();
+    void animateGallery(bool closing);
+    void finishGalleryAnimation();
+    void stopGalleryAnimation();
     void updateBackdropFrame();
     void selectCategory(int category);
     void applyTileFilter();
+    void updateGalleryAppearance();
     int scaled(int value) const;
     static qreal fittedScaleForArea(const QRect& area, qreal scale);
     int tileColumnCount() const;
@@ -82,14 +89,25 @@ private:
     QPushButton* m_doneButton = nullptr;
     QLabel* m_sectionTitle = nullptr;
     QLineEdit* m_search = nullptr;
+    QAction* m_searchIcon = nullptr;
     qreal m_interfaceScale = 1.0;
     QSize m_preferredSize;
     bool m_scaleApplied = false;
     int m_tileColumns = 0;
+    QList<QFrame*> m_filteredTiles;
+    QList<int> m_filterRecommendations;
+    int m_filterCategory = -999;
+    int m_filterColumns = 0;
+    bool m_filterEmptyQuery = false;
     int m_selectedCategory = -1;
     QList<int> m_recommendedTiles;
     QByteArray m_customCatalogSnapshot;
     QTimer m_customRefreshTimer;
+    QPointer<QWidget> m_transitionFrame;
+    QMetaObject::Connection m_transitionRestoreConnection;
+    quint64 m_transitionGeneration = 0;
+    quint64 m_presentationGeneration = 0;
+    quint64 m_transitionSourceFrames = 0;
     QPropertyAnimation* m_slideAnimation = nullptr;
     QTimer m_renderTimer;
     QTimer m_liveBackdropTimer;
@@ -107,4 +125,5 @@ private:
     bool m_desktopPrepared = false;
     bool m_initialBackdropPending = false;
     bool m_closing = false;
+    bool m_customReloadPending = false;
 };

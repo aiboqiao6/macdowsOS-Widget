@@ -1,4 +1,5 @@
 #include "widgets/desktopwidget.h"
+#include "widgets/widgetgeometry.h"
 #include "widgets/cardink.h"
 #include "widgets/musiccard.h"
 #include <QPainter>
@@ -10,10 +11,14 @@ void DesktopWidget::paintOverlay(QPainter& painter)
     const qreal scale = qMax<qreal>(0.1, m_widgetScale);
     painter.save();
     GraphicsQuality::Scope imageQuality(imageAntialiasingEnabled());
-    // 卡片内容的墨色跟随外观模式：深玻璃用浅墨，白色磨砂表面用深墨。
-    CardInk::setDark(darkModeEnabled());
+    // 桌面液态玻璃在两种外观下均使用浅色文字和刻度，独立缩略图沿用自身底色。
+    const bool desktopLiquidGlass = !m_previewOnly
+        && materialStyle() == LiquidGlassStyle::Style::LiquidGlass;
+    const bool previousInk = CardInk::dark();
+    CardInk::setDark(darkModeEnabled() || desktopLiquidGlass
+                     || m_previewSurface == PreviewSurface::GalleryGlass);
     if (darkModeEnabled())
-        painter.setOpacity(painter.opacity() * .90);
+        painter.setOpacity(painter.opacity() * ShellAppearance::number(desktopLiquidGlass ? "widget.darkGlassInkOpacity" : "widget.darkSolidInkOpacity"));
     painter.scale(scale, scale);
     painter.setRenderHint(QPainter::Antialiasing, GraphicsQuality::enabled());
     painter.setRenderHint(QPainter::SmoothPixmapTransform, GraphicsQuality::enabled());
@@ -22,7 +27,7 @@ void DesktopWidget::paintOverlay(QPainter& painter)
     // 内容按 100% 参考坐标绘制，只缩放一次；玻璃覆盖完整窗口，避免额外内缩产生外圈。
     const QSizeF logicalSize(width() / scale, height() / scale);
     const QRectF card(QPointF(0.0, 0.0), logicalSize);
-    const qreal radius = LiquidGlassStyle::kCardCornerRadius;
+    const qreal radius = LiquidGlassStyle::cardCornerRadius();
 
     // 内容与着色器共享圆角裁剪，轮廓之外保持透明。
     QPainterPath cardClip;
@@ -40,13 +45,18 @@ void DesktopWidget::paintOverlay(QPainter& painter)
         break;
     case CardKind::Countdown: CountdownCard::paint(painter, card, m_countdown); break;
     case CardKind::Custom: {
-        QFont font(pingFangFontFamily()); font.setPixelSize(12); applyFontSmoothing(font); painter.setFont(font);
-        painter.setPen(CardInk::chrome(QColor(220, 230, 246)));
+        QFont font(pingFangFontFamily());
+        font.setPixelSize(qRound(ShellAppearance::number("widget.custom.titleFont")));
+        applyFontSmoothing(font); painter.setFont(font);
+        painter.setPen(CardInk::chrome("widget.custom.titleInk"));
         const QString name = m_custom.name.isEmpty() ? QStringLiteral("自定义组件") : m_custom.name;
-        ResponsiveLayout::drawSingleLine(painter, QRectF(16, 5, card.width() - 32, 24), Qt::AlignVCenter | Qt::AlignLeft,
-            painter.fontMetrics().elidedText(name + QStringLiteral("  ···"), Qt::ElideRight, qRound(card.width() - 32)));
+        const auto physical = WidgetGeometry::customLayout(size(), m_widgetScale).header;
+        const QRectF title(physical.topLeft() / scale, physical.size() / scale);
+        ResponsiveLayout::drawSingleLine(painter, title, Qt::AlignVCenter | Qt::AlignLeft,
+            painter.fontMetrics().elidedText(name + QStringLiteral("  ···"), Qt::ElideRight, qRound(title.width())));
         break;
     }
     }
+    CardInk::setDark(previousInk);
     painter.restore();
 }

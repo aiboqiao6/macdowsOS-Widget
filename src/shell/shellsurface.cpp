@@ -1,0 +1,360 @@
+#include "shellsurface.h"
+#include "shellappearance.h"
+#include <QStyleHints>
+#include "app/appsettings.h"
+#include "shellpreferences.h"
+#include <QApplication>
+#include <QKeyEvent>
+#include <QMouseEvent>
+#include <QPainter>
+#include <QPainterPath>
+#include <QScreen>
+#include <QTimer>
+#include <QToolTip>
+#include <QtMath>
+
+ShellSurface::ShellSurface(const QString &name, bool interactive)
+    : LiquidGlassWidget(nullptr), m_interactive(interactive) {
+    setObjectName(name);
+    setWindowTitle(QStringLiteral("macdowsOS Desktop"));
+    setAccessibleName(name);
+    setDesktopLayerEnabled(false);
+    setPanelWindow();
+    setWindowFlags(Qt::Tool | Qt::FramelessWindowHint | Qt::WindowStaysOnTopHint |
+                   (interactive ? Qt::WindowFlags{} : Qt::WindowDoesNotAcceptFocus));
+    setAttribute(Qt::WA_ShowWithoutActivating, !interactive);
+    setFocusPolicy(interactive ? Qt::StrongFocus : Qt::NoFocus);
+    setGlassRadius(ShellAppearance::number("surface.radius"));
+    setMouseTracking(true);
+    setLiquidGlassSurface(LiquidGlassStyle::Surface::ContextMenu);
+    synchronizeMaterial();
+    connect(ShellPreferences::instance(), &ShellPreferences::changed, this,
+            [this](const QString &key) {
+                if (key.startsWith("material/") || key.startsWith("appearance/") ||
+                    key == "performance/renderScale" || key == "shell/theme" ||
+                    key == "shell/accent" || key == "shell/wallpaperTint")
+                    synchronizeMaterial();
+            });
+    connect(qApp->styleHints(), &QStyleHints::colorSchemeChanged, this,
+            [this] { synchronizeMaterial(); });
+    qApp->installEventFilter(this);
+}
+void ShellSurface::synchronizeMaterial() {
+    auto *prefs = ShellPreferences::instance();
+    reloadMaterialFromSettings(prefs->dark(), true);
+    setLiveBackdropEnabled(true, false);
+    setRenderScale(AppSettings().value("performance/renderScale", .6).toFloat());
+    setImageAntialiasingEnabled(AppSettings().value("appearance/imageAntialiasing", true).toBool());
+
+    update();
+}
+void ShellSurface::present(const QRect &area, bool requestFocus) {
+    ++m_presentationGeneration;
+    setFixedSize(area.size());
+    move(area.topLeft());
+    if (isVisible() && !requestFocus)
+        return;
+    synchronizeMaterial();
+    show();
+    raise();
+    if (m_interactive) {
+        activateWindow();
+        setFocus(Qt::PopupFocusReason);
+    }
+}
+void ShellSurface::setSurfaceRect(const QRectF &rect, qreal radius) {
+    m_surfaceRect = rect;
+    setGlassObjectGeometry(0, rect.topLeft(), rect.size());
+    setGlassObjectCornerRadius(0, float(radius));
+}
+QColor ShellSurface::ink() const { return ShellAppearance::color("ink", darkModeEnabled()); }
+QColor ShellSurface::mutedInk() const { return ShellAppearance::color("mutedInk", darkModeEnabled()); }
+void ShellSurface::label(QPainter &p, const QRectF &rect, const QString &text, int pixels,
+                         bool bold, const QColor &color, int flags) const {
+    QFont f = font();
+    f.setPixelSize(pixels);
+    f.setWeight(bold ? QFont::DemiBold : QFont::Normal);
+    p.setFont(f);
+    p.setPen(color.isValid() ? color : ink());
+    p.drawText(rect, flags, text);
+}
+void ShellSurface::batteryGlyph(QPainter &p, const QRectF &rect, int level,
+                               const QColor &color) const {
+    p.save();
+    p.setRenderHint(QPainter::Antialiasing);
+    const QColor fill = color.isValid() ? color : ink();
+    p.setPen(QPen(fill, 1.9, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+    p.setBrush(Qt::NoBrush);
+    p.translate(rect.center());
+    const qreal scale = qMin(rect.width(), rect.height()) / 24.;
+    p.scale(scale, scale);
+    p.drawRoundedRect(QRectF(-10, -5, 18, 10), 2, 2);
+    p.drawLine(QPointF(10, -2), QPointF(10, 2));
+    if (level > 0 && level <= 100)
+        p.fillRect(QRectF(-7, -2, 12. * level / 100., 4), fill);
+    p.restore();
+}
+
+void ShellSurface::glyph(QPainter &p, const QRectF &rect, const QString &id,
+                         const QColor &color) const {
+    if (id == "battery") {
+        batteryGlyph(p, rect, -1, color);
+        return;
+    }
+    p.save();
+    p.setRenderHint(QPainter::Antialiasing);
+    const QColor c = color.isValid() ? color : ink();
+    p.setPen(QPen(c, 1.9, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+    p.setBrush(Qt::NoBrush);
+    p.translate(rect.center());
+    const qreal scale = qMin(rect.width(), rect.height()) / 24.;
+    p.scale(scale, scale);
+    if (id == "search") {
+        p.drawEllipse(QPointF(-2, -2), 6, 6);
+        p.drawLine(QPointF(3, 3), QPointF(9, 9));
+    } else if (id == "wifi") {
+        for (int i = 0; i < 3; ++i) {
+            const int r = 4 + i * 4;
+            p.drawArc(QRectF(-r, -r, r * 2, r * 2), 45 * 16, 90 * 16);
+        }
+        p.setBrush(c);
+        p.drawEllipse(QPointF(0, 6), 1, 1);
+    } else if (id == "bluetooth") {
+        p.drawLine(QPointF(0, -10), QPointF(0, 10));
+        QPainterPath path;
+        path.moveTo(-5, -5);
+        path.lineTo(5, 5);
+        path.lineTo(0, 10);
+        path.moveTo(-5, 5);
+        path.lineTo(5, -5);
+        path.lineTo(0, -10);
+        p.drawPath(path);
+    } else if (id == "control") {
+        for (int y : {-5, 5}) {
+            p.drawRoundedRect(QRectF(-10, y - 3, 20, 6), 3, 3);
+            p.setBrush(c);
+            p.drawEllipse(QPointF(y < 0 ? -5 : 5, y), 2, 2);
+            p.setBrush(Qt::NoBrush);
+        }
+    } else if (id == "sound") {
+        QPolygonF poly{{-9, -3}, {-5, -3}, {0, -8}, {0, 8}, {-5, 3}, {-9, 3}};
+        p.drawPolygon(poly);
+        p.drawArc(QRectF(-4, -7, 14, 14), -65 * 16, 130 * 16);
+    } else if (id == "display") {
+        p.drawRoundedRect(QRectF(-10, -8, 20, 14), 2, 2);
+        p.drawLine(QPointF(0, 6), QPointF(0, 10));
+        p.drawLine(QPointF(-5, 10), QPointF(5, 10));
+    } else if (id == "energyMode") {
+        QPainterPath leaf;
+        leaf.moveTo(-6, 5);
+        leaf.cubicTo(-12, -4, -2, -9, 9, -9);
+        leaf.cubicTo(9, 1, 2, 11, -6, 5);
+        p.drawPath(leaf);
+        p.drawLine(QPointF(-9, 9), QPointF(3, -3));
+    } else if (id == "focus") {
+        p.setBrush(c);
+        p.setPen(Qt::NoPen);
+        QPainterPath moon;
+        moon.addEllipse(QRectF(-9, -9, 18, 18));
+        QPainterPath cut;
+        cut.addEllipse(QRectF(-2, -12, 17, 17));
+        p.drawPath(moon.subtracted(cut));
+    } else if (id == "close") {
+        p.drawLine(QPointF(-5, -5), QPointF(5, 5));
+        p.drawLine(QPointF(-5, 5), QPointF(5, -5));
+    } else if (id == "back") {
+        p.drawPolyline(QPolygonF{{3, -7}, {-4, 0}, {3, 7}});
+    } else if (id == "media") {
+        p.setBrush(c);
+        p.drawPolygon(QPolygonF{{-6, -9}, {9, 0}, {-6, 9}});
+    } else if (id == "mirror") {
+        p.drawRoundedRect(QRectF(-10, -8, 16, 12), 2, 2);
+        p.drawRoundedRect(QRectF(-5, -3, 16, 12), 2, 2);
+    } else if (id == "nearby") {
+        p.drawEllipse(QPointF(0, -1), 4, 4);
+        p.drawEllipse(QPointF(0, -1), 8, 8);
+        p.drawPolyline(QPolygonF{{-5, 10}, {0, 4}, {5, 10}});
+    } else if (id == "folder") {
+        p.drawPolyline(QPolygonF{
+            {-10, -5}, {-10, -8}, {-2, -8}, {1, -5}, {10, -5}, {10, 8}, {-10, 8}, {-10, -5}});
+        p.drawLine(QPointF(-10, -3), QPointF(10, -3));
+    } else if (id == "dark") {
+        p.drawEllipse(QPointF(0, 0), 9, 9);
+        p.setPen(Qt::NoPen);
+        p.setBrush(c);
+        p.drawPie(QRectF(-9, -9, 18, 18), 90 * 16, 180 * 16);
+    } else if (id == "screenshot") {
+        p.drawRoundedRect(QRectF(-10, -8, 20, 16), 2, 2);
+        p.drawLine(QPointF(-4, -8), QPointF(-4, 8));
+        p.drawLine(QPointF(-10, -2), QPointF(10, -2));
+    } else if (id == "stage") {
+        p.drawRoundedRect(QRectF(-3, -8, 14, 16), 2, 2);
+        p.drawRect(QRectF(-11, -8, 4, 4));
+        p.drawRect(QRectF(-11, -2, 4, 4));
+        p.drawRect(QRectF(-11, 4, 4, 4));
+    } else if (id == "airplay") {
+        p.drawPolyline(QPolygonF{{-10, 3}, {-10, -8}, {10, -8}, {10, 3}});
+        p.drawPolygon(QPolygonF{{0, 1}, {7, 9}, {-7, 9}});
+    } else if (id == "music" || id == "voice") {
+        if (id == "music") {
+            p.drawPolyline(QPolygonF{{-4, 6}, {-4, -7}, {7, -10}, {7, 3}});
+            p.setBrush(c);
+            p.drawEllipse(QPointF(-7, 7), 3, 2);
+            p.drawEllipse(QPointF(4, 4), 3, 2);
+        } else
+            for (int i = -2; i <= 2; ++i)
+                p.drawLine(QPointF(i * 4, -(10 - qAbs(i) * 3)), QPointF(i * 4, 10 - qAbs(i) * 3));
+    } else if (id == "keyboard") {
+        p.drawRoundedRect(QRectF(-11, -6, 22, 13), 2, 2);
+        for (int x = -7; x <= 7; x += 4) {
+            p.drawPoint(QPointF(x, -2));
+            p.drawPoint(QPointF(x, 1));
+        }
+        p.drawLine(QPointF(-5, 4), QPointF(5, 4));
+    } else if (id == "copy") {
+        p.drawRoundedRect(QRectF(-8, -9, 12, 16), 2, 2);
+        p.drawRoundedRect(QRectF(-3, -5, 12, 16), 2, 2);
+    } else if (id == "settings") {
+        p.drawEllipse(QPointF(0, 0), 6, 6);
+        p.drawEllipse(QPointF(0, 0), 2, 2);
+        for (int i = 0; i < 8; ++i) {
+            p.save();
+            p.rotate(i * 45);
+            p.drawLine(QPointF(0, -6), QPointF(0, -10));
+            p.restore();
+        }
+    } else if (id == "overview") {
+        for (int y : {-7, 3})
+            for (int x : {-9, 2})
+                p.drawRoundedRect(QRectF(x, y, 8, 7), 1.5, 1.5);
+    } else if (id == "user") {
+        p.drawEllipse(QPointF(0, -4), 4, 4);
+        p.drawArc(QRectF(-9, 1, 18, 13), 0, 180 * 16);
+    } else if (id == "input") {
+        p.drawRoundedRect(QRectF(-10, -6, 20, 13), 2, 2);
+        for (int x = -6; x <= 6; x += 4)
+            for (int y : {-2, 2})
+                p.drawPoint(QPointF(x, y));
+    } else if (id == "desktop") {
+        p.drawRoundedRect(QRectF(-9, -7, 18, 14), 3, 3);
+        p.drawLine(QPointF(-3, -7), QPointF(-3, 7));
+    } else if (id == "check") {
+        p.drawPolyline(QPolygonF{{-7, 0}, {-2, 5}, {8, -7}});
+    } else {
+        p.drawEllipse(QPointF(0, 0), 8, 8);
+        p.drawLine(QPointF(0, -4), QPointF(0, 1));
+        p.drawPoint(QPointF(0, 5));
+    }
+    p.restore();
+}
+void ShellSurface::button(QPainter &p, const QRectF &rect, const QString &title, bool selected) {
+    p.setPen(QPen(QColor(255, 255, 255, 28), 1));
+    p.setBrush(selected ? ShellPreferences::instance()->accent() : QColor(230, 245, 255, 22));
+    p.drawRoundedRect(rect, rect.height() / 2, rect.height() / 2);
+    label(p, rect, title, 13, true, {}, Qt::AlignCenter);
+}
+void ShellSurface::addHit(QRectF rect, QString id, QString text, std::function<void()> action,
+                          bool enabled) {
+    m_hits.append({rect, std::move(id), std::move(text), std::move(action), enabled});
+}
+int ShellSurface::hitAt(const QPointF &point) const {
+    for (int i = m_hits.size() - 1; i >= 0; --i)
+        if (m_hits[i].rect.contains(point))
+            return i;
+    return -1;
+}
+void ShellSurface::mousePressEvent(QMouseEvent *e) {
+    const int hit = hitAt(e->position());
+    m_pressedId = hit >= 0 ? m_hits[hit].id : QString{};
+    e->accept();
+}
+void ShellSurface::setHoveredHit(int index) {
+    const auto *hit = index >= 0 && index < m_hits.size() ? &m_hits[index] : nullptr;
+    const Qt::CursorShape shape = hit && hit->enabled ? Qt::PointingHandCursor : Qt::ArrowCursor;
+    const QString label = hit ? hit->label : QString{};
+    if (index == m_hover && shape == cursor().shape() && label == toolTip())
+        return;
+
+    m_hover = index;
+    setCursor(shape);
+    setToolTip(label);
+    update();
+}
+void ShellSurface::mouseMoveEvent(QMouseEvent *e) {
+    setHoveredHit(hitAt(e->position()));
+    e->accept();
+}
+void ShellSurface::mouseReleaseEvent(QMouseEvent *e) {
+    const int hit = hitAt(e->position());
+    if (e->button() == Qt::LeftButton && hit >= 0 && !m_pressedId.isEmpty()
+        && m_hits[hit].id == m_pressedId && m_hits[hit].enabled) {
+        const auto action = m_hits[hit].activate;
+        if (action)
+            action();
+    }
+    m_pressedId.clear();
+    e->accept();
+}
+void ShellSurface::leaveEvent(QEvent *) {
+    setHoveredHit(-1);
+}
+void ShellSurface::keyPressEvent(QKeyEvent *e) {
+    if (e->key() == Qt::Key_Escape) {
+        dismiss();
+        return;
+    }
+    if (e->key() == Qt::Key_Left || e->key() == Qt::Key_Up || e->key() == Qt::Key_Right ||
+        e->key() == Qt::Key_Down || e->key() == Qt::Key_Tab) {
+        if (!m_hits.isEmpty())
+            m_keyboard =
+                (m_keyboard +
+                 ((e->key() == Qt::Key_Left || e->key() == Qt::Key_Up) ? m_hits.size() - 1 : 1)) %
+                m_hits.size();
+        update();
+        return;
+    }
+    if ((e->key() == Qt::Key_Enter || e->key() == Qt::Key_Return || e->key() == Qt::Key_Space) &&
+        m_keyboard >= 0 && m_keyboard < m_hits.size()) {
+        const auto hit = m_hits[m_keyboard];
+        if (hit.enabled && hit.activate)
+            hit.activate();
+        return;
+    }
+    LiquidGlassWidget::keyPressEvent(e);
+}
+void ShellSurface::resizeEvent(QResizeEvent *e) {
+    LiquidGlassWidget::resizeEvent(e);
+    setSurfaceRect(rect().adjusted(1, 1, -1, -1));
+}
+void ShellSurface::showEvent(QShowEvent *e) {
+    synchronizeMaterial();
+    LiquidGlassWidget::showEvent(e);
+}
+bool ShellSurface::event(QEvent *e) {
+    if (m_dismissOutside && e->type() == QEvent::WindowDeactivate && isVisible()) {
+        const auto generation = m_presentationGeneration;
+        QTimer::singleShot(0, this, [this, generation] {
+            // Activation arrives asynchronously. A dismissal queued by an older
+            // presentation must not close a panel that has since been reopened.
+            if (generation == m_presentationGeneration && m_dismissOutside && isVisible() &&
+                !isActiveWindow() && !QApplication::activePopupWidget())
+                dismiss();
+        });
+    }
+    return LiquidGlassWidget::event(e);
+}
+bool ShellSurface::eventFilter(QObject *target, QEvent *e) {
+    if (m_dismissOutside && isVisible() && e->type() == QEvent::MouseButtonPress) {
+        auto *mouse = static_cast<QMouseEvent *>(e);
+        const QPoint point = mouse->globalPosition().toPoint();
+        if (!containsPopupPress(point) && !isOutsidePressExempt(point)) {
+            auto *w = qobject_cast<QWidget *>(target);
+            if (w && w->window()->windowType() == Qt::Popup)
+                return false;
+            dismiss();
+        }
+    }
+    return LiquidGlassWidget::eventFilter(target, e);
+}
+
+

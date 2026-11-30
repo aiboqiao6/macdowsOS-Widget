@@ -1,0 +1,6 @@
+<Project xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <Target Name="BuildDockMinimizeHook" BeforeTargets="PrepareForBuild">
+    <MSBuild Projects="$(MSBuildThisFileDirectory)dockminimizehook.vcxproj"
+             Properties="Configuration=$(Configuration);Platform=$(Platform);IntDir=$([MSBuild]::NormalizeDirectory($(ProjectDir), $(IntDir), DockMinimizeHook));OutDir=$([MSBuild]::NormalizeDirectory($(ProjectDir), $(OutDir)));TargetName=macdowsDockMinimizeHook" />
+  </Target>
+</Project>

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <QColor>
+#include "shell/shellappearance.h"
 #include <QtGlobal>
 #include <algorithm>
 
@@ -47,4 +48,7 @@ inline QColor accent(const QColor& color)
                             std::clamp<qreal>(color.valueF() * 0.92, 0.0, 1.0),
                             color.alphaF());
 }
+
+inline QColor chrome(const char* key) { return chrome(ShellAppearance::sourceColor(key)); }
+inline QColor accent(const char* key) { return accent(ShellAppearance::sourceColor(key)); }
 }

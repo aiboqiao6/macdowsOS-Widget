@@ -17,8 +17,11 @@ namespace ClearTypeText {
 void setEnabled(bool enabled);
 bool enabled();
 // macOS 风格单通道面积覆盖率；Qt 仅负责整形和提供矢量轮廓。
-QImage coverage(const QFont& font, const QString& text, QPoint* offset = nullptr);
-bool draw(QPainter& painter, const QPointF& baseline, const QString& text);
+QImage coverage(const QFont& font, const QString& text, QPoint* offset = nullptr, bool phonetic = false);
+// Horizontal ink bounds for single-line fitting; vertical positioning still uses
+// the primary font ascent/descent, as on the original drawing path.
+QRectF phoneticBounds(const QFont& font, const QString& text);
+bool draw(QPainter& painter, const QPointF& baseline, const QString& text, bool phonetic = false);
 // 普通控件与 GL 共用字形缓存，统计用于验证控件确实经过统一入口。
 quint64 rasterDrawCount();
 
@@ -29,7 +32,7 @@ public:
     void begin(QPaintDevice* device, const QSize& nativeSize);
     void end();
     void clear();
-    bool paint(QPainter& painter, const QPointF& baseline, const QString& text);
+    bool paint(QPainter& painter, const QPointF& baseline, const QString& text, bool phonetic = false);
 private:
     friend class ::WidgetRegression;
     void clearMasks();

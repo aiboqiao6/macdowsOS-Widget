@@ -1,12 +1,16 @@
 #include "ui/textcontrols.h"
 #include "ui/widgetlibrarydialog.h"
 #include "widgets/desktopwidget.h"
+#include "widgets/cardmetrics.h"
 #include "widgets/widgetgeometry.h"
 #include "rendering/responsivelayout.h"
 #include "app/appsettings.h"
 
+#include <QAction>
 #include <QApplication>
 #include <QCursor>
+#include <QDebug>
+#include <QElapsedTimer>
 #include <QKeyEvent>
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -19,15 +23,22 @@
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QLineEdit>
+#include <QLinearGradient>
 #include <QMimeData>
 #include <QMouseEvent>
 #include <QOperatingSystemVersion>
 #include <QPainter>
+#include <QPainterPath>
+#include <QPaintEvent>
+#include <QPalette>
 #include <QPixmap>
 #include <QPropertyAnimation>
+#include "ui/settingsmotion.h"
+
 #include <QPushButton>
 #include <QResizeEvent>
 #include <QScreen>
+#include <QWindow>
 #include <QScrollArea>
 #include <QSet>
 #include <QStyle>
@@ -35,6 +46,7 @@
 #include <QTimer>
 #include <QVBoxLayout>
 #include <algorithm>
+#include <cmath>
 
 #ifdef Q_OS_WIN
 #  ifndef NOMINMAX
@@ -44,14 +56,155 @@
 #endif
 
 namespace {
+constexpr qreal kGallerySpringResponse = .35;
+constexpr qreal kGallerySpringDamping = 1.25;
+constexpr qreal kGallerySpringEpsilon = .001;
 
-// 恢复原有设计基准；窗口和内容各自只应用一次全局外观缩放。
+qreal gallerySpringResidual(qreal seconds)
+{
+    // Solve the overdamped step response for a window starting at rest.
+    constexpr qreal omega = 6.283185307179586 / kGallerySpringResponse;
+    const qreal root = std::sqrt(kGallerySpringDamping * kGallerySpringDamping - 1);
+    const qreal slow = (kGallerySpringDamping - root) * omega;
+    const qreal fast = (kGallerySpringDamping + root) * omega;
+    return (fast * std::exp(-slow * seconds) - slow * std::exp(-fast * seconds))
+        / (fast - slow);
+}
+
+qreal gallerySpringSettlingSeconds()
+{
+    static const qreal seconds = [] {
+        qreal low = 0;
+        qreal high = kGallerySpringResponse;
+        while (gallerySpringResidual(high) > kGallerySpringEpsilon)
+            high *= 2;
+        for (int step = 0; step < 24; ++step) {
+            const qreal middle = (high + low) / 2;
+            if (gallerySpringResidual(middle) > kGallerySpringEpsilon)
+                low = middle;
+            else
+                high = middle;
+        }
+        return high;
+    }();
+    return seconds;
+}
+
+qreal gallerySpringProgress(qreal time)
+{
+    if (time >= 1)
+        return 1;
+    return 1 - gallerySpringResidual(time * gallerySpringSettlingSeconds());
+}
+
+// Opening-only diagnostics; no per-frame timers or logging in normal use.
+class GalleryOpeningTiming final {
+public:
+    explicit GalleryOpeningTiming(const char* phase) : m_phase(phase) {
+        if (qEnvironmentVariableIsSet("WIDGET_PROFILE_GALLERY")) m_clock.start();
+    }
+    void stage(const char* name) const {
+        if (m_clock.isValid())
+            qInfo() << "gallery_opening" << m_phase << name << "elapsed_ms" << m_clock.nsecsElapsed() / 1e6;
+    }
+private:
+    const char* m_phase;
+    QElapsedTimer m_clock;
+};
+
+class GalleryTransitionFrame final : public QWidget {
+  public:
+    GalleryTransitionFrame(const QPixmap &image, QWidget *owner) : QWidget(owner), m_image(image) {
+        setObjectName(QStringLiteral("galleryTransitionFrame"));
+        setProperty("windowTransitionsExcluded", true);
+        setWindowFlags(Qt::Tool | Qt::FramelessWindowHint | Qt::NoDropShadowWindowHint |
+                       Qt::WindowStaysOnTopHint | Qt::WindowTransparentForInput |
+                       Qt::WindowDoesNotAcceptFocus);
+        setAttribute(Qt::WA_TranslucentBackground);
+        setAttribute(Qt::WA_ShowWithoutActivating);
+        setAttribute(Qt::WA_TransparentForMouseEvents);
+        setAttribute(Qt::WA_StaticContents);
+        NativeWindows::registerGlassWindow(winId());
+    }
+    ~GalleryTransitionFrame() override { NativeWindows::unregisterGlassWindow(internalWinId()); }
+
+  protected:
+    bool nativeEvent(const QByteArray &type, void *message, qintptr *result) override {
+#ifdef Q_OS_WIN
+        const auto *native = static_cast<MSG *>(message);
+        if (native->message == WM_WINDOWPOSCHANGING && m_freezeQueued &&
+            !updatesEnabled() && isVisible()) {
+            auto *position = reinterpret_cast<WINDOWPOS *>(native->lParam);
+            RECT current{};
+            if (!(position->flags & SWP_NOMOVE) && GetWindowRect(native->hwnd, &current) &&
+                ((position->flags & SWP_NOSIZE) ||
+                 (position->cx == current.right - current.left &&
+                  position->cy == current.bottom - current.top))) {
+                // Qt moves raster windows with MoveWindow(..., true). This
+                // exposed backing store is already complete; DWM can relocate
+                // its cached pixels without a synchronous repaint of the desktop.
+                position->flags |= SWP_NOREDRAW | SWP_NOSIZE;
+            }
+        }
+#endif
+        return QWidget::nativeEvent(type, message, result);
+    }
+    bool event(QEvent *event) override {
+        if (event->type() == QEvent::DevicePixelRatioChange)
+            invalidateRasterCache();
+        return QWidget::event(event);
+    }
+    void resizeEvent(QResizeEvent *event) override {
+        invalidateRasterCache();
+        QWidget::resizeEvent(event);
+    }
+    void paintEvent(QPaintEvent *) override {
+        QPainter painter(this);
+        painter.drawPixmap(rect(), m_image);
+        // A repaint request before native exposure does not upload the backing
+        // store. Freeze only after a real exposed paint has returned and flushed.
+        if (!m_freezeQueued && windowHandle() && windowHandle()->isExposed()) {
+            m_freezeQueued = true;
+            const quint64 generation = m_cacheGeneration;
+            QTimer::singleShot(0, this, [this, generation] {
+                if (generation != m_cacheGeneration) return;
+                if (windowHandle() && windowHandle()->isExposed())
+                    setUpdatesEnabled(false);
+                else
+                    m_freezeQueued = false;
+            });
+        }
+    }
+
+  private:
+    void invalidateRasterCache() {
+        ++m_cacheGeneration;
+        m_freezeQueued = false;
+        setUpdatesEnabled(true);
+        update();
+    }
+    QPixmap m_image;
+    bool m_freezeQueued = false;
+    quint64 m_cacheGeneration = 0;
+};
+
+// 窗口和内容各自只应用一次全局外观缩放。
 constexpr int kGalleryWidth = 1980;
-constexpr int kGalleryHeight = 1200;
+constexpr int kGalleryHeight = 1026;
+constexpr int kFooterHeight = 81;
+constexpr int kDoneButtonWidth = 101;
+constexpr int kDoneButtonHeight = 36;
 constexpr qreal kGalleryContentZoom = 1.5;
-constexpr int kPreviewCell = 128;
+constexpr int kPreviewCell = 145;
 constexpr int kPreviewGap = 12;
+constexpr int kRecommendedColumnCount = 6;
 constexpr int kCustomCategory = 7;
+
+int gallerySidebarWidth(int windowWidth, int fullWidth, int compactCutoff)
+{
+    return windowWidth < compactCutoff ? 0
+        : qMin(fullWidth, qRound(windowWidth * .233));
+}
 
 void paintNavIcon(QPainter& painter, const QRectF& bounds, int category)
 {
@@ -151,6 +304,18 @@ QIcon makeNavIcon(int category)
     return QIcon(new NavIconEngine(category));
 }
 
+QIcon gallerySearchIcon(const QColor& ink)
+{
+    QPixmap image(48, 48);
+    image.fill(Qt::transparent);
+    QPainter painter(&image);
+    painter.setRenderHint(QPainter::Antialiasing);
+    painter.setPen(QPen(ink, 3.4, Qt::SolidLine, Qt::RoundCap));
+    painter.drawEllipse(QRectF(8, 7, 24, 24));
+    painter.drawLine(QPointF(29, 28), QPointF(39, 38));
+    return QIcon(image);
+}
+
 QCache<QString, QImage>& previewCache()
 {
     static QCache<QString, QImage> cache(32 * 1024);
@@ -174,8 +339,6 @@ public:
         setAttribute(Qt::WA_Hover, true);
         setCursor(Qt::OpenHandCursor);
         m_press = QPoint(-1, -1);
-        // 复用真实组件内容绘制预览，按当前屏幕像素密度缓存，不显示 GL 窗口。
-        refreshPreview();
     }
 
     void setScale(qreal scale)
@@ -184,43 +347,23 @@ public:
             return;
         m_scale = scale;
         updateTileSize();
-        refreshPreview();
-    }
-
-    void refreshPreview()
-    {
-        if (!m_custom.id.isEmpty()) {
-            update();
-            return;
-        }
-        const QSize previewSize = size();
-        const qreal dpr = devicePixelRatioF();
-        const QString key = QStringLiteral("%1:%2:%3x%4:%5:%6:%7:%8")
-            .arg(m_cardKind).arg(m_cardVariant).arg(previewSize.width()).arg(previewSize.height())
-            .arg(dpr, 0, 'g', 12).arg(DesktopWidget::globalFontSmoothing())
-            .arg(m_owner->darkModeEnabled()).arg(m_owner->imageAntialiasingEnabled());
-        if (const auto* cached = previewCache().object(key)) {
-            m_preview = *cached;
-        } else {
-            m_preview = DesktopWidget::renderPreview(
-                static_cast<DesktopWidget::CardKind>(m_cardKind), m_cardVariant, previewSize, dpr);
-            const int cost = qMax(1, int((m_preview.sizeInBytes() + 1023) / 1024));
-            previewCache().insert(key, new QImage(m_preview), cost);
-        }
         update();
     }
 
     bool interactionActive() const { return m_press.x() >= 0; }
 
-protected:
-    bool event(QEvent* event) override
+    qreal previewRadius() const
     {
-        const bool handled = QFrame::event(event);
-        if (event->type() == QEvent::DevicePixelRatioChange || event->type() == QEvent::Show)
-            refreshPreview();
-        return handled;
+        if (!m_custom.id.isEmpty())
+            return 20 * m_scale;
+        const QSize base = WidgetGeometry::gridWidgetSize(
+            static_cast<DesktopWidget::CardKind>(m_cardKind), m_cardVariant,
+            CardMetrics::gridBaseCell(), qRound(CardMetrics::gridBaseGap()));
+        return LiquidGlassStyle::cardCornerRadius()
+            * qMin(width() / qreal(base.width()), height() / qreal(base.height()));
     }
 
+protected:
     void paintEvent(QPaintEvent*) override
     {
         QPainter painter(this);
@@ -235,16 +378,26 @@ protected:
         }
         // 缩略图包含完整卡片底面，按原生像素绘制，避免重复缩放使小字模糊。
         const QRectF preview(rect());
-        if (!m_preview.isNull()) {
+        const QImage image = previewImage();
+        if (!image.isNull()) {
             const QTransform device = painter.deviceTransform();
             const QPointF origin = preview.center()
-                - QPointF(m_preview.deviceIndependentSize().width() * .5,
-                          m_preview.deviceIndependentSize().height() * .5);
+                - QPointF(image.deviceIndependentSize().width() * .5,
+                          image.deviceIndependentSize().height() * .5);
             const QPoint pixelOrigin = device.map(origin).toPoint();
             painter.save();
             painter.setRenderHint(QPainter::SmoothPixmapTransform, false);
-            painter.drawImage(device.inverted().map(QPointF(pixelOrigin)), m_preview);
+            painter.drawImage(device.inverted().map(QPointF(pixelOrigin)), image);
             painter.restore();
+            // Edge light belongs to the actual card only; no rectangular grid shadows.
+            QLinearGradient rim(0, 0, 0, height());
+            rim.setColorAt(0, QColor(255, 255, 255, 110));
+            rim.setColorAt(.5, QColor(255, 255, 255, 12));
+            rim.setColorAt(1, QColor(0, 12, 16, 70));
+            painter.setPen(QPen(QBrush(rim), 1.0 / devicePixelRatioF()));
+            painter.setBrush(Qt::NoBrush);
+            const qreal radius = previewRadius();
+            painter.drawRoundedRect(preview.adjusted(.5, .5, -.5, -.5), radius, radius);
         } else {
             painter.setPen(QColor(220, 225, 235));
             ResponsiveLayout::drawSingleLine(painter, preview, Qt::AlignCenter, QStringLiteral("预览暂不可用"));
@@ -326,6 +479,31 @@ protected:
     }
 
 private:
+    QImage previewImage() const
+    {
+        const qreal dpr = devicePixelRatioF();
+        const QString key = QStringLiteral("%1:%2:%3x%4:%5:%6:%7:%8")
+            .arg(m_cardKind).arg(m_cardVariant).arg(width()).arg(height())
+            .arg(dpr, 0, 'g', 12).arg(DesktopWidget::globalFontSmoothing())
+            .arg(m_owner->darkModeEnabled()).arg(m_owner->imageAntialiasingEnabled());
+        if (const QImage* cached = previewCache().object(key))
+            return *cached;
+
+        const auto kind = static_cast<DesktopWidget::CardKind>(m_cardKind);
+        const auto surface = kind == DesktopWidget::CardKind::Clock
+                || kind == DesktopWidget::CardKind::Battery
+            ? DesktopWidget::PreviewSurface::GalleryGlass
+            : DesktopWidget::PreviewSurface::Solid;
+        GalleryOpeningTiming timing("preview");
+        QImage image = DesktopWidget::renderPreview(kind, m_cardVariant, size(), dpr, surface);
+        timing.stage(qPrintable(key));
+        if (!image.isNull()) {
+            const int cost = qMax(1, int((image.sizeInBytes() + 1023) / 1024));
+            previewCache().insert(key, new QImage(image), cost);
+        }
+        return image;
+    }
+
     void paintCustomPreview(QPainter& painter)
     {
         // 自定义卡片展示名称、创作模式和尺寸，图库不启动脚本或网络请求。
@@ -392,17 +570,31 @@ private:
     int m_cardVariant = 0;
     int m_category = -1;
     CustomWidgets::Definition m_custom;
-    QImage m_preview;
     QPoint m_press;
     bool m_dragging = false;
     WidgetLibraryDialog* m_owner = nullptr;
     qreal m_scale = 1.0;
 };
 
+class GalleryPreviewGrid final : public QWidget
+{
+public:
+    explicit GalleryPreviewGrid(QWidget* parent) : QWidget(parent)
+    {
+        setAttribute(Qt::WA_TranslucentBackground);
+        setObjectName(QStringLiteral("galleryPreviewGrid"));
+    }
+
+    // 网格保持透明，避免空位残留装饰阴影。
+
+};
+
 }
 
 WidgetLibraryDialog::~WidgetLibraryDialog()
 {
+    stopGalleryAnimation();
+    if (m_transitionFrame) delete m_transitionFrame;
     NativeWindows::restoreApplicationWindows(m_hiddenApplicationWindows);
 }
 
@@ -416,18 +608,25 @@ void WidgetLibraryDialog::refreshCustomWidgets()
         library->reloadCustomWidgets();
 }
 
-void WidgetLibraryDialog::reloadCustomWidgets()
-{
+void WidgetLibraryDialog::reloadCustomWidgets() {
+    // Moving frames use an immutable snapshot. Apply only the newest catalog once settled.
+    if (m_renderTimer.isActive()) {
+        m_customReloadPending = true;
+        m_customRefreshTimer.stop();
+        return;
+    }
+    m_customReloadPending = false;
     // 保存可能发生在拖动期间，延后替换卡片，保证鼠标捕获与放置回调完整结束。
-    for (QFrame* tile : std::as_const(m_tiles)) {
-        if (static_cast<DragTile*>(tile)->interactionActive()) {
+    for (QFrame *tile : std::as_const(m_tiles)) {
+        if (static_cast<DragTile *>(tile)->interactionActive()) {
             m_customRefreshTimer.start(250);
             return;
         }
     }
     const auto definitions = CustomWidgets::load();
     QJsonArray catalog;
-    for (const auto& definition : definitions) catalog.append(definition.toJson());
+    for (const auto &definition : definitions)
+        catalog.append(definition.toJson());
     const QByteArray snapshot = QJsonDocument(catalog).toJson(QJsonDocument::Compact);
     if (m_customCatalogSnapshot == snapshot) return;
     m_customCatalogSnapshot = snapshot;
@@ -437,6 +636,7 @@ void WidgetLibraryDialog::reloadCustomWidgets()
         m_tileLayout->removeWidget(tile);
         delete tile;
     }
+    m_filterColumns = 0; // Removed custom tiles may be replaced at reused addresses.
     for (const auto& definition : definitions) {
         const QString subtitle = QStringLiteral("自定义小组件 · ")
             + (definition.mode == QStringLiteral("html") ? QStringLiteral("HTML") : QStringLiteral("低代码"));
@@ -467,7 +667,7 @@ void WidgetLibraryDialog::refreshPreviews()
         if (!library)
             continue;
         for (QFrame* tile : std::as_const(library->m_tiles))
-            static_cast<DragTile*>(tile)->refreshPreview();
+            tile->update();
         library->update();
     }
 }
@@ -476,8 +676,11 @@ WidgetLibraryDialog::WidgetLibraryDialog(QWidget* parent)
     : LiquidGlassWidget(parent)
 {
     setWindowTitle(QStringLiteral("小组件"));
+    setProperty("windowTransitionsExcluded", true); // Own slide and fade as one transition.
     // 图库复用玻璃表面但作为交互面板置于应用上方，背景由 prepareBackdrop 提供。
     setPanelWindow();
+    setLightSurface(true);
+    setLiquidGlassSurface(LiquidGlassStyle::Surface::Gallery);
     setDesktopLayerEnabled(false);
     setDesktopCaptureEnabled(false);
     const AppSettings settings;
@@ -497,13 +700,6 @@ WidgetLibraryDialog::WidgetLibraryDialog(QWidget* parent)
     setAttribute(Qt::WA_ShowWithoutActivating, false);
     m_renderTimer.setTimerType(Qt::PreciseTimer);
     m_renderTimer.setInterval(16);
-    connect(&m_renderTimer, &QTimer::timeout, this, [this]() {
-        // 动画与内存裁剪在界面线程更新，桌面捕获由独立定时器调度。
-        if (isVisible()) {
-            updateBackdropFrame();
-            update();
-        }
-    });
     m_liveBackdropTimer.setTimerType(Qt::PreciseTimer);
     m_liveBackdropTimer.setSingleShot(false);
     // 实时捕获独立于短暂的面板动画，显示时按实际显示器更新间隔。
@@ -542,12 +738,9 @@ WidgetLibraryDialog::WidgetLibraryDialog(QWidget* parent)
     auto* search = new AppText::LineEdit(sidebar);
     m_search = search;
     search->setPlaceholderText(QStringLiteral("搜索小组件"));
+    m_searchIcon = search->addAction(QIcon(), QLineEdit::LeadingPosition);
     search->setClearButtonEnabled(true);
     search->setFixedHeight(36);
-    search->setStyleSheet(QStringLiteral(
-        "QLineEdit { border:1px solid rgba(255,255,255,75); border-radius:18px; "
-        "padding:0 12px; color:#f7fbff; background:rgba(238,246,253,54); font-size:15px; }"
-        "QLineEdit:focus { border:1px solid rgba(255,255,255,145); background:rgba(238,246,253,74); }"));
     sideLayout->addWidget(search);
 
     const QStringList navLabels = { QStringLiteral("所有小组件"), QStringLiteral("电池"),
@@ -585,11 +778,11 @@ WidgetLibraryDialog::WidgetLibraryDialog(QWidget* parent)
     contentLayout->addWidget(sectionTitle);
 
     auto* scroll = new QScrollArea(content);
+    scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
     scroll->setWidgetResizable(true);
     scroll->setFrameShape(QFrame::NoFrame);
     scroll->viewport()->setAttribute(Qt::WA_TranslucentBackground);
-    auto* scrollHost = new QWidget(scroll);
-    scrollHost->setAttribute(Qt::WA_TranslucentBackground);
+    auto* scrollHost = new GalleryPreviewGrid(scroll);
     auto* tileLayout = new QGridLayout(scrollHost);
     m_tileLayout = tileLayout;
     for (const QString& name : {QStringLiteral("电池"), QStringLiteral("天气"),
@@ -602,7 +795,7 @@ WidgetLibraryDialog::WidgetLibraryDialog(QWidget* parent)
     tileLayout->setContentsMargins(0, 0, 0, 12);
     tileLayout->setHorizontalSpacing(14);
     tileLayout->setVerticalSpacing(14);
-    const auto addTile = [this, tileLayout](const QString& title, const QString& subtitle,
+    const auto addTile = [this](const QString& title, const QString& subtitle,
                                              int kind, int variant, int category) {
         auto* tile = new DragTile(title, subtitle, kind, variant, category,
                                   this, m_interfaceScale * kGalleryContentZoom);
@@ -628,6 +821,12 @@ WidgetLibraryDialog::WidgetLibraryDialog(QWidget* parent)
     addTile(QStringLiteral("音乐 · 正在播放"), QStringLiteral("液态玻璃、曲目信息与播放控制"), 4, 1, 5);
     addTile(QStringLiteral("倒数日"), QStringLiteral("重要日期、剩余天数与每年重复纪念日"), 5, 0, 6);
     addTile(QStringLiteral("倒数日 · 横向"), QStringLiteral("目标日期与天数，支持每年重复纪念日"), 5, 1, 6);
+    addTile(QStringLiteral("世界时钟 · 横向"), QStringLiteral("并排显示四个城市的时间与时差"), 2, 7, 3);
+    addTile(QStringLiteral("时钟 II"), QStringLiteral("深色表盘，显示当前时间"), 2, 1, 3);
+    addTile(QStringLiteral("城市时钟 · 浅色"), QStringLiteral("显示城市时间"), 2, 3, 3);
+    addTile(QStringLiteral("城市时钟 · 深色"), QStringLiteral("显示城市时间"), 2, 4, 3);
+    addTile(QStringLiteral("世界时钟 · 四城"), QStringLiteral("四座城市的时间"), 2, 5, 3);
+    addTile(QStringLiteral("世界时钟 · 三城"), QStringLiteral("三座城市的时间"), 2, 6, 3);
     tileLayout->setAlignment(Qt::AlignLeft | Qt::AlignTop);
     scroll->setWidget(scrollHost);
     contentLayout->addWidget(scroll, 1);
@@ -638,29 +837,29 @@ WidgetLibraryDialog::WidgetLibraryDialog(QWidget* parent)
     auto* footer = new QFrame(this);
     m_footer = footer;
     footer->setObjectName(QStringLiteral("footer"));
-    footer->setFixedHeight(70);
+    footer->setFixedHeight(kFooterHeight);
     auto* footerLayout = new QHBoxLayout(footer);
     m_footerLayout = footerLayout;
     footerLayout->setContentsMargins(24, 0, 23, 0);
-    auto* footerHint = new AppText::Label(QStringLiteral("将小组件拖放到桌面 · 自定义组件在设置中管理"), footer);
+    auto* footerHint = new AppText::Label(QStringLiteral("将小组件拖至桌面…"), footer);
     footerHint->setObjectName(QStringLiteral("footerHint"));
     footerLayout->addWidget(footerHint);
     footerLayout->addStretch(1);
     auto* done = new QPushButton(QStringLiteral("完成"), footer);
     m_doneButton = done;
     done->setObjectName(QStringLiteral("doneButton"));
-    done->setFixedHeight(36);
+    done->setFixedSize(kDoneButtonWidth, kDoneButtonHeight);
     footerLayout->addWidget(done);
     root->addWidget(footer);
     connect(done, &QPushButton::clicked, this, &WidgetLibraryDialog::closeGallery);
 
+    connect(this, &QtGlassFlowScene::darkModeChanged, this, &WidgetLibraryDialog::updateGalleryAppearance);
     updateScreenLayout();
     resetRecommendations();
     m_customRefreshTimer.setSingleShot(true);
     connect(&m_customRefreshTimer, &QTimer::timeout, this, &WidgetLibraryDialog::reloadCustomWidgets);
     reloadCustomWidgets();
     applyTileFilter();
-
 }
 
 int WidgetLibraryDialog::scaled(int value) const
@@ -677,68 +876,52 @@ qreal WidgetLibraryDialog::fittedScaleForArea(const QRect& area, qreal scale)
 
 int WidgetLibraryDialog::tileColumnCount() const
 {
-    const int sidebarWidth = width() < scaled(650) ? 0 : qMin(scaled(270), width() / 4);
+    const int sidebarWidth = gallerySidebarWidth(width(), scaled(340), scaled(650));
     return qBound(2, (width() - sidebarWidth - scaled(55) - scaled(10) + scaled(kPreviewGap))
                      / (scaled(kPreviewCell) + scaled(kPreviewGap)), 8);
 }
 
-void WidgetLibraryDialog::updateScreenLayout()
-{
-    QScreen* screen = isVisible() && m_desktopPrepared ? QGuiApplication::screenAt(geometry().center())
-                                  : QGuiApplication::screenAt(QCursor::pos());
+void WidgetLibraryDialog::updateScreenLayout() {
+    QScreen *screen = isVisible() && m_desktopPrepared
+                          ? QGuiApplication::screenAt(geometry().center())
+                          : QGuiApplication::screenAt(QCursor::pos());
     if (!screen)
         screen = QGuiApplication::primaryScreen();
     const QRect area = screen ? screen->availableGeometry() : QRect(0, 0, 1280, 800);
-    const qreal newScale = fittedScaleForArea(area,
-        AppSettings().value(QStringLiteral("appearance/scale"), 1.0).toDouble());
+    const qreal newScale = fittedScaleForArea(
+        area, AppSettings().value(QStringLiteral("appearance/scale"), 1.0).toDouble());
     const QSize preferred(qMax(1, qRound(kGalleryWidth * newScale)),
                           qMax(1, qRound(kGalleryHeight * newScale)));
     if (m_scaleApplied && qFuzzyCompare(m_interfaceScale, newScale) && m_preferredSize == preferred)
         return;
+    const bool completingClose = isVisible() && m_closing;
+    const bool completingOpen = isVisible() && !m_closing && m_transitionFrame;
+    if (completingClose)
+        hide(); // A layout update must not turn an accepted dismissal into an open panel.
+    stopGalleryAnimation();
+    if (!completingOpen && m_transitionFrame) {
+        delete m_transitionFrame;
+        m_transitionFrame = nullptr;
+    }
+    setAttribute(Qt::WA_TransparentForMouseEvents, false);
+    m_closing = false;
     if (m_scaleApplied)
         previewCache().clear();
+    m_filterColumns = 0;
     m_scaleApplied = true;
-    if (m_slideAnimation && m_slideAnimation->state() == QAbstractAnimation::Running)
-        m_slideAnimation->stop();
     m_interfaceScale = newScale;
     m_preferredSize = preferred;
     setGlassRadius(26.0 * m_interfaceScale);
-    // 圆角半径不能大于控件高度的一半，避免小数缩放时 QSS 回退为方角。
-    const int controlRadius = qMin(scaled(18), scaled(36) / 2);
-
-    const QString style = QStringLiteral(
-        "WidgetLibraryDialog { background:transparent; color:#f7f9fd; border:0; }"
-        "QFrame#sidebar, QFrame#footer { background:transparent; border:0; }"
-        "QLabel#sectionTitle, QLabel#categoryTitle { color:rgba(241,247,250,165); font-size:%1px; font-weight:600; }"
-        "QLabel#footerHint { color:rgba(246,250,255,225); font-size:%2px; }"
-        "QPushButton#navButton, QPushButton#navSelected { text-align:left; border:0; border-radius:%3px; padding-left:%4px; color:rgba(246,249,253,230); font-size:%2px; }"
-        "QPushButton#navButton:hover { background:rgba(255,255,255,48); }"
-        "QPushButton#navSelected { background:rgba(255,255,255,40); color:#ffffff; font-weight:600; }"
-        "QPushButton#doneButton { background:#1684f7; border:1px solid rgba(255,255,255,90); border-radius:%5px; color:white; font-size:%2px; font-weight:600; padding:0 %6px; }"
-        "QPushButton#doneButton:hover { background:#3195fb; }"
-        "QScrollArea, QScrollArea > QWidget, QScrollArea > QWidget > QWidget { background:transparent; border:0; }"
-        "QScrollBar:vertical { width:%7px; background:transparent; }"
-        "QScrollBar::handle:vertical { background:rgba(255,255,255,96); border-radius:%8px; min-height:%9px; }"
-        "QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height:0; }")
-        .arg(scaled(13)).arg(scaled(15)).arg(scaled(12)).arg(scaled(10))
-        .arg(qMin(scaled(16), scaled(32) / 2)).arg(scaled(23)).arg(scaled(7)).arg(scaled(3))
-        .arg(scaled(35));
-    setStyleSheet(style);
+    updateGalleryAppearance();
     if (m_sidebar)
-        m_sidebar->setFixedWidth(scaled(270));
+        m_sidebar->setFixedWidth(gallerySidebarWidth(preferred.width(), scaled(340), scaled(650)));
     if (m_sideLayout) {
         m_sideLayout->setContentsMargins(scaled(18), scaled(22), scaled(16), scaled(18));
         m_sideLayout->setSpacing(scaled(5));
     }
-    if (m_search) {
+    if (m_search)
         m_search->setFixedHeight(scaled(36));
-        m_search->setStyleSheet(QStringLiteral(
-            "QLineEdit { border:1px solid rgba(255,255,255,75); border-radius:%1px; "
-            "padding:0 %2px; color:#f7fbff; background:rgba(238,246,253,54); font-size:%3px; }"
-            "QLineEdit:focus { border:2px solid #2d9ed4; background:rgba(238,246,253,65); }")
-            .arg(controlRadius).arg(scaled(12)).arg(scaled(15)));
-    }
-    for (QPushButton* button : std::as_const(m_navButtons)) {
+    for (QPushButton *button : std::as_const(m_navButtons)) {
         button->setFixedHeight(scaled(39));
         button->setIconSize(QSize(scaled(27), scaled(27)));
     }
@@ -747,18 +930,18 @@ void WidgetLibraryDialog::updateScreenLayout()
         m_contentLayout->setSpacing(scaled(12));
     }
     if (m_tileLayout) {
-        m_tileLayout->setContentsMargins(0, 0, 0, scaled(12));
+        m_tileLayout->setContentsMargins(scaled(4), scaled(3), scaled(4), scaled(12));
         m_tileLayout->setHorizontalSpacing(scaled(kPreviewGap));
         m_tileLayout->setVerticalSpacing(scaled(kPreviewGap));
     }
-    for (QFrame* tile : std::as_const(m_tiles))
-        static_cast<DragTile*>(tile)->setScale(m_interfaceScale * kGalleryContentZoom);
+    for (QFrame *tile : std::as_const(m_tiles))
+        static_cast<DragTile *>(tile)->setScale(m_interfaceScale * kGalleryContentZoom);
     if (m_footer)
-        m_footer->setFixedHeight(scaled(62));
+        m_footer->setFixedHeight(scaled(kFooterHeight));
     if (m_footerLayout)
         m_footerLayout->setContentsMargins(scaled(24), 0, scaled(23), 0);
     if (m_doneButton)
-        m_doneButton->setFixedSize(scaled(90), scaled(32));
+        m_doneButton->setFixedSize(scaled(kDoneButtonWidth), scaled(kDoneButtonHeight));
 
     setMinimumSize(qMin(scaled(340), preferred.width()), qMin(scaled(240), preferred.height()));
     resize(preferred);
@@ -767,27 +950,72 @@ void WidgetLibraryDialog::updateScreenLayout()
         const int targetY = area.bottom() - height() - 8;
         move(targetX, targetY);
         m_backdropRect = geometry();
-        m_backdropCaptureRect = QRect(targetX, targetY, width(),
-                                      qMax(1, area.bottom() - targetY + 1));
-        QImage backdrop = captureDesktopComposite(screen, m_backdropCaptureRect,
-                                                   this, renderScale());
-        if (!backdrop.isNull()) {
-            m_backdropCanvas = std::move(backdrop);
-            m_lastBackdropGeometry = QRect();
-            updateBackdropFrame();
-        }
-        if (liveBackdropEnabled()) {
-            m_liveBackdropTimer.setInterval(activeDisplayInterval());
-            m_liveBackdropTimer.start();
+        m_backdropCaptureRect = m_backdropRect;
+        ++m_backdropGeneration;
+        m_initialBackdropPending = true;
+        m_lastBackdropGeometry = {};
+        if (!completingOpen) {
+            refreshBackdrop();
+            if (liveBackdropEnabled()) {
+                m_liveBackdropTimer.setInterval(activeDisplayInterval());
+                m_liveBackdropTimer.start();
+            }
         }
     }
     applyTileFilter();
+    updateBackdropFrame();
+    if (completingOpen) {
+        // Keep the old cover until the resized source has painted its first complete frame.
+        finishGalleryAnimation();
+    } else {
+        setUpdatesEnabled(true);
+        setRenderingSuspended(false);
+    }
+}
+
+void WidgetLibraryDialog::updateGalleryAppearance() {
+    const bool dark = darkModeEnabled();
+    const QString ink = dark ? QStringLiteral("#edf3f4") : QStringLiteral("#14272e");
+    const QString secondary = dark ? QStringLiteral("#c0cdd0") : QStringLiteral("#30474d");
+    const QString chrome = dark ? QStringLiteral("255,255,255") : QStringLiteral("21,40,47");
+    setStyleSheet(QStringLiteral(
+        "WidgetLibraryDialog { background:transparent; color:%10; border:0; }"
+        "QFrame#sidebar, QFrame#footer { background:transparent; border:0; }"
+        "QLabel#sectionTitle, QLabel#categoryTitle { color:%11; font-size:%1px; font-weight:600; }"
+        "QLabel#footerHint { color:%10; font-size:%2px; font-weight:500; }"
+        "QPushButton#navButton, QPushButton#navSelected { text-align:left; border:0; border-radius:%3px; padding-left:%4px; color:%10; font-size:%2px; }"
+        "QPushButton#navButton:hover { background:rgba(%12,20); }"
+        "QPushButton#navSelected { background:rgba(%12,37); font-weight:600; }"
+        "QPushButton#doneButton { background:#087cec; border:0; border-radius:%5px; color:white; font-size:%2px; font-weight:600; padding:0 %6px; }"
+        "QPushButton#doneButton:hover { background:#268df3; }"
+        "QScrollArea, QScrollArea > QWidget, QScrollArea > QWidget > QWidget { background:transparent; border:0; }"
+        "QScrollBar:vertical { width:%7px; background:transparent; }"
+        "QScrollBar::handle:vertical { background:rgba(%12,96); border-radius:%8px; min-height:%9px; }"
+        "QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background:transparent; }"
+        "QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height:0; }")
+        .arg(scaled(13)).arg(scaled(15)).arg(scaled(12)).arg(scaled(10))
+        .arg(scaled(kDoneButtonHeight) / 2).arg(scaled(23)).arg(scaled(7)).arg(scaled(3)).arg(scaled(35))
+        .arg(ink, secondary, chrome));
+    if (m_search) {
+        const int radius = qMin(scaled(18), scaled(36) / 2);
+        m_searchIcon->setIcon(gallerySearchIcon(QColor(secondary)));
+        m_search->setStyleSheet(QStringLiteral(
+            "QLineEdit { border:%6px solid rgba(%5,44); border-radius:%1px; "
+            "padding:0 %2px; color:%4; background:rgba(235,249,255,36); font-size:%3px; }"
+            "QLineEdit:focus { border-color:#318cda; background:rgba(185,229,245,64); }")
+            .arg(radius).arg(scaled(8)).arg(scaled(15)).arg(ink, chrome)
+            .arg(qMax(2, scaled(3))));
+        QPalette palette = m_search->palette();
+        palette.setColor(QPalette::PlaceholderText, QColor(secondary));
+        m_search->setPalette(palette);
+    }
+    update();
 }
 
 void WidgetLibraryDialog::resetRecommendations()
 {
-    // 稳定的大小组合形成紧凑画廊，避免每次打开都跳换布局。
-    m_recommendedTiles = {7, 0, 5, 9, 12, 4};
+    // 六列宽的建议区：大卡居中，左侧预留一张横向卡片。
+    m_recommendedTiles = {7, 14, 5, 0, 12, 4, 9, 3};
 }
 
 void WidgetLibraryDialog::selectCategory(int category)
@@ -812,26 +1040,32 @@ void WidgetLibraryDialog::applyTileFilter()
     if (!m_tileLayout)
         return;
     const QString query = m_search ? m_search->text().trimmed().toLower() : QString();
-    while (QLayoutItem* item = m_tileLayout->takeAt(0))
-        delete item;
-    for (QLabel* title : std::as_const(m_categoryTitles))
-        title->hide();
     const int columns = tileColumnCount();
-    m_tileColumns = columns;
     QList<QFrame*> visible;
-    for (int i = 0; i < m_tiles.size(); ++i) {
-        QFrame* tile = m_tiles.at(i);
-        const int category = tile->property("tileCategory").toInt();
-        const bool categoryMatch = m_selectedCategory < 0 || category == m_selectedCategory;
-        const bool queryMatch = query.isEmpty()
-            || tile->property("tileSearch").toString().contains(query);
-        tile->setVisible(categoryMatch && queryMatch);
-        if (categoryMatch && queryMatch)
-            visible.append(tile);
+    for (QFrame* tile : std::as_const(m_tiles)) {
+        const bool matches = (m_selectedCategory < 0 || tile->property("tileCategory").toInt() == m_selectedCategory)
+            && (query.isEmpty() || tile->property("tileSearch").toString().contains(query));
+        if (matches) visible.append(tile);
+    }
+    if (m_filteredTiles == visible && m_filterColumns == columns
+        && m_filterCategory == m_selectedCategory && m_filterEmptyQuery == query.isEmpty()
+        && m_filterRecommendations == m_recommendedTiles) return;
+    m_filteredTiles = visible;
+    m_filterColumns = m_tileColumns = columns;
+    m_filterCategory = m_selectedCategory;
+    m_filterEmptyQuery = query.isEmpty();
+    m_filterRecommendations = m_recommendedTiles;
+    QWidget* host = m_tileLayout->parentWidget();
+    if (host) host->setUpdatesEnabled(false);
+    while (QLayoutItem* item = m_tileLayout->takeAt(0)) delete item;
+    for (QLabel* title : std::as_const(m_categoryTitles)) title->hide();
+    for (QFrame* tile : std::as_const(m_tiles)) {
+        const bool show = visible.contains(tile);
+        if (tile->isHidden() == show) tile->setVisible(show);
     }
     // 每个分区按真实网格跨度填空，正方形、横向与大卡片共用同一间距。
     int nextRow = 0;
-    const auto placeTiles = [&](const QList<QFrame*>& group) {
+    const auto placeTiles = [&](const QList<QFrame*>& group, int groupColumns) {
         QSet<QPair<int, int>> occupied;
         int rows = 0;
         for (QFrame* tile : group) {
@@ -841,7 +1075,7 @@ void WidgetLibraryDialog::applyTileFilter()
             const int h = WidgetGeometry::gridRowSpan(kind, variant);
             bool placed = false;
             for (int row = 0; !placed; ++row) {
-                for (int col = 0; col + w <= columns; ++col) {
+                for (int col = 0; col + w <= groupColumns; ++col) {
                     bool free = true;
                     for (int y = 0; y < h; ++y)
                         for (int x = 0; x < w; ++x)
@@ -864,7 +1098,7 @@ void WidgetLibraryDialog::applyTileFilter()
         for (int index : std::as_const(m_recommendedTiles))
             if (index >= 0 && index < m_tiles.size())
                 recommended.append(m_tiles.at(index));
-        placeTiles(recommended);
+        placeTiles(recommended, qMin(columns, kRecommendedColumnCount));
         for (int category = 1; category <= m_categoryTitles.size(); ++category) {
             QList<QFrame*> group;
             for (QFrame* tile : visible)
@@ -875,14 +1109,15 @@ void WidgetLibraryDialog::applyTileFilter()
             title->setFixedHeight(scaled(42));
             title->show();
             m_tileLayout->addWidget(title, nextRow++, 0, 1, columns);
-            placeTiles(group);
+            placeTiles(group, columns);
         }
     } else {
-        placeTiles(visible);
+        placeTiles(visible, columns);
     }
     if (m_sectionTitle && m_selectedCategory < 0)
         m_sectionTitle->setText(query.isEmpty() ? QStringLiteral("建议") : QStringLiteral("搜索结果"));
     m_tileLayout->setAlignment(Qt::AlignLeft | Qt::AlignTop);
+    if (host) host->setUpdatesEnabled(true);
 }
 
 void WidgetLibraryDialog::mousePressEvent(QMouseEvent* event)
@@ -908,9 +1143,24 @@ bool WidgetLibraryDialog::event(QEvent* event)
         closeGallery();
         return true;
     }
-    // 图库失去激活时立即关闭，避免临时置顶面板滞留在屏幕上。
+    // Activation events can outlive a foreground change or an explicit reopen.
+    // Owned menus/dialogs must not dismiss the gallery that contains their actions.
     if (event->type() == QEvent::WindowDeactivate && !m_closing) {
-        closeGallery();
+        const quint64 presentation = m_presentationGeneration;
+        QTimer::singleShot(0, this, [this, presentation] {
+            if (presentation != m_presentationGeneration || !isVisible() || m_closing)
+                return;
+            const auto belongsHere = [this](QWidget *candidate) {
+                for (; candidate; candidate = candidate->parentWidget())
+                    if (candidate == this)
+                        return true;
+                return false;
+            };
+            const bool activeHere = belongsHere(QApplication::activeWindow()) ||
+                              belongsHere(QApplication::activePopupWidget());
+            if (!activeHere)
+                closeGallery();
+        });
         return true;
     }
     return LiquidGlassWidget::event(event);
@@ -918,19 +1168,24 @@ bool WidgetLibraryDialog::event(QEvent* event)
 
 void WidgetLibraryDialog::prepareBackdrop()
 {
+    GalleryOpeningTiming timing("prepare");
     updateScreenLayout();
+    timing.stage("layout");
     m_initialBackdropPending = true;
     if (!m_desktopPrepared) {
         QSet<WId> preserved;
         // 保留桌面卡片及本应用面板，其他应用在整个添加会话内保持隐藏。
         for (QWidget* widget : QApplication::topLevelWidgets())
-            if (dynamic_cast<LiquidGlassWidget*>(widget))
-                preserved.insert(widget->winId());
+            if (dynamic_cast<LiquidGlassWidget*>(widget) && widget->isVisible())
+                if (const WId id = widget->internalWinId()) preserved.insert(id);
+        timing.stage("preserved-handles");
         m_hiddenApplicationWindows = NativeWindows::hideApplicationWindows(preserved);
         m_desktopPrepared = true;
     }
+    timing.stage("native-hide");
     selectCategory(0);
     preparePanelOpening();
+    timing.stage("category-layer");
     QScreen* screen = QGuiApplication::screenAt(QCursor::pos());
     if (!screen)
         screen = QGuiApplication::primaryScreen();
@@ -944,22 +1199,20 @@ void WidgetLibraryDialog::prepareBackdrop()
     const int targetX = area.left() + (area.width() - targetWidth) / 2;
     const int targetY = area.bottom() - targetHeight - 8;
     m_backdropRect = QRect(targetX, targetY, targetWidth, targetHeight);
-    // 预先捕获覆盖整个动画路径的背景条带，滑动期间只裁剪内存画布。
     m_backdropCaptureRect = QRect(targetX, targetY, targetWidth,
-                                  qMax(1, area.bottom() - targetY + 1));
+        qMax(1, area.bottom() - targetY + 1));
     setGeometry(m_backdropRect);
+    timing.stage("geometry");
 
-    // 图库隐藏时捕获完整合成桌面；若原生窗口已显示，则只排除图库自身。
-    QImage backdrop = captureDesktopComposite(screen, m_backdropCaptureRect, this, renderScale());
-    if (!backdrop.isNull()) {
-        m_backdropCanvas = std::move(backdrop);
-        m_lastBackdropGeometry = QRect();
-        updateBackdropFrame();
-    }
-
-    // 首次映射窗口时先放在工作区之外，避免动画开始前闪现完整面板。
-    setGeometry(QRect(targetX, area.bottom() + 2,
-                      targetWidth, targetHeight));
+    // Reuse wallpaper immediately; do not block opening on screen capture.
+    m_backdropCanvas = desktopWallpaper(m_backdropCaptureRect,
+        screen->devicePixelRatio() * qMin(1.0f, renderScale()));
+    timing.stage("wallpaper");
+    m_lastBackdropGeometry = {};
+    updateBackdropFrame();
+    // Start below the screen so mapping cannot flash the final panel.
+    setGeometry(targetX, area.bottom() + 2, targetWidth, targetHeight);
+    timing.stage("complete");
 }
 
 void WidgetLibraryDialog::resizeEvent(QResizeEvent* event)
@@ -967,10 +1220,9 @@ void WidgetLibraryDialog::resizeEvent(QResizeEvent* event)
     LiquidGlassWidget::resizeEvent(event);
     if (!m_tileLayout || !m_sidebar)
         return;
-    const bool compact = width() < scaled(650);
-    m_sidebar->setVisible(!compact);
-    const int sidebarWidth = compact ? 0 : qMin(scaled(270), width() / 4);
-    if (!compact)
+    const int sidebarWidth = gallerySidebarWidth(width(), scaled(340), scaled(650));
+    m_sidebar->setVisible(sidebarWidth > 0);
+    if (sidebarWidth > 0)
         m_sidebar->setFixedWidth(sidebarWidth);
     const int columns = tileColumnCount();
     if (columns == m_tileColumns)
@@ -1054,15 +1306,15 @@ void WidgetLibraryDialog::refreshBackdrop()
 {
     if ((!liveBackdropEnabled() && !m_initialBackdropPending) || desktopDragActive() || !isVisible() || m_backdropCaptureRect.isNull()
         || m_liveCapturesInFlight >= 2
-        || (m_slideAnimation && m_slideAnimation->state() == QAbstractAnimation::Running))
+        || m_renderTimer.isActive())
         return;
-    // 动画结束后仅采样可见面板，下一次动画之前再重建路径条带。
+    // 仅捕获当前面板区域；同时最多两个请求，避免堆积过时帧。
     const QRect area = geometry();
     const quint64 generation = m_backdropGeneration;
     ++m_liveCapturesInFlight;
     requestDesktopComposite(area, [this, generation](QImage image) {
         m_liveCapturesInFlight = qMax(0, m_liveCapturesInFlight - 1);
-        if (!isVisible() || desktopDragActive() || generation != m_backdropGeneration)
+        if (!isVisible() || desktopDragActive() || m_renderTimer.isActive() || generation != m_backdropGeneration)
             return;
         if (!image.isNull()) {
             m_initialBackdropPending = false;
@@ -1080,18 +1332,27 @@ void WidgetLibraryDialog::refreshBackdrop()
             m_unchangedBackdropSamples = qMin(512, m_unchangedBackdropSamples + 1);
         }
         // 变化背景维持显示器节奏，静止时仅每百毫秒探测一次。
-        m_liveBackdropTimer.setInterval(m_unchangedBackdropSamples >= qMax(3, 350 / qMax(1, activeDisplayInterval() / 2))
-            ? qMax(100, activeDisplayInterval()) : qMax(1, activeDisplayInterval() / 2));
+        const int pollInterval = qMax(1, activeDisplayInterval() / 2);
+        const int interval = m_unchangedBackdropSamples >= qMax(3, 350 / pollInterval)
+            ? qMax(100, activeDisplayInterval()) : pollInterval;
+        if (m_liveBackdropTimer.interval() != interval)
+            m_liveBackdropTimer.setInterval(interval);
     });
 }
 
 void WidgetLibraryDialog::hideEvent(QHideEvent* event)
 {
+    ++m_presentationGeneration;
+    stopGalleryAnimation();
+    m_customRefreshTimer.stop();
+    m_closing = false;
+    if (m_transitionFrame) { delete m_transitionFrame; m_transitionFrame = nullptr; }
+    setAttribute(Qt::WA_TransparentForMouseEvents, false);
+    setUpdatesEnabled(true);
+    setRenderingSuspended(false);
     ++m_backdropGeneration;
     m_renderTimer.stop();
     m_liveBackdropTimer.stop();
-    if (m_slideAnimation)
-        m_slideAnimation->stop();
     LiquidGlassWidget::hideEvent(event);
     NativeWindows::restoreApplicationWindows(m_hiddenApplicationWindows);
     m_hiddenApplicationWindows.clear();
@@ -1099,85 +1360,37 @@ void WidgetLibraryDialog::hideEvent(QHideEvent* event)
     m_initialBackdropPending = false;
 }
 
-void WidgetLibraryDialog::showEvent(QShowEvent* event)
-{
+void WidgetLibraryDialog::showEvent(QShowEvent *event) {
+    ++m_presentationGeneration;
+    GalleryOpeningTiming timing("show");
     reloadCustomWidgets();
+    timing.stage("catalog");
     if (!m_desktopPrepared)
         prepareBackdrop();
     LiquidGlassWidget::showEvent(event);
+    timing.stage("base");
+    m_search->setFocus(Qt::OtherFocusReason);
     m_closing = false;
     m_unchangedBackdropSamples = 0;
     ++m_backdropGeneration;
-    // 属性动画已调度几何更新，无需额外定时器重复裁剪和上传纹理。
     m_renderTimer.stop();
-    // 滑动期间复用预备画布，避免同步桌面捕获导致动画停顿。
-    m_liveBackdropTimer.stop();
-    // 图库是交互工具窗口，需要位于桌面卡片上方。
     raise();
-    QScreen* screen = QGuiApplication::screenAt(QCursor::pos());
-    if (!screen)
-        screen = QGuiApplication::primaryScreen();
-    if (!screen)
-        return;
-
-    const QRect area = screen->availableGeometry();
-    const int targetWidth = qMax(1, qMin(width(), area.width() - 32));
-    const int targetHeight = qMax(1, qMin(height(), area.height() - 32));
-    if (size() != QSize(targetWidth, targetHeight))
-        resize(targetWidth, targetHeight);
-
-    const int targetX = area.left() + (area.width() - width()) / 2;
-    const int targetY = area.bottom() - height() - 8;
-    const QRect endRect(targetX, targetY, width(), height());
-    const QRect startRect(targetX, area.bottom() + 2, width(), height());
-
-    if (!m_slideAnimation) {
-        m_slideAnimation = new QPropertyAnimation(this, "geometry", this);
-        connect(m_slideAnimation, &QPropertyAnimation::finished, this, [this]() {
-            if (m_closing) {
-                m_closing = false;
-                m_renderTimer.stop();
-                m_liveBackdropTimer.stop();
-                hide();
-            } else {
-                // 动画结束即停止动画定时器，实时捕获仅在像素变化时请求重绘。
-                m_renderTimer.stop();
-                if (liveBackdropEnabled()) {
-                    m_liveBackdropTimer.setTimerType(Qt::PreciseTimer);
-                    // 在呈现边界之间轮询，降低定时器延迟造成的丢帧；未变化帧不会重复上传。
-                    m_liveBackdropTimer.setInterval(activeDisplayInterval());
-                    m_liveBackdropTimer.start();
-                    refreshBackdrop();
-                } else {
-                    m_liveBackdropTimer.stop();
-                    // 异步隐藏应用完成后补采一次，静态模式也不能保留打开前的窗口影像。
-                    refreshBackdrop();
-                }
-            }
-        });
-        connect(m_slideAnimation, &QPropertyAnimation::valueChanged,
-                this, [this](const QVariant&) {
-            // 几何变化后立即裁剪并调度下一帧，减少一个呈现周期的延迟。
-            if (isVisible()) {
-                updateBackdropFrame();
-                update();
-            }
-        });
-    }
-    m_slideAnimation->stop();
-    m_slideAnimation->setDuration(290);
-    m_slideAnimation->setEasingCurve(QEasingCurve::OutCubic);
-    m_slideAnimation->setStartValue(startRect);
-    m_slideAnimation->setEndValue(endRect);
-    setGeometry(startRect);
-    m_slideAnimation->start();
+    animateGallery(false);
+    timing.stage("complete");
 }
 
 void WidgetLibraryDialog::paintOverlay(QPainter& painter)
 {
     painter.save();
     painter.setRenderHint(QPainter::Antialiasing, true);
-    // 内容分区只绘制分隔线，材质与边缘反光统一由玻璃渲染器提供。
+    QPainterPath outline;
+    const qreal stroke = 1.0 / devicePixelRatioF();
+    const qreal innerRadius = qMax(0.0, glassRadius() - stroke);
+    outline.addRoundedRect(QRectF(rect()).adjusted(stroke, stroke, -stroke, -stroke),
+                           innerRadius, innerRadius);
+    painter.setClipPath(outline, Qt::IntersectClip);
+    const bool dark = darkModeEnabled();
+    const QColor divider = dark ? QColor(227, 241, 240, 36) : QColor(28, 51, 51, 37);
     const auto panelArea = [&](QWidget* panel) {
         if (!panel || !panel->isVisible()) return QRectF();
         return QRectF(panel->mapTo(this, QPoint()), panel->size());
@@ -1185,61 +1398,216 @@ void WidgetLibraryDialog::paintOverlay(QPainter& painter)
     const QRectF sidebar = panelArea(m_sidebar);
     const QRectF footer = panelArea(m_footer);
     if (!sidebar.isEmpty()) {
-        painter.setPen(QColor(255, 255, 255, 74));
+        painter.setPen(divider);
         painter.drawLine(sidebar.topRight(), sidebar.bottomRight());
     }
     if (!footer.isEmpty()) {
-        painter.setPen(QColor(255, 255, 255, 76));
+        if (materialStyle() == LiquidGlassStyle::Style::LiquidGlass) {
+            QLinearGradient veil(footer.topLeft(), footer.bottomLeft());
+            const float transparency = liquidGlassTransparency();
+            // 透明端加强底栏的反射，磨砂端保留暗色底板原有的明度。
+            if (dark) {
+                veil.setColorAt(0, QColor(126, 140, 125, qRound(104 * transparency)));
+                veil.setColorAt(1, QColor(126, 140, 125, qRound(40 * transparency)));
+            } else {
+                const int alpha = qRound(32 * transparency);
+                veil.setColorAt(0, QColor(246, 250, 248, 120 + alpha));
+                veil.setColorAt(1, QColor(246, 250, 248, 112 + alpha));
+            }
+            painter.fillRect(footer, veil);
+        }
+        painter.setPen(divider);
         painter.drawLine(footer.topLeft(), footer.topRight());
+    }
+    // Inset reflection and edge occlusion give the panel depth without painting
+    // shadows into empty preview-grid cells.
+    painter.setClipping(false);
+    QLinearGradient rim(0, 0, 0, height());
+    rim.setColorAt(0, QColor(255, 255, 255, dark ? 128 : 205));
+    rim.setColorAt(.34, QColor(255, 255, 255, 20));
+    rim.setColorAt(1, QColor(4, 20, 24, dark ? 125 : 70));
+    painter.setBrush(Qt::NoBrush);
+    painter.setPen(QPen(QBrush(rim), 1.4 / devicePixelRatioF()));
+    painter.drawRoundedRect(QRectF(rect()).adjusted(1.5, 1.5, -1.5, -1.5),
+        glassRadius() - 1.5, glassRadius() - 1.5);
+    for (int layer = 0; layer < 5; ++layer) {
+        painter.setPen(QPen(QColor(0, 12, 16, 12 - layer * 2), 1.0));
+        const qreal inset = layer + 2.5;
+        painter.drawRoundedRect(QRectF(rect()).adjusted(inset, inset + 1, -inset, -inset),
+            glassRadius() - inset, glassRadius() - inset);
     }
     painter.restore();
 }
 
-void WidgetLibraryDialog::closeGallery()
-{
-    if (m_slideAnimation)
-        m_slideAnimation->stop();
-    if (!isVisible())
-        return;
-
-    QScreen* screen = QGuiApplication::screenAt(geometry().center());
-    if (!screen)
-        screen = QGuiApplication::primaryScreen();
-    if (!screen) {
-        m_renderTimer.stop();
-        m_liveBackdropTimer.stop();
-        hide();
-        return;
-    }
-
-    const QRect area = screen->availableGeometry();
-    const QRect current = geometry();
-    const QRect endRect(current.x(), area.bottom() + 2,
-                        current.width(), current.height());
-    if (!m_slideAnimation) {
-        m_renderTimer.stop();
-        m_liveBackdropTimer.stop();
-        hide();
-        return;
-    }
-
-    m_closing = true;
-    // 关闭动画也由属性变化回调裁剪，无需重复定时器。
-    m_renderTimer.stop();
-    // 滑动期间复用预备画布，避免同步桌面捕获导致动画停顿。
-    m_liveBackdropTimer.stop();
-    m_slideAnimation->setStartValue(current);
-    m_slideAnimation->setEndValue(endRect);
-    m_slideAnimation->start();
+void WidgetLibraryDialog::closeGallery() {
+    if (isVisible() && !m_closing)
+        animateGallery(true);
 }
 
-void WidgetLibraryDialog::notifyWidgetDropped(int kind, const QPoint& globalPos)
-{
+void WidgetLibraryDialog::stopGalleryAnimation() {
+    ++m_transitionGeneration;
+    m_renderTimer.stop();
+    disconnect(m_transitionRestoreConnection);
+    m_transitionRestoreConnection = {};
+    if (m_slideAnimation) {
+        m_slideAnimation->stop();
+        m_slideAnimation->setTargetObject(nullptr);
+    }
+}
+
+void WidgetLibraryDialog::showGallery() {
+    ++m_presentationGeneration;
+    updateScreenLayout();
+    reloadCustomWidgets();
+    if (!isVisible()) {
+        prepareBackdrop();
+        show();
+    } else if (m_closing) {
+        animateGallery(false);
+    }
+    raise();
+    activateWindow();
+}
+
+void WidgetLibraryDialog::finishGalleryAnimation() {
+    m_renderTimer.stop();
+    if (m_closing) {
+        if (m_transitionFrame)
+            m_transitionFrame->hide();
+        hide();
+        return;
+    }
+    if (m_customReloadPending)
+        reloadCustomWidgets();
+    if (m_transitionFrame) {
+        m_transitionFrame->setGeometry(m_backdropRect);
+        m_transitionFrame->setWindowOpacity(1);
+    }
+    setUpdatesEnabled(true);
+    setRenderingSuspended(false);
+    setAttribute(Qt::WA_TransparentForMouseEvents, false);
+    setWindowOpacity(1);
+    // Keep the cover until the restored source is painted, including interrupted layouts.
+    update();
+    const QPointer<QWidget> completedFrame = m_transitionFrame;
+    const quint64 generation = m_transitionGeneration;
+    disconnect(m_transitionRestoreConnection);
+    m_transitionRestoreConnection = connect(
+        this, &QtGlassFlowScene::frameRendered, this,
+        [this, completedFrame, generation] {
+            if (generation != m_transitionGeneration)
+                return;
+            QTimer::singleShot(activeDisplayInterval(), this, [this, completedFrame, generation] {
+                if (generation != m_transitionGeneration || m_closing || !isVisible() ||
+                    m_transitionFrame != completedFrame)
+                    return;
+                if (m_transitionFrame) {
+                    delete m_transitionFrame;
+                    m_transitionFrame = nullptr;
+                }
+                if (liveBackdropEnabled())
+                    m_liveBackdropTimer.start(activeDisplayInterval());
+                refreshBackdrop();
+            });
+        },
+        Qt::SingleShotConnection);
+}
+
+void WidgetLibraryDialog::animateGallery(bool closing) {
+    GalleryOpeningTiming timing(closing ? "close-animation" : "open-animation");
+    const bool reversing = bool(m_transitionFrame);
+    const QRect currentFrameGeometry = reversing ? m_transitionFrame->geometry() : QRect();
+    stopGalleryAnimation();
+    m_liveBackdropTimer.stop();
+    ++m_backdropGeneration; // Discard readbacks submitted before this transition.
+    m_closing = closing;
+    const QRect lowered = m_backdropRect.translated(0, m_backdropRect.height());
+    const QRect destination = closing ? lowered : m_backdropRect;
+    const QRect start = reversing ? currentFrameGeometry : (closing ? m_backdropRect : lowered);
+    const int duration = start == destination ? 0
+        : SettingsAppearance::motion(this, qCeil(gallerySpringSettlingSeconds() * 1000));
+    if (!duration) {
+        setGeometry(m_backdropRect);
+        setWindowOpacity(1);
+        if (closing)
+            hide();
+        else
+            finishGalleryAnimation();
+        return;
+    }
+    // Resolve one complete frame at the final geometry. Only this fixed raster
+    // window travels: no per-tick GL blur, text paint, crop or texture upload.
+    if (!m_transitionFrame) {
+        setWindowOpacity(closing ? windowOpacity() : 0);
+        setGeometry(m_backdropRect);
+        updateBackdropFrame();
+        timing.stage("geometry");
+        const QPixmap snapshot = grab();
+        timing.stage("snapshot");
+        if (snapshot.isNull()) {
+            finishGalleryAnimation();
+            return;
+        }
+        auto *frame = new GalleryTransitionFrame(snapshot, this);
+        frame->setGeometry(start);
+        m_transitionFrame = frame;
+        frame->show();
+        frame->repaint();
+        timing.stage("raster-window");
+        // The raster freezes itself after its first exposed paint uploads the pixels.
+        frame->raise();
+    }
+    setUpdatesEnabled(false);
+    setWindowOpacity(0);
+    setAttribute(Qt::WA_TransparentForMouseEvents, true);
+    setRenderingSuspended(true);
+    m_transitionSourceFrames = frameRevision();
+    if (!m_slideAnimation)
+        m_slideAnimation = new QPropertyAnimation(nullptr, "geometry", this);
+    // The target stays detached while configuring a reversal from its displayed position.
+    m_slideAnimation->setDuration(duration);
+    QEasingCurve spring;
+    spring.setCustomType(gallerySpringProgress);
+    m_slideAnimation->setEasingCurve(spring);
+    m_slideAnimation->setStartValue(start);
+    m_slideAnimation->setEndValue(destination);
+    m_slideAnimation->setCurrentTime(0);
+    m_slideAnimation->setTargetObject(m_transitionFrame);
+    m_slideAnimation->start();
+    // The Qt animation driver ticks at ~16 ms. Half-refresh sampling avoids
+    // missing a compositor latch on 60 Hz and scales with faster displays.
+    // Only native geometry changes; the raster contents stay untouched.
+    m_slideAnimation->pause();
+    m_renderTimer.disconnect(this);
+    m_renderTimer.setTimerType(Qt::PreciseTimer);
+    m_renderTimer.setInterval(qMax(1, activeDisplayInterval() / 2));
+    auto clock = std::make_shared<QElapsedTimer>();
+    clock->start();
+    connect(&m_renderTimer, &QTimer::timeout, this, [this, clock, duration, destination] {
+        const int time = int(clock->elapsed());
+        if (!m_transitionFrame) {
+            m_renderTimer.stop();
+            return;
+        }
+        if (time >= duration || SettingsAppearance::motionSpeed(this) == 0) {
+            m_renderTimer.stop();
+            m_slideAnimation->stop();
+            m_transitionFrame->setGeometry(destination);
+            finishGalleryAnimation();
+            return;
+        }
+        m_slideAnimation->setCurrentTime(time);
+    });
+    m_renderTimer.start();
+    timing.stage("started");
+}
+
+void WidgetLibraryDialog::notifyWidgetDropped(int kind, const QPoint &globalPos) {
     emit widgetDropped(kind, globalPos);
 }
 
-void WidgetLibraryDialog::notifyCustomWidgetDropped(const QString& definitionId, const QPoint& globalPos)
-{
+void WidgetLibraryDialog::notifyCustomWidgetDropped(const QString &definitionId,
+                                                    const QPoint &globalPos) {
     emit customWidgetDropped(definitionId, globalPos);
 }
 

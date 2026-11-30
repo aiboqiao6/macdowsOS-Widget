@@ -2,8 +2,10 @@
 
 #include "settingsappearance.h"
 #include "settingsbackdrop.h"
+#include "../rendering/qtglassflowscene.h"
 
 #include <QComboBox>
+#include <QElapsedTimer>
 #include <QCoreApplication>
 #include <QKeyEvent>
 #include <QLinearGradient>
@@ -16,25 +18,57 @@
 #include <QWidget>
 #include <cmath>
 
-// A select popup that behaves like the reference recording: it pops out of the
-// selector corner on a spring (one overshoot, then settle), the surface is glass -
-// a blurred copy of whatever sits behind it plus a sheen and a hairline rim - and
-// it collapses elastically on the way out. Rows come from the combo's own model,
-// so the combo keeps its value, signals and keyboard focus; this widget only
-// presents the list and receives the pick.
 namespace SettingsAppearance {
+class SelectorGlassSurface final : public QtGlassFlowScene
+{
+public:
+    explicit SelectorGlassSurface(QWidget* parent) : QtGlassFlowScene(parent)
+    {
+        setObjectName(QStringLiteral("settingsSelectorGlass"));
+        setWindowFlags(Qt::Tool | Qt::WindowDoesNotAcceptFocus);
+        setAttribute(Qt::WA_DontShowOnScreen);
+        setAttribute(Qt::WA_ShowWithoutActivating);
+        setLiquidGlassSurface(LiquidGlassStyle::Surface::ContextMenu);
+        setWallpaperTintEnabled(false);
+        m_object = addGlassObject({}, QSizeF(1, 1));
+    }
+
+    QImage renderPanel(const QSize& logicalSize, float radius, bool dark, const QImage& backdrop)
+    {
+        resize(logicalSize);
+        setGlassObjectGeometry(m_object, {}, logicalSize);
+        setGlassObjectCornerRadius(m_object, radius);
+        reloadMaterialFromSettings(dark, true);
+        setBackgroundImage(backdrop);
+        // Showing the offscreen tool delivers pending resize events so Qt
+        // allocates the framebuffer at the panel size and screen scale.
+        move(parentWidget()->mapToGlobal(QPoint()));
+        show();
+        const QImage frame = grabFramebuffer();
+        hide();
+        if (frame.isNull() || frame.pixelColor(frame.width() / 2, frame.height() / 2).alpha() == 0)
+            return {};
+        return frame;
+    }
+
+private:
+    int m_object = -1;
+};
+
+// The combo owns the model and keyboard focus. The panel animates the glass
+// snapshot and its rows together from the point that opened the selector.
 class SelectorPopup final : public QWidget
 {
 public:
-    SelectorPopup(QWidget* theme, QComboBox* combo)
-        : QWidget(theme), m_theme(theme), m_combo(combo)
+    SelectorPopup(QWidget* theme, QComboBox* combo, SelectorGlassSurface* glassSurface)
+        : QWidget(theme), m_theme(theme), m_combo(combo), m_glassSurface(glassSurface)
     {
         setObjectName(QStringLiteral("settingsSelectorPopup"));
         setFocusPolicy(Qt::NoFocus);   // the combo keeps the keyboard
         setMouseTracking(true);
         hide();
         m_timer.setTimerType(Qt::PreciseTimer);
-        m_timer.setInterval(8);
+        m_timer.setInterval(qRound(ShellAppearance::number("motion.popupTickMs")));
         connect(&m_timer, &QTimer::timeout, this, [this] { tick(); });
     }
 
@@ -46,6 +80,7 @@ public:
     void refresh()
     {
         if (!m_open) return;
+        m_glass = {};
         buildImage();
         update();
     }
@@ -76,12 +111,11 @@ public:
         show();
         // A spring with initial velocity: the panel is half way in 40 ms and
         // rebounds slightly instead of easing in from rest.
-        m_progress = 0;
-        m_velocity = Motion::popupInitialVelocity;
+        m_progress = motionSpeed(m_theme) > 0 ? 0 : 1;
+        m_velocity = motionSpeed(m_theme) > 0 ? Motion::popupInitialVelocity() : 0;
+        m_clock.start();
         m_timer.start();
-        // Install the dismissal filter after this click has been delivered, or it
-        // would see the very press that opened the popup and close it again.
-        QTimer::singleShot(0, this, [this] { if (m_open) installApplicationFilter(); });
+        installApplicationFilter();
         if (m_theme) m_theme->setProperty("settingsPopupOpen", true);
         update();
     }
@@ -90,35 +124,50 @@ public:
     {
         if (!m_open) return;
         m_open = false;
+        if (motionSpeed(m_theme) <= 0) {
+            m_progress = 0; m_timer.stop(); hide(); releaseApplicationFilter();
+            m_panelImage = {}; m_theme->setProperty("settingsPopupOpen", false);
+            return;
+        }
         // Keep whatever momentum is on screen; the stiffer out-spring takes over.
+        m_clock.start();
         m_timer.start();
     }
 
     // Per-frame spring integration; `m_open` picks the stiffer dismissal setup.
     void tick()
     {
-        const qreal dt = 0.008;
+        const qreal speed = motionSpeed(m_theme);
+        const qreal minDelta = ShellAppearance::number("motion.popupMinimumDeltaMs");
+        const qreal maxDelta = ShellAppearance::number("motion.popupMaximumDeltaMs");
+        qreal remaining = (speed > 0
+            ? qBound<qreal>(minDelta, m_clock.restart() / speed, maxDelta) : maxDelta) / 1000.0;
         const qreal target = m_open ? 1.0 : 0.0;
-        const qreal stiffness = m_open ? Motion::popupStiffnessIn : Motion::popupStiffnessOut;
+        const qreal stiffness = m_open ? Motion::popupStiffnessIn() : Motion::popupStiffnessOut();
         // After the crest the spring switches to critical damping, so the panel
         // eases back onto its final size instead of swinging under it again. The
         // result is exactly one rebound, which is what the device recording shows.
         const bool returning = m_open && m_progress > 1.0 && m_velocity <= 0;
-        const qreal damping = !m_open ? Motion::popupDampingOut
-            : returning ? 2.0 * std::sqrt(stiffness) : Motion::popupDampingIn;
+        const qreal damping = !m_open ? Motion::popupDampingOut()
+            : returning ? 2.0 * std::sqrt(stiffness) : Motion::popupDampingIn();
         const qreal before = m_progress;
-        m_velocity += (stiffness * (target - m_progress) - damping * m_velocity) * dt;
-        m_progress += m_velocity * dt;
+        while (remaining > 0) {
+            const qreal dt = qMin<qreal>(Motion::popupIntegrationStep(stiffness, damping), remaining);
+            m_velocity += (stiffness * (target - m_progress) - damping * m_velocity) * dt;
+            m_progress += m_velocity * dt;
+            remaining -= dt;
+        }
         update();
         if (m_open) {
             if ((before > 1.0 && m_progress <= 1.0)
-                || (qAbs(m_progress - 1) < 0.0015 && qAbs(m_velocity) < 0.04)) {
+                || (qAbs(m_progress - 1) < ShellAppearance::number("motion.popupPositionEpsilon")
+                    && qAbs(m_velocity) < ShellAppearance::number("motion.popupVelocityEpsilon"))) {
                 m_progress = 1;
                 m_velocity = 0;
                 m_timer.stop();
                 update();
             }
-        } else if (m_progress < 0.02) {
+        } else if (m_progress < ShellAppearance::number("motion.selectorCloseEpsilon")) {
             m_progress = 0;
             m_timer.stop();
             hide();
@@ -135,7 +184,7 @@ protected:
         QPainter painter(this);
         painter.setRenderHint(QPainter::Antialiasing);
         painter.setRenderHint(QPainter::SmoothPixmapTransform);
-        painter.setOpacity(qBound(qreal(0), Motion::popupOpacityBias + m_progress * Motion::popupOpacityGain, qreal(1)));
+        painter.setOpacity(qBound(qreal(0), m_progress, qreal(1)));
         // The spring is anchored on the corner that faces the selector, so the panel
         // grows out of the chevron instead of out of its own middle.
         const QPointF anchor = tipPoint();
@@ -260,15 +309,9 @@ private:
         return QRectF(topLeft, body.size() * scale).translated(mapToGlobal(QPoint(0, 0)));
     }
 
-    QPainterPath outlinePath() const
-    {
-        const qreal radius = qMax(qreal(12), em(m_theme) * 1.1);   // iOS menu corner
-        QPainterPath path;
-        path.addRoundedRect(bodyRect(), radius, radius);
-        return path;
-    }
+    qreal cornerRadius() const { return qMax(qreal(12), em(m_theme) * 1.1); }
 
-    qreal popupScale() const { return Motion::popupScaleFrom + (1 - Motion::popupScaleFrom) * m_progress; }
+    qreal popupScale() const { return Motion::popupScaleFrom() + (1 - Motion::popupScaleFrom()) * m_progress; }
 
     int rowAt(const QPoint& position) const
     {
@@ -331,9 +374,7 @@ private:
         const qreal dpr = m_theme->devicePixelRatioF();
         const bool dark = m_theme->property("settingsDark").toBool();
         const QRectF body = bodyRect();
-        const QRectF unionRect(kShadow, kShadow, m_panelWidth, m_panelHeight);
-        const QSize pixelSize(qCeil(unionRect.width() * dpr), qCeil(unionRect.height() * dpr));
-        if (m_glass.isNull() || m_glassDark != dark) {
+        if (m_glass.isNull()) {
             // Hide ourselves for the capture: the grab renders child widgets too, so
             // a visible popup would end up in its own frosted backdrop.
             const bool wasVisible = isVisible();
@@ -341,22 +382,16 @@ private:
             QImage behind = m_theme->grab(QRect(m_panelLeft, m_panelTop,
                 m_panelWidth, m_panelHeight)).toImage();
             if (behind.isNull()) {
-                behind = QImage(pixelSize, QImage::Format_RGB32);
+                behind = QImage(1, 1, QImage::Format_RGB32);
                 behind.fill(color(m_theme, "canvas"));
             }
-            behind.setDevicePixelRatio(1);
-            behind = behind.scaled(pixelSize, Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
-            m_glass = SettingsBackdrop::blurred(behind,
-                qMax(1, qRound(px(m_theme, "sidebarBlurRadius") * dpr * 1.8)));
-            m_glassDark = dark;
+            m_glass = m_glassSurface->renderPanel(body.size().toSize(), float(cornerRadius()), dark, behind);
             if (wasVisible) show();
         }
-        const QImage& glass = m_glass;
 
         // The pixmap carries the device ratio, so its logical size is exactly the
         // widget size and painting below stays in logical units.
-        QPixmap panel(QSize(qCeil(unionRect.width()) + kShadow * 2,
-            qCeil(unionRect.height()) + kShadow * 2) * dpr);
+        QPixmap panel(size() * dpr);
         panel.setDevicePixelRatio(dpr);
         panel.fill(Qt::transparent);
         QPainter painter(&panel);
@@ -368,7 +403,9 @@ private:
         // falloff is a real radius and nothing is sheared off at the widget bounds -
         // shifting the layer while drawing left a straight cut wherever the tail
         // met the edge of the buffer.
-        const QPainterPath outline = outlinePath();
+        const qreal radius = cornerRadius();
+        QPainterPath outline;
+        outline.addRoundedRect(body, radius, radius);
         {
             const bool darkShadow = m_theme->property("settingsDark").toBool();
             const qreal unit = em(m_theme);
@@ -399,22 +436,15 @@ private:
         }
         painter.setPen(Qt::NoPen);
 
-        painter.save();
-        painter.setClipPath(outline);
-        // iOS menu material is only two things: the blurred backdrop, and one light
-        // neutral layer on top of it. No accent, no theme colour, no border - every
-        // bit of colour comes from what is behind the panel.
-        painter.drawImage(unionRect, glass);
-        QColor tint(255, 255, 255);
-        tint.setAlphaF(dark ? 0.10f : 0.62f);
-        painter.fillRect(unionRect, tint);
-        painter.restore();
+        if (m_glass.isNull())
+            painter.fillPath(outline, color(m_theme, "canvas"));
+        else
+            painter.drawImage(body, m_glass);
 
         // Rows: iPadOS puts the check mark in a leading gutter and separates rows
         // with a hairline, so nothing is tinted with the accent colour.
         const qreal inset = m_padding * 0.55;
         const qreal gutter = em(m_theme) * 1.5;   // room for the leading check mark
-        const qreal radius = qMax(qreal(12), em(m_theme) * 1.1);
         const QColor highlight = dark ? QColor(255, 255, 255, 20) : QColor(0, 0, 0, 14);
         const QColor divider = dark ? QColor(255, 255, 255, 16) : QColor(0, 0, 0, 14);
         for (int i = 0; i < m_rows; ++i) {
@@ -457,10 +487,11 @@ private:
 
     QWidget* m_theme;
     QPointer<QComboBox> m_combo;
+    SelectorGlassSurface* m_glassSurface;
     QTimer m_timer;
+    QElapsedTimer m_clock;
     QPixmap m_panelImage;
-    QImage m_glass;          // cached backdrop blur, valid per opening+theme
-    bool m_glassDark = false;
+    QImage m_glass;          // cached glass frame for this opening
     int m_panelLeft = 0;
     int m_panelTop = 0;
     int m_panelWidth = 0;

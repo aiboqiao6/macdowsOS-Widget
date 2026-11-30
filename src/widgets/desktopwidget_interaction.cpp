@@ -2,6 +2,11 @@
 #include "ui/widgetlibrarydialog.h"
 #include "ui/liquidglassmenu.h"
 #include "widgets/musiccard.h"
+#include "widgets/widgetgeometry.h"
+#include "shell/shellappearance.h"
+#include "app/appsettings.h"
+
+WidgetLibraryDialog* DesktopWidget::m_library = nullptr;
 #include <QMouseEvent>
 #include <QMoveEvent>
 #include <QContextMenuEvent>
@@ -13,37 +18,31 @@
 #include <QSystemTrayIcon>
 #include <QtMath>
 #include <utility>
+#include <functional>
+#include <QApplication>
 
 void DesktopWidget::showWidgetLibrary()
 {
-    // 所有卡片共用托盘管理者的图库，避免重复创建置顶捕获面板。
-    if (!m_ownsTray) {
-        for (DesktopWidget* widget : std::as_const(s_instances)) {
-            if (widget && widget != this && widget->m_ownsTray) {
-                widget->showWidgetLibrary();
-                return;
-            }
-        }
-    }
+    // Shared gallery belongs to the application, including an empty desktop.
     if (!m_library) {
         // 置顶工具窗口不能由桌面卡片原生拥有。
         m_library = new WidgetLibraryDialog;
-        connect(m_library, &WidgetLibraryDialog::widgetDropped, this,
+        connect(m_library, &WidgetLibraryDialog::widgetDropped, m_library,
                 [](int encoded, const QPoint& globalPos) {
                     const CardKind kind = static_cast<CardKind>(qBound(0, encoded / 100, int(CardKind::Countdown)));
                     const int variant = encoded % 100;
                     if (!addWidget(kind, globalPos, variant))
                         QToolTip::showText(globalPos, QStringLiteral("当前屏幕没有足够的空位，可缩小组件后重试"));
                 });
-        connect(m_library, &WidgetLibraryDialog::widgetDragPreview, this,
-                [this](int encoded, const QPoint& globalPos, bool visible) {
+        connect(m_library, &WidgetLibraryDialog::widgetDragPreview, m_library,
+                [](int encoded, const QPoint& globalPos, bool visible) {
                     if (visible)
                         showGridPreview(static_cast<CardKind>(qBound(0, encoded / 100, int(CardKind::Custom))),
                                         encoded % 100, globalPos);
                     else
                         hideGridPreview();
                 });
-        connect(m_library, &WidgetLibraryDialog::customWidgetDropped, this,
+        connect(m_library, &WidgetLibraryDialog::customWidgetDropped, m_library,
                 [](const QString& definitionId, const QPoint& globalPos) {
                     QString error;
                     const auto definitions = CustomWidgets::load(&error);
@@ -60,16 +59,9 @@ void DesktopWidget::showWidgetLibrary()
                 });
     }
     // 图库可能比设置窗口存活更久，每次打开时重新同步全局显示配置。
-    m_library->updateScreenLayout();
-    m_library->reloadCustomWidgets();
-    m_library->setLiveBackdropEnabled(liveBackdropEnabled());
-    m_library->setRenderScale(renderScale());
-    if (!m_library->isVisible()) {
-        m_library->prepareBackdrop();
-        m_library->show();
-    }
-    m_library->raise();
-    m_library->activateWindow();
+    m_library->setLiveBackdropEnabled(AppSettings().value("appearance/liveBackdrop", true).toBool());
+    m_library->setRenderScale(AppSettings().value("performance/renderScale", .60).toFloat());
+    m_library->showGallery();
 }
 
 void DesktopWidget::mouseDoubleClickEvent(QMouseEvent* event)
@@ -95,9 +87,7 @@ void DesktopWidget::mouseDoubleClickEvent(QMouseEvent* event)
             event->accept();
             return;
         }
-        // 主卡片双击重新排列组件，与托盘排列动作一致。
-        if (m_ownsTray)
-            arrangeGroup();
+        // Rearrangement is explicitly available from the tray.
     }
     QOpenGLWidget::mouseDoubleClickEvent(event);
 }
@@ -172,7 +162,8 @@ void DesktopWidget::mouseReleaseEvent(QMouseEvent* event)
         return;
     }
     if (m_cardKind == CardKind::Dictionary
-        && QRectF(32, height() / m_widgetScale - 52, 82, 32).contains(point))
+        && WidgetGeometry::dictionaryLayout(
+            QRectF(0, 0, width() / m_widgetScale, height() / m_widgetScale), m_cardVariant).refresh.contains(point))
         refreshDictionary();
     else if (m_cardKind == CardKind::Weather
              && QRectF(36, 27, width() / m_widgetScale - 64, 32).contains(point))
@@ -181,64 +172,76 @@ void DesktopWidget::mouseReleaseEvent(QMouseEvent* event)
 
 void DesktopWidget::contextMenuEvent(QContextMenuEvent* event)
 {
-    if (!event)
+    if (!event) return;
+    if (QApplication::activePopupWidget()) {
+        event->accept();
         return;
-
+    }
     QFont menuFont(pingFangFontFamily());
-    menuFont.setPixelSize(16);
+    menuFont.setPixelSize(qRound(ShellAppearance::number("widget.contextFont")));
     applyFontSmoothing(menuFont);
-    LiquidGlassMenu menu(menuFont, this);
-    QAction* addAction = menu.addGlassAction(QStringLiteral("添加小组件…"), LiquidGlassMenu::Icon::Add);
-    QAction* editorAction = m_cardKind == CardKind::Custom
-        ? menu.addGlassAction(QStringLiteral("编辑此组件…"), LiquidGlassMenu::Icon::Edit) : nullptr;
-    menu.addSeparator();
-    QAction* cityAction = nullptr;
-    QAction* countdownAction = nullptr;
-    if (m_cardKind == CardKind::Countdown) {
-        countdownAction = menu.addGlassAction(QStringLiteral("编辑倒数日…"), LiquidGlassMenu::Icon::Edit);
-        menu.addSeparator();
-    }
-    if (m_cardKind == CardKind::Weather) {
-        cityAction = menu.addGlassAction(QStringLiteral("搜索城市…"), LiquidGlassMenu::Icon::Search);
-        menu.addSeparator();
-    }
-    QAction* removeAction = menu.addGlassAction(QStringLiteral("删除此组件"), LiquidGlassMenu::Icon::Remove);
-    // 至少保留一个托盘管理者，避免进程运行却无法重新打开图库。
-    removeAction->setEnabled(s_instances.size() > 1);
-    QAction* selected = menu.exec(event->globalPos());
-    if (selected == addAction) {
-        showWidgetLibrary();
-    } else if (editorAction && selected == editorAction) {
-        openCustomWidgetEditor(m_custom.id);
-    } else if (cityAction && selected == cityAction) {
-        searchWeatherCity();
-    } else if (countdownAction && selected == countdownAction) {
-        editCountdown();
-    } else if (selected == removeAction && removeAction->isEnabled()) {
-        const bool wasPrimary = m_ownsTray;
-        if (m_trayIcon)
-            m_trayIcon->hide();
+    if (!s_contextMenu)
+        s_contextMenu = new LiquidGlassMenu(menuFont);
+    LiquidGlassMenu& menu = *s_contextMenu;
+    menu.setHostWidget(this);
+    menu.setFont(menuFont);
+    menu.clear();
 
-        // 保存前先从占位集合移除，避免已删除卡片残留配置或阻挡放置。
-        s_instances.removeAll(this);
-        if (wasPrimary && !s_instances.isEmpty()) {
-            DesktopWidget* successor = s_instances.first();
-            successor->m_ownsTray = true;
-            successor->setupTrayIcon();
-        }
-        for (DesktopWidget* widget : s_instances) {
-            if (widget && widget->m_ownsTray) {
-                widget->updateTrayVisibilityLabel();
-                widget->updateRearrangeLabel();
-                break;
-            }
-        }
-        saveAllConfigurations();
-        hideGridPreview();
-        hide();
-        deleteLater();
+    // Use the same live instance after the popup closes. Rebuilding a card here
+    // would discard weather/media state, HTML content and its persistent identity.
+    const QPointer<DesktopWidget> guard(this);
+    const auto bind = [this, guard](QAction* action, std::function<void(DesktopWidget*)> command) {
+        connect(action, &QAction::triggered, this, [guard, command] {
+            if (!guard) return;
+            QTimer::singleShot(0, guard, [guard, command] {
+                if (guard) command(guard);
+            });
+        });
+    };
+    menu.addAction(QStringLiteral("尺寸"))->setEnabled(false);
+    for (const int variant : WidgetGeometry::sizeVariants(
+             m_cardKind, m_cardVariant, m_dictionaryCompactVariant)) {
+        auto* action = menu.addAction(WidgetGeometry::sizeLabel(m_cardKind, variant));
+        action->setCheckable(true);
+        action->setChecked(variant == m_cardVariant);
+        action->setProperty("widgetSizeVariant", variant);
+        bind(action, [variant](DesktopWidget* widget) {
+            if (!widget->setCardVariant(variant))
+                QToolTip::showText(widget->mapToGlobal(widget->rect().center()),
+                    QStringLiteral("桌面空位不足，已保留原尺寸"));
+        });
     }
+    menu.addSeparator();
+    if (m_cardKind == CardKind::Custom) {
+        bind(menu.addAction(QStringLiteral("编辑此组件…")), [](DesktopWidget* widget) {
+            openCustomWidgetEditor(widget->m_custom.id);
+        });
+    } else if (m_cardKind == CardKind::Countdown) {
+        bind(menu.addAction(QStringLiteral("编辑倒数日…")),
+             [](DesktopWidget* widget) { widget->editCountdown(); });
+    } else if (m_cardKind == CardKind::Weather) {
+        bind(menu.addAction(QStringLiteral("编辑天气…")),
+             [](DesktopWidget* widget) { widget->searchWeatherCity(); });
+    }
+    auto* remove = menu.addAction(QStringLiteral("移除此小组件"));
+    bind(remove, [](DesktopWidget* widget) { widget->removeFromDesktop(); });
+    menu.addSeparator();
+    bind(menu.addAction(QStringLiteral("编辑小组件…")),
+         [](DesktopWidget* widget) { widget->showWidgetLibrary(); });
+    menu.popup(event->globalPos());
     event->accept();
+}
+
+void DesktopWidget::removeFromDesktop()
+{
+    if (m_previewOnly) return;
+    s_instances.removeAll(this);
+    updateTrayVisibilityLabel();
+    updateRearrangeLabel();
+    saveAllConfigurations();
+    hideGridPreview();
+    hide();
+    deleteLater();
 }
 
 void DesktopWidget::moveEvent(QMoveEvent* event)

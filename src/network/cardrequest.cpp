@@ -7,7 +7,7 @@
 namespace CardRequest {
 void configureWeather(QNetworkRequest& request)
 {
-    request.setHeader(QNetworkRequest::UserAgentHeader, QStringLiteral("Mozilla/5.0 macdowsOS Widget/1.0"));
+    request.setHeader(QNetworkRequest::UserAgentHeader, QStringLiteral("Mozilla/5.0 macdowsOS Desktop/1.0"));
     request.setRawHeader("Referer", "https://www.weather.com.cn/");
     request.setAttribute(QNetworkRequest::CacheLoadControlAttribute, QNetworkRequest::AlwaysNetwork);
 }

@@ -42,11 +42,12 @@ public:
         connect(&timer, &QTimer::timeout, this, [this]() {
             NativeWindows::invalidate();
             // 回调可能创建或销毁窗口，遍历副本并验证接收对象仍然存活。
+            const bool external = std::exchange(pendingExternal, false);
             const auto pending = listeners;
             for (const auto& listener : pending)
-                if (listener.first) listener.second();
+                if (listener.context && (!listener.externalOnly || external)) listener.callback();
             for (int i = listeners.size() - 1; i >= 0; --i)
-                if (!listeners.at(i).first) listeners.removeAt(i);
+                if (!listeners.at(i).context) listeners.removeAt(i);
         });
 #ifdef Q_OS_WIN
         active = this;
@@ -63,43 +64,68 @@ public:
         if (foregroundHook) UnhookWinEvent(foregroundHook);
 #endif
     }
-    QList<std::pair<QPointer<QObject>, std::function<void()>>> listeners;
+    struct Listener {
+        QPointer<QObject> context;
+        std::function<void()> callback;
+        bool externalOnly = false;
+    };
+    QList<Listener> listeners;
 private:
     QTimer timer;
+    bool pendingExternal = false;
 #ifdef Q_OS_WIN
     inline static TopologyWatcher* active = nullptr;
     HWINEVENTHOOK objectHook = nullptr;
     HWINEVENTHOOK foregroundHook = nullptr;
-    static void CALLBACK changed(HWINEVENTHOOK, DWORD event, HWND window, LONG object, LONG child, DWORD, DWORD) {
+    static void CALLBACK changed(HWINEVENTHOOK, DWORD event, HWND window, LONG object, LONG child,
+                                 DWORD eventThread, DWORD) {
         if (!active || (event != EVENT_SYSTEM_FOREGROUND && (object != OBJID_WINDOW || child != 0)))
             return;
-        if (event != EVENT_SYSTEM_FOREGROUND && event != EVENT_OBJECT_SHOW && event != EVENT_OBJECT_HIDE
-            && event != EVENT_OBJECT_REORDER && event != EVENT_OBJECT_LOCATIONCHANGE)
+        if (event != EVENT_SYSTEM_FOREGROUND && event != EVENT_OBJECT_SHOW &&
+            event != EVENT_OBJECT_HIDE && event != EVENT_OBJECT_REORDER &&
+            event != EVENT_OBJECT_LOCATIONCHANGE)
             return;
         NativeWindows::invalidate();
+        DWORD sourceProcess = 0;
+        GetWindowThreadProcessId(window, &sourceProcess);
+        // Out-of-context delivery can outlive the HWND. Keep destroyed owned
+        // animation windows out of the external application rescan stream.
+        if (!sourceProcess && eventThread) {
+            if (eventThread == GetCurrentThreadId()) {
+                sourceProcess = GetCurrentProcessId();
+            } else if (const HANDLE thread =
+                           OpenThread(THREAD_QUERY_LIMITED_INFORMATION, FALSE, eventThread)) {
+                sourceProcess = GetProcessIdOfThread(thread);
+                CloseHandle(thread);
+            }
+        }
+        active->pendingExternal |= sourceProcess != GetCurrentProcessId();
         if (RenderDiagnostics::enabled()) {
             wchar_t name[128]{};
             GetClassNameW(window, name, 128);
-            DWORD process = 0;
-            GetWindowThreadProcessId(window, &process);
-            RenderDiagnostics::write(event == EVENT_SYSTEM_FOREGROUND ? "window.foreground" : "window.topology",
-                QString("event=0x%1 hwnd=0x%2 sourcePid=%3 class=%4")
-                    .arg(event, 0, 16).arg(reinterpret_cast<quintptr>(window), 0, 16)
-                    .arg(process).arg(QString::fromWCharArray(name)), 250);
+            RenderDiagnostics::write(
+                event == EVENT_SYSTEM_FOREGROUND ? "window.foreground" : "window.topology",
+                QString("event=0x%1 hwnd=0x%2 sourcePid=%3 class=%4 sourceThread=%5")
+                    .arg(event, 0, 16)
+                    .arg(reinterpret_cast<quintptr>(window), 0, 16)
+                    .arg(sourceProcess)
+                    .arg(QString::fromWCharArray(name))
+                    .arg(eventThread),
+                250);
         }
         if (!active->timer.isActive())
             active->timer.start(0);
     }
 #endif
 };
-}
+} // namespace
 
-void NativeWindows::observeTopology(QObject* context, std::function<void()> changed)
-{
+void NativeWindows::observeTopology(QObject *context, std::function<void()> changed,
+                                    bool externalOnly) {
     static QPointer<TopologyWatcher> watcher;
     if (!watcher)
         watcher = new TopologyWatcher(QCoreApplication::instance());
-    watcher->listeners.append({context, std::move(changed)});
+    watcher->listeners.append({context, std::move(changed), externalOnly});
 }
 
 NativeWindows::Stack NativeWindows::snapshot()

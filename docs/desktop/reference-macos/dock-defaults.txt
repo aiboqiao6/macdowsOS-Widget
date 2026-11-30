@@ -1,0 +1,426 @@
+{
+    autohide = 0;
+    "expose-group-apps" = 1;
+    largesize = 128;
+    "last-analytics-stamp" =     (
+        "817373370.291082"
+    );
+    lastShowIndicatorTime = "817515634.114755";
+    loc = "zh_CN:CN";
+    magnification = 1;
+    "minimize-to-application" = 1;
+    "mod-count" = 5721;
+    orientation = bottom;
+    "persistent-apps" =     (
+                {
+            GUID = 1230077250;
+            "tile-data" =             {
+                book = {length = 512, bytes = 0x626f6f6b 00020000 00000510 40000000 ... 04000000 00000000 };
+                "bundle-identifier" = "com.apple.apps.launcher";
+                "dock-extra" = 0;
+                "file-data" =                 {
+                    "_CFURLString" = "file:///System/Applications/Apps.app/";
+                    "_CFURLStringType" = 15;
+                };
+                "file-label" = App;
+                "file-mod-date" = 3858307857;
+                "file-type" = 169;
+                "is-beta" = 0;
+                "parent-mod-date" = 3858307857;
+            };
+            "tile-type" = "file-tile";
+        },
+                {
+            GUID = 3705562062;
+            "tile-data" =             {
+                book = {length = 572, bytes = 0x626f6f6b 3c020000 00000510 40000000 ... 04000000 00000000 };
+                "bundle-identifier" = "com.xunlei.Thunder";
+                "dock-extra" = 0;
+                "file-data" =                 {
+                    "_CFURLString" = "file:///Applications/Thunder.app/";
+                    "_CFURLStringType" = 15;
+                };
+                "file-label" = "\U8fc5\U96f7";
+                "file-mod-date" = 77824371317560;
+                "file-type" = 41;
+                "is-beta" = 0;
+                "parent-mod-date" = 213012778449824;
+            };
+            "tile-type" = "file-tile";
+        },
+                {
+            GUID = 1596195020;
+            "tile-data" =             {
+                book = {length = 512, bytes = 0x626f6f6b 00020000 00000510 40000000 ... 04000000 00000000 };
+                "bundle-identifier" = "com.apple.mail";
+                "dock-extra" = 0;
+                "file-data" =                 {
+                    "_CFURLString" = "file:///System/Applications/Mail.app/";
+                    "_CFURLStringType" = 15;
+                };
+                "file-label" = "\U90ae\U4ef6";
+                "file-mod-date" = 3876787331;
+                "file-type" = 41;
+                "is-beta" = 0;
+                "parent-mod-date" = 3876787331;
+            };
+            "tile-type" = "file-tile";
+        },
+                {
+            GUID = 563968509;
+            "tile-data" =             {
+                book = {length = 572, bytes = 0x626f6f6b 3c020000 00000510 40000000 ... 04000000 00000000 };
+                "bundle-identifier" = "com.tencent.QQMusicMac";
+                "dock-extra" = 0;
+                "file-data" =                 {
+                    "_CFURLString" = "file:///Applications/QQMusic.app/";
+                    "_CFURLStringType" = 15;
+                };
+                "file-label" = "QQ\U97f3\U4e50";
+                "file-mod-date" = 165806791888803;
+                "file-type" = 41;
+                "is-beta" = 0;
+                "parent-mod-date" = 246539295099340;
+            };
+            "tile-type" = "file-tile";
+        },
+                {
+            GUID = 3705562015;
+            "tile-data" =             {
+                book = {length = 580, bytes = 0x626f6f6b 44020000 00000510 40000000 ... 04000000 00000000 };
+                "bundle-identifier" = "com.microsoft.edgemac";
+                "dock-extra" = 0;
+                "file-data" =                 {
+                    "_CFURLString" = "file:///Applications/Microsoft%20Edge.app/";
+                    "_CFURLStringType" = 15;
+                };
+                "file-label" = "Microsoft Edge";
+                "file-mod-date" = 156748691986358;
+                "file-type" = 41;
+                "is-beta" = 0;
+                "parent-mod-date" = 179245747479391;
+            };
+            "tile-type" = "file-tile";
+        },
+                {
+            GUID = 3705562017;
+            "tile-data" =             {
+                book = {length = 572, bytes = 0x626f6f6b 3c020000 00000510 40000000 ... 04000000 00000000 };
+                "bundle-identifier" = "com.tencent.xinWeChat";
+                "dock-extra" = 0;
+                "file-data" =                 {
+                    "_CFURLString" = "file:///Applications/WeChat.app/";
+                    "_CFURLStringType" = 15;
+                };
+                "file-label" = "\U5fae\U4fe1";
+                "file-mod-date" = 47450362600247;
+                "file-type" = 41;
+                "is-beta" = 0;
+                "parent-mod-date" = 179245747479391;
+            };
+            "tile-type" = "file-tile";
+        },
+                {
+            GUID = 3705562018;
+            "tile-data" =             {
+                book = {length = 568, bytes = 0x626f6f6b 38020000 00000510 40000000 ... 04000000 00000000 };
+                "bundle-identifier" = "com.tencent.qq";
+                "dock-extra" = 0;
+                "file-data" =                 {
+                    "_CFURLString" = "file:///Applications/QQ.app/";
+                    "_CFURLStringType" = 15;
+                };
+                "file-label" = QQ;
+                "file-mod-date" = 3876032310;
+                "file-type" = 41;
+                "is-beta" = 0;
+                "parent-mod-date" = 260497939886580;
+            };
+            "tile-type" = "file-tile";
+        },
+                {
+            GUID = 820780910;
+            "tile-data" =             {
+                book = {length = 572, bytes = 0x626f6f6b 3c020000 00000510 40000000 ... 04000000 00000000 };
+                "bundle-identifier" = "com.maimemo.ios.momo";
+                "dock-extra" = 0;
+                "file-data" =                 {
+                    "_CFURLString" = "file:///Applications/Maimemo.app/";
+                    "_CFURLStringType" = 15;
+                };
+                "file-label" = Maimemo;
+                "file-mod-date" = 235144733852790;
+                "file-type" = 41;
+                "is-beta" = 0;
+                "parent-mod-date" = 62315264033912;
+            };
+            "tile-type" = "file-tile";
+        },
+                {
+            GUID = 520445254;
+            "tile-data" =             {
+                book = {length = 572, bytes = 0x626f6f6b 3c020000 00000510 40000000 ... 04000000 00000000 };
+                "bundle-identifier" = "com.openai.codex";
+                "dock-extra" = 1;
+                "file-data" =                 {
+                    "_CFURLString" = "file:///Applications/ChatGPT.app/";
+                    "_CFURLStringType" = 15;
+                };
+                "file-label" = ChatGPT;
+                "file-mod-date" = 200308268213269;
+                "file-type" = 41;
+                "is-beta" = 0;
+                "parent-mod-date" = 62315264033912;
+            };
+            "tile-type" = "file-tile";
+        },
+                {
+            GUID = 276795787;
+            "tile-data" =             {
+                book = {length = 576, bytes = 0x626f6f6b 40020000 00000510 40000000 ... 04000000 00000000 };
+                "bundle-identifier" = "com.ccswitch.desktop";
+                "dock-extra" = 0;
+                "file-data" =                 {
+                    "_CFURLString" = "file:///Applications/CC%20Switch.app/";
+                    "_CFURLStringType" = 15;
+                };
+                "file-label" = "CC Switch";
+                "file-mod-date" = 3872932799;
+                "file-type" = 41;
+                "is-beta" = 0;
+                "parent-mod-date" = 62315264033912;
+            };
+            "tile-type" = "file-tile";
+        },
+                {
+            GUID = 3263813644;
+            "tile-data" =             {
+                book = {length = 584, bytes = 0x626f6f6b 48020000 00000510 40000000 ... 04000000 00000000 };
+                "bundle-identifier" = "com.microsoft.VSCode";
+                "dock-extra" = 0;
+                "file-data" =                 {
+                    "_CFURLString" = "file:///Applications/Visual%20Studio%20Code.app/";
+                    "_CFURLStringType" = 15;
+                };
+                "file-label" = "Visual Studio Code";
+                "file-mod-date" = 3866547652;
+                "file-type" = 41;
+                "is-beta" = 0;
+                "parent-mod-date" = 51839838436731;
+            };
+            "tile-type" = "file-tile";
+        },
+                {
+            GUID = 3705562019;
+            "tile-data" =             {
+                book = {length = 576, bytes = 0x626f6f6b 40020000 00000510 40000000 ... 04000000 00000000 };
+                "bundle-identifier" = "com.kingsoft.wpsoffice.mac";
+                "dock-extra" = 0;
+                "file-data" =                 {
+                    "_CFURLString" = "file:///Applications/wpsoffice.app/";
+                    "_CFURLStringType" = 15;
+                };
+                "file-label" = "WPS Office";
+                "file-mod-date" = 95631305726809;
+                "file-type" = 41;
+                "is-beta" = 0;
+                "parent-mod-date" = 51839838436731;
+            };
+            "tile-type" = "file-tile";
+        },
+                {
+            GUID = 3513751393;
+            "tile-data" =             {
+                book = {length = 572, bytes = 0x626f6f6b 3c020000 00000510 40000000 ... 04000000 00000000 };
+                "bundle-identifier" = "ru.keepcoder.Telegram";
+                "dock-extra" = 0;
+                "file-data" =                 {
+                    "_CFURLString" = "file:///Applications/Telegram.app/";
+                    "_CFURLStringType" = 15;
+                };
+                "file-label" = Telegram;
+                "file-mod-date" = 259578816886056;
+                "file-type" = 41;
+                "is-beta" = 0;
+                "parent-mod-date" = 158591250866247;
+            };
+            "tile-type" = "file-tile";
+        },
+                {
+            GUID = 3705562025;
+            "tile-data" =             {
+                book = {length = 584, bytes = 0x626f6f6b 48020000 00000510 40000000 ... 04000000 00000000 };
+                "bundle-identifier" = "com.parallels.desktop.console";
+                "dock-extra" = 0;
+                "file-data" =                 {
+                    "_CFURLString" = "file:///Applications/Parallels%20Desktop.app/";
+                    "_CFURLStringType" = 15;
+                };
+                "file-label" = "Parallels Desktop";
+                "file-mod-date" = 3869121093;
+                "file-type" = 41;
+                "is-beta" = 0;
+                "parent-mod-date" = 62315264033912;
+            };
+            "tile-type" = "file-tile";
+        },
+                {
+            GUID = 694034570;
+            "tile-data" =             {
+                book = {length = 760, bytes = 0x626f6f6b f8020000 00000510 40000000 ... 04000000 00000000 };
+                "bundle-identifier" = "com.codeweavers.CrossOverHelper.6E13739A698A04019F1346A4656927B9.6E13739A698A04019F1346A4656927B9";
+                "dock-extra" = 0;
+                "file-data" =                 {
+                    "_CFURLString" = "file:///Users/mistbluest/Applications/CrossOver/dwrg.app/";
+                    "_CFURLStringType" = 15;
+                };
+                "file-label" = dwrg;
+                "file-mod-date" = 26392145356418;
+                "file-type" = 41;
+                "is-beta" = 0;
+                "parent-mod-date" = 42923485156905;
+            };
+            "tile-type" = "file-tile";
+        },
+                {
+            GUID = 1511017248;
+            "tile-data" =             {
+                book = {length = 872, bytes = 0x626f6f6b 68030000 00000510 40000000 ... 04000000 00000000 };
+                "bundle-identifier" = "com.miHoYo.Yuanshen";
+                "dock-extra" = 0;
+                "file-data" =                 {
+                    "_CFURLString" = "file:///Users/mistbluest/Library/Containers/io.playcover.PlayCover/Applications/com.miHoYo.Yuanshen.app/";
+                    "_CFURLStringType" = 15;
+                };
+                "file-label" = "com.miHoYo.Yuanshen";
+                "file-mod-date" = 276187455035158;
+                "file-type" = 41;
+                "is-beta" = 0;
+                "parent-mod-date" = 22509505242507;
+            };
+            "tile-type" = "file-tile";
+        },
+                {
+            GUID = 1034961973;
+            "tile-data" =             {
+                book = {length = 524, bytes = 0x626f6f6b 0c020000 00000510 40000000 ... 04000000 00000000 };
+                "bundle-identifier" = "com.apple.systempreferences";
+                "dock-extra" = 1;
+                "file-data" =                 {
+                    "_CFURLString" = "file:///System/Applications/System%20Settings.app/";
+                    "_CFURLStringType" = 15;
+                };
+                "file-label" = "\U7cfb\U7edf\U8bbe\U7f6e";
+                "file-mod-date" = 3876787331;
+                "file-type" = 41;
+                "is-beta" = 0;
+                "parent-mod-date" = 3876787331;
+            };
+            "tile-type" = "file-tile";
+        }
+    );
+    "persistent-others" =     (
+                {
+            GUID = 1034961974;
+            "tile-data" =             {
+                arrangement = 2;
+                book = {length = 676, bytes = 0x626f6f6b a4020000 00000510 40000000 ... 04000000 00000000 };
+                displayas = 0;
+                "file-data" =                 {
+                    "_CFURLString" = "file:///Users/mistbluest/Downloads/";
+                    "_CFURLStringType" = 15;
+                };
+                "file-label" = "\U4e0b\U8f7d";
+                "file-mod-date" = 6824266651319;
+                "file-type" = 2;
+                "is-beta" = 0;
+                "parent-mod-date" = 257495737915070;
+                preferreditemsize = "-1";
+                showas = 2;
+            };
+            "tile-type" = "directory-tile";
+        },
+                {
+            GUID = 1414355916;
+            "tile-data" =             {
+                arrangement = 1;
+                book = {length = 524, bytes = 0x626f6f6b 0c020000 00000510 40000000 ... 04000000 00000000 };
+                displayas = 1;
+                "file-data" =                 {
+                    "_CFURLString" = "file:///Applications/";
+                    "_CFURLStringType" = 15;
+                };
+                "file-label" = "\U5e94\U7528\U7a0b\U5e8f";
+                "file-mod-date" = 14014044817103;
+                "file-type" = 2;
+                "is-beta" = 0;
+                "parent-mod-date" = 3860422397;
+                preferreditemsize = "-1";
+                showas = 0;
+            };
+            "tile-type" = "directory-tile";
+        }
+    );
+    "recent-apps" =     (
+                {
+            GUID = 1667303166;
+            "tile-data" =             {
+                book = {length = 572, bytes = 0x626f6f6b 3c020000 00000510 40000000 ... 04000000 00000000 };
+                "bundle-identifier" = "dev.zcode.app";
+                "dock-extra" = 0;
+                "file-data" =                 {
+                    "_CFURLString" = "file:///Applications/ZCode.app/";
+                    "_CFURLStringType" = 15;
+                };
+                "file-label" = ZCode;
+                "file-mod-date" = 3877323960;
+                "file-type" = 1;
+                "is-beta" = 0;
+                "parent-mod-date" = 51839838436731;
+            };
+            "tile-type" = "file-tile";
+        },
+                {
+            GUID = 1667303410;
+            "tile-data" =             {
+                book = {length = 568, bytes = 0x626f6f6b 38020000 00000510 40000000 ... 04000000 00000000 };
+                "bundle-identifier" = "com.tencent.qq";
+                "dock-extra" = 0;
+                "file-data" =                 {
+                    "_CFURLString" = "file:///Applications/QQ.app/";
+                    "_CFURLStringType" = 15;
+                };
+                "file-label" = QQ;
+                "file-mod-date" = 3876032310;
+                "file-type" = 1;
+                "is-beta" = 0;
+                "parent-mod-date" = 260497939886580;
+            };
+            "tile-type" = "file-tile";
+        },
+                {
+            GUID = 1667303424;
+            "tile-data" =             {
+                book = {length = 548, bytes = 0x626f6f6b 24020000 00000510 40000000 ... 04000000 00000000 };
+                "bundle-identifier" = "com.apple.ActivityMonitor";
+                "dock-extra" = 0;
+                "file-data" =                 {
+                    "_CFURLString" = "file:///System/Applications/Utilities/Activity%20Monitor.app/";
+                    "_CFURLStringType" = 15;
+                };
+                "file-label" = "\U6d3b\U52a8\U76d1\U89c6\U5668";
+                "file-mod-date" = 3876787331;
+                "file-type" = 1;
+                "is-beta" = 0;
+                "parent-mod-date" = 3876787331;
+            };
+            "tile-type" = "file-tile";
+        }
+    );
+    region = CN;
+    tilesize = 40;
+    "trash-full" = 1;
+    version = 1;
+    "wvous-br-corner" = 14;
+}
+

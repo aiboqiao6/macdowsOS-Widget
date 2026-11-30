@@ -1,0 +1,24 @@
+{
+  "front": "com.apple.finder",
+  "pointer": [
+    942,
+    402
+  ],
+  "warpStatus": 0,
+  "otherTiles": [
+    {
+      "label": "下载",
+      "displayAs": 0,
+      "showAs": 2,
+      "arrangement": 2
+    },
+    {
+      "label": "应用程序",
+      "displayAs": 1,
+      "showAs": 0,
+      "arrangement": 1
+    }
+  ],
+  "preferencesVerifiedAfterDelayedFlush": true,
+  "note": "After UI restore, immediate defaults read still showed prior fan mode; subsequent export verified original grid (2), stack (0), added-date (2). Pointer restoration was within one logical pixel."
+}

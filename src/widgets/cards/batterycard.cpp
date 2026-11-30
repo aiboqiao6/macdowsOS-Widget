@@ -15,9 +15,9 @@ const QColor kBatteryForeground(226, 229, 228, 203);
 const QColor kBatteryProgress(226, 232, 234, 239);
 
 // 内容坐标使用逻辑像素，避免磅字号额外放大文字。
-QFont batteryFont(qreal pixels)
+QFont batteryFont(qreal pixels, QFont::Weight weight = QFont::Normal)
 {
-    QFont font = displayFont(1, QFont::Normal);
+    QFont font = displayFont(1, weight);
     font.setPixelSize(qMax(1, qRound(pixels)));
     return font;
 }
@@ -81,7 +81,7 @@ void drawDeviceIcon(QPainter& painter, const QPointF& center, qreal radius,
 }
 }
 
-void DesktopWidget::drawBatteryIcon(QPainter& painter, const QRectF& rect, int level, bool charging) const
+void DesktopWidget::drawBatteryIcon(QPainter& painter, const QRectF& rect, int level, bool charging)
 {
     painter.save();
     painter.setRenderHint(QPainter::Antialiasing, GraphicsQuality::enabled());
@@ -161,7 +161,9 @@ void DesktopWidget::drawDeviceRing(QPainter& painter, const QPointF& center, qre
     // 两种圆环卡片保持相同粗细，切换外观时不改变布局。
     const qreal stroke = metrics.stroke(painter, .102);
 
-    QPen track(CardInk::chrome(QColor(238, 240, 240, connected ? 48 : 25)), stroke,
+    const bool desktopGlass = !m_previewOnly && materialStyle() == LiquidGlassStyle::Style::LiquidGlass;
+    const int trackAlpha = desktopGlass ? (connected ? 24 : 23) : (connected ? 48 : 25);
+    QPen track(CardInk::chrome(QColor(238, 240, 240, trackAlpha)), stroke,
                Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin);
     painter.setBrush(Qt::NoBrush);
     painter.setPen(track);
@@ -170,7 +172,11 @@ void DesktopWidget::drawDeviceRing(QPainter& painter, const QPointF& center, qre
     const int clamped = qBound(0, level, 100);
     if (connected && level >= 0 && clamped > 0) {
         const qreal span = -360.0 * clamped / 100.0;
-        QPen progress(CardInk::chrome(kBatteryProgress), stroke,
+        QColor progressInk = m_previewSurface == PreviewSurface::GalleryGlass
+            ? QColor(50, 217, 87) : kBatteryProgress;
+        if (desktopGlass && darkModeEnabled())
+            progressInk.setAlpha(224);
+        QPen progress(CardInk::chrome(progressInk), stroke,
                       Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin);
         painter.setPen(progress);
         constexpr qreal startAngle = 90.0;
@@ -182,7 +188,7 @@ void DesktopWidget::drawDeviceRing(QPainter& painter, const QPointF& center, qre
 
     // 空槽不显示说明，仅真实连接设备显示文字。
     if (showCaption && (connected || iconKind == 0)) {
-        painter.setFont(batteryFont(radius * .60));
+        painter.setFont(batteryFont(radius * .60, desktopGlass ? QFont::Medium : QFont::Normal));
         painter.setPen(connected ? CardInk::chrome(kBatteryForeground) : CardInk::chrome(QColor(226, 229, 228, 66)));
         ResponsiveLayout::drawSingleLine(painter, QRectF(center.x() - radius * .72,
                                  center.y() + radius * 1.52,
@@ -279,13 +285,13 @@ void DesktopWidget::paintBatteryCard(QPainter& painter, const QRectF& card) cons
             painter.drawRoundedRect(terminal, terminal.width() * .5, terminal.width() * .5);
         };
         // 六行等高，只有真实设备填充内容，剩余行保持空白。
-        const qreal rowHeight = card.height() / kBatteryListRows;
+        const qreal rowHeight = card.height() / batteryListRows();
         const QRectF firstRow(card.left(), card.top(), card.width(), rowHeight);
         const QRectF secondRow(card.left(), card.top() + rowHeight,
                                card.width(), rowHeight);
         row(firstRow, m_hostDeviceName,
             m_hasBattery ? m_batteryLevel : -1, 0);
-        for (int slot = 0; slot < qMin(kBatteryListRows - 1,
+        for (int slot = 0; slot < qMin(batteryListRows() - 1,
                                        int(m_connectedDevices.size())); ++slot) {
             const ConnectedDevice& device = m_connectedDevices.at(slot);
             const QRectF deviceRow(card.left(), secondRow.top() + rowHeight * slot,
@@ -296,7 +302,7 @@ void DesktopWidget::paintBatteryCard(QPainter& painter, const QRectF& card) cons
         }
         painter.setPen(QPen(CardInk::chrome(QColor(238, 240, 240, 25)),
                       cardMetrics.stroke(painter, .0015)));
-        for (int i = 1; i < kBatteryListRows; ++i) {
+        for (int i = 1; i < batteryListRows(); ++i) {
             const qreal y = card.top() + rowHeight * i;
             painter.drawLine(QPointF(card.left() + rowHeight * .88, y),
                              QPointF(card.right(), y));

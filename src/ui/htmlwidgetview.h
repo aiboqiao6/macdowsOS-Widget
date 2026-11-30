@@ -1,5 +1,6 @@
 #pragma once
 #include <QWidget>
+#include <QImage>
 #include <functional>
 #include <memory>
 
@@ -12,6 +13,7 @@ public:
     bool isReady() const;
     bool hasLoaded() const;
     QString errorText() const;
+    void capturePreview(std::function<void(QImage)> callback);
     // 视图销毁后取消待完成回调，避免预览关闭后访问调用方。
     void evaluateScript(const QString& script, std::function<void(QString)> callback);
     std::function<void(const QString&)> statusChanged;

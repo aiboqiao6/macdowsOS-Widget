@@ -19,6 +19,7 @@ namespace AppFonts {
 namespace {
 int s_fontSmoothingLevel = 4;
 
+
 bool usesInterfaceText(const QWidget* widget)
 {
     // Walk parents as combo popups and tool windows also belong to the interface.
@@ -29,8 +30,8 @@ bool usesInterfaceText(const QWidget* widget)
 
 void configureInterfaceText(QFont& font)
 {
-    font.setStyleStrategy(static_cast<QFont::StyleStrategy>(
-        QFont::PreferAntialias | QFont::PreferQuality | QFont::NoSubpixelAntialias));
+    font.setStyleStrategy(s_fontSmoothingLevel == 0 ? QFont::NoAntialias
+        : static_cast<QFont::StyleStrategy>(QFont::PreferAntialias | QFont::PreferQuality | QFont::NoSubpixelAntialias));
     font.setHintingPreference(QFont::PreferNoHinting);
 }
 
@@ -188,11 +189,13 @@ QString family()
 
 bool setSmoothing(int level)
 {
-    const int next = qBound(0, level, 4);
+    const int next = qBound(0, level, 5);
     const bool changed = s_fontSmoothingLevel != next;
     s_fontSmoothingLevel = next;
     ClearTypeText::setEnabled(true);
     AppSettings().setValue(QStringLiteral("appearance/fontSmoothing"), next);
+    // Creating preview samples must not walk and restyle the entire gallery.
+    if (!changed) return false;
     if (auto* app = qobject_cast<QApplication*>(QCoreApplication::instance())) {
         QFont font = app->font();
         font.setFamily(pingFangFamily());

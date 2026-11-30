@@ -1,0 +1,3068 @@
+{
+  "schemaVersion": 1,
+  "surface.radius": 24,
+  "ink.dark": "#eef7f9",
+  "ink.light": "#262626",
+  "mutedInk.dark": "#beb6d2db",
+  "mutedInk.light": "#b3545454",
+  "dock.referenceIcon": 32,
+  "dock.radius": 15,
+  "dock.fallbackCornerRatio": 0.228,
+  "dock.fallbackArtworkRatio": 0.734375,
+  "dock.fallbackTop.light": "#f9fafc",
+  "dock.fallbackBottom.light": "#d9dfe7",
+  "dock.edgePollMs": 90,
+  "dock.autoHideSpeedMs": 60,
+  "dock.screenInset": 40,
+  "dock.itemGap": 9,
+  "dock.dragRemovalDistance": 32,
+  "dock.extentPadding": 36,
+  "dock.depthRatio": 2.5,
+  "dock.depthPadding": 70,
+  "dock.hitX": 3,
+  "dock.hitY": 5,
+  "dock.hideTravel": 24,
+  "dock.contentInset": 8,
+  "dock.baselineInset": 16,
+  "dock.shelfDepth": 20,
+  "dock.shelfEdgeInset": 6,
+  "dock.minimumTickMs": 4,
+  "dock.minimumRefreshHz": 30,
+  "dock.fallbackRefreshHz": 60,
+  "dock.itemTransitionMs": 180,
+  "dock.menuFont": 13,
+  "dock.menuRowHeight": 24,
+  "dock.menuVerticalInset": 6,
+  "dock.menuRadius": 14,
+  "dock.menuTextInset": 16,
+  "dock.menuSeparatorHeight": 8,
+  "dock.menuAnchorInset": 28,
+  "dock.menuAnchorGap": 12,
+  "dock.menuPointerWidth": 18,
+  "dock.menuPointerDepth": 8,
+  "dock.menuFadeInMs": 110,
+  "dock.menuFadeOutMs": 200,
+  "menu.barFadeOutMs": 200,
+  "menu.destructive.dark": "#ff6a62",
+  "menu.shortcut.dark": "#aaf6f9ff",
+  "menu.highlightTop.light": "#1f000000",
+  "menu.foreground.light": "#262626",
+  "menu.disabled.dark": "#58ebf0fa",
+  "menu.highlightRim.dark": "#25ffffff",
+  "menu.shortcut.light": "#aa262626",
+  "menu.highlightFlat.dark": "#1effffff",
+  "menu.highlightTop.dark": "#2bffffff",
+  "menu.highlightBottom.light": "#14000000",
+  "menu.disabled.light": "#58262626",
+  "menu.foreground.dark": "#f6f9ff",
+  "menu.separator.dark": "#22ffffff",
+  "menu.destructive.light": "#d92f28",
+  "menu.separator.light": "#22000000",
+  "menu.highlightRim.light": "#17000000",
+  "menu.highlightBottom.dark": "#16dcedff",
+  "menu.highlightFlat.light": "#1e000000",
+  "finder.document.paper.dark": "#ffffff",
+  "finder.document.paper.light": "#ffffff",
+  "finder.document.ink.dark": "#171719",
+  "finder.document.ink.light": "#171719",
+  "finder.document.grid.dark": "#c6c9d3",
+  "finder.document.grid.light": "#c6c9d3",
+  "finder.transfer.refreshMs": 80,
+  "finder.transfer.animationMs": 850,
+  "finder.grouping.listAnimationMs": 750,
+  "finder.grouping.listSlideDistance": 150,
+  "finder.transfer.showDelayMs": 250,
+  "finder.transfer.trackHeight": 3,
+  "finder.window.dark": "#242424",
+  "finder.window.light": "#f4f4f4",
+  "finder.sidebar.dark": "#282828",
+  "finder.sidebar.light": "#eeeeee",
+  "finder.sidebarGlass.dark": "#50282828",
+  "finder.sidebarGlass.light": "#50eeeeee",
+  "finder.content.dark": "#202020",
+  "finder.content.light": "#ffffff",
+  "finder.stripe.dark": "#2a2a2a",
+  "finder.stripe.light": "#f2f2f2",
+  "finder.separator.dark": "#383838",
+  "finder.separator.light": "#d6d6d6",
+  "finder.text.dark": "#e8e8e8",
+  "finder.text.light": "#262626",
+  "finder.secondaryText.dark": "#999999",
+  "finder.secondaryText.light": "#666666",
+  "finder.mutedText.dark": "#707070",
+  "finder.mutedText.light": "#888888",
+  "finder.accent.dark": "#00a5ff",
+  "finder.accent.light": "#007aff",
+  "finder.selection.dark": "#075ecb",
+  "finder.selection.light": "#075ecb",
+  "finder.rowHeight": 20,
+  "finder.sidebarRowHeight": 32,
+  "finder.toolbarHeight": 50,
+  "finder.cornerRadius": 18,
+  "finder.cascadeOffset": 32,
+  "finder.previewMinimumWidth": 1060,
+  "finder.windowHeight": 464,
+  "finder.windowWidth": 920,
+  "finder.sidebarWidth": 176,
+  "finder.minimumWidth": 760,
+  "finder.minimumHeight": 360,
+  "finder.menuFont": 13,
+  "finder.menuWidth": 236,
+  "finder.menuAnchorGap": 6,
+  "finder.disabledOpacity": 0.35,
+  "finder.tooltipDelayMs": 650,
+  "finder.trafficStroke": 1.2,
+  "finder.trafficGlyph": 10,
+  "finder.capsuleGradientStop": 0.45,
+  "finder.trafficGap": 9,
+  "finder.trafficDiameter": 14,
+  "finder.trafficHoverMs": 100,
+  "finder.trafficBorderFactor": 1.18,
+  "finder.controlIcon": 19,
+  "finder.controlSize": 36,
+  "finder.stroke": 1,
+  "finder.capsuleBottom.dark": "#2d2d2d",
+  "finder.capsuleBottom.light": "#e7e7e7",
+  "finder.trafficClose.dark": "#ff5f57",
+  "finder.trafficClose.light": "#ff5f57",
+  "finder.trafficInactive.dark": "#585858",
+  "finder.trafficInactive.light": "#c5c5c5",
+  "finder.capsuleRim.dark": "#454545",
+  "finder.capsuleRim.light": "#c5c5c5",
+  "finder.capsuleActiveTop.dark": "#515151",
+  "finder.capsuleActiveTop.light": "#e4e4e4",
+  "finder.controlInk.dark": "#e5e5e5",
+  "finder.controlInk.light": "#303030",
+  "finder.capsuleActiveRim.dark": "#626262",
+  "finder.capsuleActiveRim.light": "#b5b5b5",
+  "finder.capsuleTop.dark": "#383838",
+  "finder.capsuleTop.light": "#fafafa",
+  "finder.trafficGlyphInk.dark": "#90000000",
+  "finder.trafficGlyphInk.light": "#90000000",
+  "finder.trafficZoom.dark": "#28c840",
+  "finder.trafficZoom.light": "#28c840",
+  "finder.controlHover.dark": "#3e3e3e",
+  "finder.controlHover.light": "#e1e1e1",
+  "finder.controlSelected.dark": "#515151",
+  "finder.controlSelected.light": "#d4d4d4",
+  "finder.trafficMinimize.dark": "#febc2e",
+  "finder.trafficMinimize.light": "#febc2e",
+  "finder.capsuleActiveMiddle.dark": "#454545",
+  "finder.capsuleActiveMiddle.light": "#d9d9d9",
+  "finder.capsuleMiddle.dark": "#303030",
+  "finder.capsuleMiddle.light": "#ededed",
+  "finder.capsuleActiveBottom.dark": "#414141",
+  "finder.capsuleActiveBottom.light": "#d3d3d3",
+  "menu.radius": 16,
+  "menu.panelInset": 10,
+  "menu.captureActiveMs": 33,
+  "menu.captureIdleMs": 100,
+  "menu.liquidRowPadding": 8,
+  "menu.blurRowPadding": 7,
+  "menu.liquidMinimumWidth": 144,
+  "menu.blurMinimumWidth": 208,
+  "menu.liquidSeparatorHeight": 9,
+  "menu.blurSeparatorHeight": 1,
+  "menu.textInset": 36,
+  "menu.textRightInset": 14,
+  "menu.separatorLayoutInset": 12,
+  "menu.separatorPaintInset": 20,
+  "menu.separatorStroke": 1,
+  "menu.highlightRimStroke": 0.8,
+  "menu.highlightInset": 0.5,
+  "menu.highlightRadius": 9,
+  "menu.iconInset": 11,
+  "menu.iconSize": 16,
+  "menu.glyphStroke": 1.5,
+  "menu.checkStroke": 1.6,
+  "menu.shortcutGap": 18,
+  "menu.submenuReserve": 14,
+  "menu.submenuStroke": 1.4,
+  "menu.submenuInset": 9,
+  "menu.submenuGlyph": 4,
+  "motion.popupScaleFrom": 0.6,
+  "motion.popupStiffnessIn": 450,
+  "motion.popupDampingIn": 26.5,
+  "motion.popupInitialVelocity": 5,
+  "motion.popupStiffnessOut": 1200,
+  "motion.popupDampingOut": 70,
+  "motion.popupTickMs": 8,
+  "motion.popupMaximumDeltaMs": 64,
+  "motion.popupMinimumDeltaMs": 1,
+  "motion.popupIntegrationStepMs": 8,
+  "motion.popupCloseEpsilon": 0.012,
+  "motion.popupPositionEpsilon": 0.0015,
+  "motion.popupVelocityEpsilon": 0.04,
+  "metricBounds": {
+    "menu.radius": [
+      1,
+      128
+    ],
+    "menu.panelInset": [
+      1,
+      48
+    ],
+    "menu.captureActiveMs": [
+      1,
+      1000
+    ],
+    "menu.captureIdleMs": [
+      1,
+      1000
+    ],
+    "menu.liquidRowPadding": [
+      1,
+      128
+    ],
+    "menu.blurRowPadding": [
+      1,
+      128
+    ],
+    "menu.liquidMinimumWidth": [
+      1,
+      2048
+    ],
+    "menu.blurMinimumWidth": [
+      1,
+      2048
+    ],
+    "menu.liquidSeparatorHeight": [
+      1,
+      128
+    ],
+    "menu.blurSeparatorHeight": [
+      1,
+      128
+    ],
+    "menu.textInset": [
+      0,
+      128
+    ],
+    "menu.textRightInset": [
+      0,
+      128
+    ],
+    "menu.separatorLayoutInset": [
+      0,
+      128
+    ],
+    "menu.separatorPaintInset": [
+      0,
+      128
+    ],
+    "menu.separatorStroke": [
+      0,
+      128
+    ],
+    "menu.highlightRimStroke": [
+      0,
+      128
+    ],
+    "menu.highlightInset": [
+      0,
+      128
+    ],
+    "menu.highlightRadius": [
+      0,
+      128
+    ],
+    "menu.iconInset": [
+      0,
+      128
+    ],
+    "menu.iconSize": [
+      8,
+      64
+    ],
+    "menu.glyphStroke": [
+      0,
+      128
+    ],
+    "menu.checkStroke": [
+      0,
+      128
+    ],
+    "menu.shortcutGap": [
+      1,
+      128
+    ],
+    "menu.submenuReserve": [
+      1,
+      128
+    ],
+    "menu.submenuStroke": [
+      0,
+      128
+    ],
+    "menu.submenuInset": [
+      0,
+      128
+    ],
+    "menu.submenuGlyph": [
+      1,
+      128
+    ],
+    "motion.popupScaleFrom": [
+      0.1,
+      1
+    ],
+    "motion.popupStiffnessIn": [
+      50,
+      5000
+    ],
+    "motion.popupStiffnessOut": [
+      50,
+      5000
+    ],
+    "motion.popupDampingIn": [
+      1,
+      300
+    ],
+    "motion.popupDampingOut": [
+      1,
+      300
+    ],
+    "motion.popupInitialVelocity": [
+      0,
+      30
+    ],
+    "motion.popupTickMs": [
+      1,
+      64
+    ],
+    "motion.popupMaximumDeltaMs": [
+      1,
+      250
+    ],
+    "motion.popupMinimumDeltaMs": [
+      0.1,
+      10
+    ],
+    "motion.popupIntegrationStepMs": [
+      0.1,
+      16
+    ],
+    "motion.popupCloseEpsilon": [
+      0.0001,
+      0.1
+    ],
+    "motion.popupPositionEpsilon": [
+      0.0001,
+      0.1
+    ],
+    "motion.popupVelocityEpsilon": [
+      0.0001,
+      1
+    ],
+    "finder.menuAnchorGap": [
+      0,
+      64
+    ],
+    "finder.menuWidth": [
+      120,
+      2048
+    ],
+    "finder.menuFont": [
+      8,
+      64
+    ],
+    "menu.rasterInset": [
+      0,
+      32
+    ],
+    "menu.rasterDisabledOpacity": [
+      0,
+      1
+    ],
+    "menu.nativeRasterWidth": [
+      24,
+      600
+    ],
+    "menu.nativeRasterHeight": [
+      18,
+      80
+    ],
+    "motion.selectorCloseEpsilon": [
+      0.0001,
+      0.1
+    ],
+    "widget.contextFont": [
+      8,
+      64
+    ],
+    "tray.iconSize": [
+      16,
+      128
+    ],
+    "tray.iconXRatio": [
+      0,
+      1
+    ],
+    "tray.iconYRatio": [
+      0,
+      1
+    ],
+    "tray.iconWidthRatio": [
+      0.1,
+      1
+    ],
+    "tray.iconHeightRatio": [
+      0.1,
+      1
+    ],
+    "tray.powerPollMs": [
+      250,
+      60000
+    ],
+    "finder.type.small": [
+      8,
+      64
+    ],
+    "finder.type.sidebar": [
+      8,
+      64
+    ],
+    "finder.sidebar.rowGap": [
+      0,
+      4096
+    ],
+    "finder.sidebar.sectionInset": [
+      0,
+      4096
+    ],
+    "finder.sidebar.sectionBottom": [
+      0,
+      4096
+    ],
+    "finder.scrollbarWidth": [
+      1,
+      4096
+    ],
+    "finder.scrollbarRadius": [
+      1,
+      4096
+    ],
+    "finder.sidebar.selectionRadius": [
+      1,
+      4096
+    ],
+    "finder.hoverDurationMs": [
+      0,
+      4096
+    ],
+    "finder.sidebar.iconInset": [
+      0,
+      4096
+    ],
+    "finder.sidebar.iconSize": [
+      1,
+      4096
+    ],
+    "finder.sidebar.iconStroke": [
+      0,
+      4096
+    ],
+    "finder.sidebar.textInset": [
+      0,
+      4096
+    ],
+    "finder.sidebar.textRightInset": [
+      0,
+      4096
+    ],
+    "finder.sidebar.sectionHeight": [
+      1,
+      4096
+    ],
+    "finder.scrollbarActiveOpacity": [
+      0,
+      1
+    ],
+    "finder.type.list": [
+      8,
+      64
+    ],
+    "finder.info.sectionHeight": [
+      1,
+      4096
+    ],
+    "finder.info.disclosureInset": [
+      0,
+      4096
+    ],
+    "finder.info.disclosureSize": [
+      1,
+      4096
+    ],
+    "finder.info.sectionTitleInset": [
+      0,
+      4096
+    ],
+    "finder.info.sectionBodyInset": [
+      0,
+      4096
+    ],
+    "finder.info.sectionSpacing": [
+      0,
+      4096
+    ],
+    "finder.info.sectionBottom": [
+      0,
+      4096
+    ],
+    "finder.type.body": [
+      8,
+      64
+    ],
+    "finder.list.inset": [
+      0,
+      4096
+    ],
+    "finder.list.headerSeparatorHeight": [
+      1,
+      4096
+    ],
+    "finder.list.headerRightInset": [
+      0,
+      4096
+    ],
+    "finder.list.sortIconSize": [
+      1,
+      4096
+    ],
+    "finder.list.iconRasterSize": [
+      1,
+      4096
+    ],
+    "finder.list.topInset": [
+      0,
+      4096
+    ],
+    "finder.list.bottomInset": [
+      0,
+      4096
+    ],
+    "finder.list.selectionInset": [
+      0,
+      4096
+    ],
+    "finder.list.selectionRadius": [
+      1,
+      4096
+    ],
+    "finder.list.disclosureInset": [
+      0,
+      4096
+    ],
+    "finder.list.disclosureSize": [
+      1,
+      4096
+    ],
+    "finder.list.iconInset": [
+      0,
+      4096
+    ],
+    "finder.list.iconSize": [
+      1,
+      4096
+    ],
+    "finder.list.nameInset": [
+      0,
+      4096
+    ],
+    "finder.list.cellPadding": [
+      0,
+      4096
+    ],
+    "finder.grid.inset": [
+      0,
+      4096
+    ],
+    "finder.grid.cellHeight": [
+      1,
+      4096
+    ],
+    "finder.grid.selectionInset": [
+      0,
+      4096
+    ],
+    "finder.grid.selectionRadius": [
+      1,
+      4096
+    ],
+    "finder.grid.iconTop": [
+      0,
+      4096
+    ],
+    "finder.grid.iconSize": [
+      1,
+      4096
+    ],
+    "finder.grid.labelInset": [
+      0,
+      4096
+    ],
+    "finder.grid.labelTop": [
+      0,
+      4096
+    ],
+    "finder.grid.labelHeight": [
+      1,
+      4096
+    ],
+    "finder.emptyStateGap": [
+      0,
+      4096
+    ],
+    "finder.emptyStateIconSize": [
+      1,
+      4096
+    ],
+    "finder.emptyStateIconStroke": [
+      0,
+      4096
+    ],
+    "finder.list.nameRatio": [
+      0.1,
+      0.8
+    ],
+    "finder.list.kindRatio": [
+      0.05,
+      0.6
+    ],
+    "finder.list.headerHeight": [
+      1,
+      4096
+    ],
+    "finder.list.headerNameInset": [
+      0,
+      4096
+    ],
+    "finder.list.nameRightOffset": [
+      0,
+      4096
+    ],
+    "finder.grid.minimumCellWidth": [
+      1,
+      4096
+    ],
+    "finder.list.menuAnchorY": [
+      0,
+      4096
+    ],
+    "finder.list.menuBottomInset": [
+      0,
+      4096
+    ],
+    "finder.list.menuAnchorX": [
+      0,
+      4096
+    ],
+    "finder.type.title": [
+      8,
+      64
+    ],
+    "finder.info.width": [
+      1,
+      4096
+    ],
+    "finder.info.height": [
+      1,
+      4096
+    ],
+    "finder.info.minimumWidth": [
+      1,
+      4096
+    ],
+    "finder.info.minimumHeight": [
+      1,
+      4096
+    ],
+    "finder.info.radius": [
+      1,
+      4096
+    ],
+    "finder.info.titlebarHeight": [
+      1,
+      4096
+    ],
+    "finder.info.trafficInset": [
+      0,
+      4096
+    ],
+    "finder.info.titleInset": [
+      0,
+      4096
+    ],
+    "finder.info.summaryHeight": [
+      1,
+      4096
+    ],
+    "finder.info.summaryIconInset": [
+      0,
+      4096
+    ],
+    "finder.info.summaryIconTop": [
+      0,
+      4096
+    ],
+    "finder.info.summaryIconSize": [
+      1,
+      4096
+    ],
+    "finder.info.summaryRasterSize": [
+      1,
+      4096
+    ],
+    "finder.info.summaryTextInset": [
+      0,
+      4096
+    ],
+    "finder.info.summaryTextTop": [
+      0,
+      4096
+    ],
+    "finder.info.summaryRightInset": [
+      0,
+      4096
+    ],
+    "finder.info.summaryNameTop": [
+      0,
+      4096
+    ],
+    "finder.info.summaryDetailTop": [
+      0,
+      4096
+    ],
+    "finder.info.rowGap": [
+      0,
+      4096
+    ],
+    "finder.info.labelWidth": [
+      1,
+      4096
+    ],
+    "finder.info.flagsInset": [
+      0,
+      4096
+    ],
+    "finder.info.flagsTopPadding": [
+      0,
+      4096
+    ],
+    "finder.info.fieldHeight": [
+      1,
+      4096
+    ],
+    "finder.info.fieldRadius": [
+      1,
+      4096
+    ],
+    "finder.info.applicationRadius": [
+      1,
+      4096
+    ],
+    "finder.info.applicationIconInset": [
+      0,
+      4096
+    ],
+    "finder.info.applicationIconTop": [
+      0,
+      4096
+    ],
+    "finder.info.applicationIconSize": [
+      1,
+      4096
+    ],
+    "finder.info.applicationTextInset": [
+      0,
+      4096
+    ],
+    "finder.info.previewHeight": [
+      1,
+      4096
+    ],
+    "finder.info.previewImageHeight": [
+      1,
+      4096
+    ],
+    "finder.info.previewRasterWidth": [
+      1,
+      4096
+    ],
+    "finder.info.previewRasterHeight": [
+      1,
+      4096
+    ],
+    "finder.info.previewIconWidth": [
+      1,
+      4096
+    ],
+    "finder.info.previewIconHeight": [
+      1,
+      4096
+    ],
+    "finder.info.previewIconRasterSize": [
+      1,
+      4096
+    ],
+    "finder.info.cascadeX": [
+      0,
+      4096
+    ],
+    "finder.info.cascadeY": [
+      0,
+      4096
+    ],
+    "finder.info.expandThreshold": [
+      0,
+      4096
+    ],
+    "finder.info.expandedHeight": [
+      1,
+      4096
+    ],
+    "finder.info.collapsedHeight": [
+      1,
+      4096
+    ],
+    "finder.info.titleRightInset": [
+      0,
+      4096
+    ],
+    "finder.info.applicationRightOffset": [
+      0,
+      4096
+    ],
+    "finder.type.caption": [
+      8,
+      64
+    ],
+    "finder.type.previewTitle": [
+      8,
+      64
+    ],
+    "finder.trafficInset": [
+      0,
+      4096
+    ],
+    "finder.trafficTop": [
+      0,
+      4096
+    ],
+    "finder.sidebar.bottomInset": [
+      0,
+      4096
+    ],
+    "finder.sidebar.inset": [
+      0,
+      4096
+    ],
+    "finder.toolbar.inset": [
+      0,
+      4096
+    ],
+    "finder.toolbar.gap": [
+      0,
+      4096
+    ],
+    "finder.toolbar.navigationWidth": [
+      1,
+      4096
+    ],
+    "finder.toolbar.capsuleHeight": [
+      1,
+      4096
+    ],
+    "finder.toolbar.buttonWidth": [
+      1,
+      4096
+    ],
+    "finder.toolbar.buttonHeight": [
+      1,
+      4096
+    ],
+    "finder.toolbar.navigationSeparatorHeight": [
+      1,
+      4096
+    ],
+    "finder.toolbar.navigationSeparatorTop": [
+      0,
+      4096
+    ],
+    "finder.toolbar.locationIconSize": [
+      1,
+      4096
+    ],
+    "finder.toolbar.locationIconGap": [
+      0,
+      4096
+    ],
+    "finder.toolbar.minimumTitleWidth": [
+      1,
+      4096
+    ],
+    "finder.toolbar.titleGap": [
+      0,
+      4096
+    ],
+    "finder.toolbar.viewsWidth": [
+      1,
+      4096
+    ],
+    "finder.toolbar.viewButtonWidth": [
+      1,
+      4096
+    ],
+    "finder.toolbar.viewButtonHeight": [
+      1,
+      4096
+    ],
+    "finder.toolbar.sortWidth": [
+      1,
+      4096
+    ],
+    "finder.toolbar.sortArrowX": [
+      0,
+      4096
+    ],
+    "finder.toolbar.sortArrowY": [
+      0,
+      4096
+    ],
+    "finder.toolbar.sortArrowSize": [
+      1,
+      4096
+    ],
+    "finder.toolbar.searchTextInset": [
+      0,
+      4096
+    ],
+    "finder.path.inset": [
+      0,
+      4096
+    ],
+    "finder.path.topInset": [
+      0,
+      4096
+    ],
+    "finder.path.fieldHeight": [
+      1,
+      4096
+    ],
+    "finder.path.textInset": [
+      0,
+      4096
+    ],
+    "finder.path.newWindowSize": [
+      1,
+      4096
+    ],
+    "finder.document.cellPadding": [0, 24],
+    "finder.document.loadDelayMs": [1, 600],
+    "finder.quickLook.screenFraction": [0.5, 1],
+    "finder.preview.inset": [
+      0,
+      4096
+    ],
+    "finder.preview.gap": [
+      0,
+      4096
+    ],
+    "finder.preview.minimumSpacer": [
+      0,
+      4096
+    ],
+    "finder.preview.imageHeight": [
+      1,
+      4096
+    ],
+    "finder.preview.rasterWidth": [
+      1,
+      4096
+    ],
+    "finder.preview.rasterHeight": [
+      1,
+      4096
+    ],
+    "finder.preview.iconSize": [
+      1,
+      4096
+    ],
+    "finder.preview.iconRasterSize": [
+      1,
+      4096
+    ],
+    "finder.preview.titleLines": [
+      0,
+      4096
+    ],
+    "finder.preview.separatorGap": [
+      0,
+      4096
+    ],
+    "finder.preview.emptyBottomInset": [
+      0,
+      4096
+    ],
+    "finder.sidebar.resizeHitWidth": [
+      1,
+      4096
+    ],
+    "finder.dialog.renameWidth": [
+      1,
+      4096
+    ],
+    "finder.dialog.radius": [
+      1,
+      4096
+    ],
+    "finder.dialog.fieldRadius": [
+      1,
+      4096
+    ],
+    "finder.sidebar.gradientExtent": [
+      0,
+      4096
+    ],
+    "finder.toolbar.wideMinimumWidth": [
+      1,
+      4096
+    ],
+    "finder.toolbar.expandedMinimumWidth": [
+      1,
+      4096
+    ],
+    "finder.toolbar.compactOptionsWidth": [
+      1,
+      4096
+    ],
+    "finder.toolbar.searchWidth": [
+      1,
+      4096
+    ],
+    "finder.path.height": [
+      1,
+      4096
+    ],
+    "finder.path.rightOffset": [
+      0,
+      4096
+    ],
+    "finder.preview.minimumWidth": [
+      1,
+      4096
+    ],
+    "finder.preview.maximumWidth": [
+      1,
+      4096
+    ],
+    "finder.preview.widthRatio": [
+      0.1,
+      0.6
+    ],
+    "finder.statusHeight": [
+      1,
+      4096
+    ],
+    "finder.sidebar.minimumWidth": [
+      1,
+      4096
+    ],
+    "finder.sidebar.maximumWidth": [
+      1,
+      4096
+    ],
+    "finder.resizeHitWidth": [
+      1,
+      4096
+    ],
+    "finder.rowHeight": [
+      1,
+      4096
+    ],
+    "finder.sidebarRowHeight": [
+      1,
+      4096
+    ],
+    "finder.toolbarHeight": [
+      1,
+      4096
+    ],
+    "finder.cornerRadius": [
+      1,
+      4096
+    ],
+    "finder.previewMinimumWidth": [
+      1,
+      4096
+    ],
+    "finder.windowHeight": [
+      1,
+      4096
+    ],
+    "finder.windowWidth": [
+      1,
+      4096
+    ],
+    "finder.sidebarWidth": [
+      1,
+      4096
+    ],
+    "finder.minimumWidth": [
+      1,
+      4096
+    ],
+    "finder.minimumHeight": [
+      1,
+      4096
+    ],
+    "finder.controlSize": [
+      1,
+      4096
+    ],
+    "dock.fallbackCornerRatio": [0.05, 0.5],
+    "dock.fallbackArtworkRatio": [0.25, 1],
+    "dock.referenceIcon": [
+      12,
+      256
+    ],
+    "dock.defaultIcon": [
+      12,
+      256
+    ],
+    "dock.minimumUserIcon": [
+      12,
+      256
+    ],
+    "dock.maximumUserIcon": [
+      12,
+      256
+    ],
+    "dock.defaultMagnificationPercent": [
+      100,
+      600
+    ],
+    "dock.minimumMagnificationPercent": [
+      100,
+      600
+    ],
+    "dock.maximumMagnificationPercent": [
+      100,
+      600
+    ],
+    "dock.indicatorRadius": [
+      0.5,
+      8
+    ],
+    "dock.indicatorInset": [
+      1,
+      48
+    ],
+    "dock.badgeMinimumSize": [
+      4,
+      64
+    ],
+    "dock.badgeSizeRatio": [
+      0.1,
+      1
+    ],
+    "dock.badgeRadius": [
+      0,
+      32
+    ],
+    "dock.badgeGlyphInset": [
+      0,
+      16
+    ],
+    "dock.tooltipFont": [
+      8,
+      48
+    ],
+    "dock.tooltipMaximumWidth": [
+      40,
+      1024
+    ],
+    "dock.tooltipTextPadding": [
+      0,
+      128
+    ],
+    "dock.tooltipHeight": [
+      16,
+      96
+    ],
+    "dock.menuAnchorGap": [
+      0,
+      64
+    ],
+    "dock.menuFadeInMs": [
+      1,
+      1000
+    ],
+    "dock.menuFadeOutMs": [
+      1,
+      1000
+    ],
+    "dock.tooltipGap": [
+      0,
+      128
+    ],
+    "dock.tooltipRadius": [
+      0,
+      48
+    ],
+    "dock.tooltipScreenInset": [
+      0,
+      64
+    ],
+    "dock.tooltipVisibleThreshold": [
+      0,
+      1
+    ],
+    "dock.edgeHitWidth": [
+      1,
+      32
+    ],
+    "dock.autoHideHitSlop": [
+      0,
+      64
+    ],
+    "dock.autoHideDelayMs": [
+      0,
+      5000
+    ],
+    "dock.captureVisibleThreshold": [
+      0,
+      1
+    ],
+    "dock.minimizeVisibleThreshold": [
+      0,
+      1
+    ],
+    "widget.grid.cell": [
+      96,
+      512
+    ],
+    "widget.battery.listRows": [
+      2,
+      8
+    ],
+    "widget.weather.hourlySlots": [
+      1,
+      12
+    ],
+    "widget.weather.dailySlots": [
+      1,
+      7
+    ],
+    "widget.weather.summaryDividerRatio": [
+      0,
+      1
+    ],
+    "widget.weather.dailyDividerRatio": [
+      0,
+      1
+    ],
+    "widget.weather.hourlyTopRatio": [
+      0,
+      1
+    ],
+    "widget.weather.hourlyIconOffsetRatio": [
+      0,
+      1
+    ],
+    "widget.weather.hourlyTemperatureOffsetRatio": [
+      0,
+      1
+    ],
+    "widget.weather.largeLocationFontRatio": [
+      0.01,
+      0.4
+    ],
+    "widget.weather.largeTemperatureFontRatio": [
+      0.01,
+      0.4
+    ],
+    "widget.weather.compactConditionFontRatio": [
+      0.01,
+      0.4
+    ],
+    "widget.weather.wideConditionFontRatio": [
+      0.01,
+      0.4
+    ],
+    "widget.weather.largeConditionFontRatio": [
+      0.01,
+      0.4
+    ],
+    "widget.weather.conditionGapRatio": [
+      0,
+      1
+    ],
+    "widget.weather.largeRangeFontRatio": [
+      0.01,
+      0.4
+    ],
+    "widget.weather.largeHourlyFontRatio": [
+      0.01,
+      0.4
+    ],
+    "widget.weather.largeDailyLabelFontRatio": [
+      0.01,
+      0.4
+    ],
+    "widget.weather.largeDailyTemperatureFontRatio": [
+      0.01,
+      0.4
+    ],
+    "widget.clock.cardInsetRatio": [
+      0,
+      1
+    ],
+    "widget.clock.faceInsetRatio": [
+      0,
+      1
+    ],
+    "widget.clock.dialInsetRatio": [
+      0,
+      1
+    ],
+    "widget.clock.dialRadiusRatio": [
+      0,
+      1
+    ],
+    "widget.clock.cityLabelHeightRatio": [
+      0,
+      1
+    ],
+    "widget.clock.cityLabelGapRatio": [
+      0,
+      1
+    ],
+    "widget.grid.gap": [
+      4,
+      64
+    ],
+    "widget.cornerRadius": [
+      8,
+      128
+    ],
+    "widget.grid.minimumGap": [
+      1,
+      64
+    ],
+    "widget.grid.maximumGap": [
+      1,
+      128
+    ],
+    "widget.grid.referenceScreenHeight": [
+      240,
+      4320
+    ],
+    "widget.grid.minimumScreenFactor": [
+      0.1,
+      1
+    ],
+    "widget.grid.maximumScreenFactor": [
+      1,
+      4
+    ],
+    "widget.grid.screenAdaptation": [
+      0,
+      1
+    ],
+    "finder.separatorWidth": [
+      0.5,
+      4
+    ],
+    "finder.tabs.height": [
+      20,
+      64
+    ],
+    "finder.tabs.minimumWidth": [
+      60,
+      320
+    ],
+    "finder.tabs.maximumWidth": [
+      120,
+      640
+    ],
+    "finder.tabs.labelInset": [
+      4,
+      64
+    ],
+    "finder.tabs.closeWidth": [
+      18,
+      48
+    ],
+    "finder.tabs.addWidth": [
+      20,
+      64
+    ],
+    "finder.columns.width": [
+      140,
+      640
+    ],
+    "finder.columns.labelRightInset": [
+      12,
+      64
+    ],
+    "finder.gallery.previewInset": [
+      4,
+      96
+    ],
+    "finder.gallery.rasterSize": [
+      256,
+      4096
+    ],
+    "finder.gallery.fallbackRatio": [
+      0.1,
+      0.9
+    ],
+    "finder.gallery.iconRasterSize": [
+      64,
+      1024
+    ],
+    "finder.gallery.detailsWidth": [
+      120,
+      400
+    ],
+    "finder.gallery.detailsMinimumWidth": [
+      320,
+      1600
+    ],
+    "finder.gallery.detailInset": [
+      4,
+      64
+    ],
+    "finder.gallery.detailGap": [
+      4,
+      40
+    ],
+    "finder.gallery.stripHeight": [
+      72,
+      240
+    ],
+    "finder.gallery.tileGap": [
+      0,
+      24
+    ],
+    "finder.gallery.stripInset": [
+      0,
+      64
+    ],
+    "finder.gallery.tileWidth": [
+      56,
+      240
+    ],
+    "finder.gallery.tileInset": [
+      0,
+      24
+    ],
+    "finder.gallery.thumbnailSize": [
+      32,
+      160
+    ],
+    "finder.gallery.thumbnailRasterSize": [
+      64,
+      512
+    ],
+    "finder.gallery.labelBottom": [
+      2,
+      32
+    ],
+    "finder.columns.previewInset": [
+      4,
+      64
+    ],
+    "finder.columns.previewGap": [
+      4,
+      40
+    ],
+    "finder.columns.previewRasterSize": [
+      128,
+      4096
+    ],
+    "finder.columns.previewIconSize": [
+      32,
+      320
+    ],
+    "finder.columns.previewTitleLines": [
+      1,
+      8
+    ],
+    "finder.sidebar.dragScrollIntervalMs": [
+      8,
+      100
+    ],
+    "finder.sidebar.dragEdge": [
+      8,
+      100
+    ],
+    "finder.sidebar.dragScrollStep": [
+      1,
+      80
+    ],
+    "finder.sidebar.insertionInset": [
+      0,
+      60
+    ],
+    "finder.sidebar.insertionWidth": [
+      1,
+      8
+    ],
+    "finder.drag.iconSize": [
+      16,
+      192
+    ],
+    "finder.drag.targetStroke": [
+      1,
+      8
+    ],
+    "finder.search.debounceMs": [
+      0,
+      1000
+    ],
+    "finder.search.statusHeight": [
+      20,
+      80
+    ],
+    "menu.nativeRasterMinimumWidth": [
+      1,
+      600
+    ],
+    "menu.nativeRasterMaximumWidth": [
+      24,
+      1600
+    ],
+    "menu.nativeRasterMinimumHeight": [
+      1,
+      100
+    ],
+    "menu.nativeRasterMaximumHeight": [
+      18,
+      300
+    ],
+    "finder.info.summaryIconHeight": [
+      1,
+      256
+    ],
+    "finder.info.summaryNameRightOffset": [
+      0,
+      512
+    ],
+    "finder.info.summaryDetailRightOffset": [
+      0,
+      512
+    ],
+    "finder.iconDefaultStroke": [
+      0.25,
+      8
+    ],
+    "finder.iconDefaultSize": [
+      8,
+      128
+    ],
+    "finder.group.headerHeight": [
+      20,
+      100
+    ],
+    "finder.group.iconHeaderInset": [
+      0,
+      60
+    ],
+    "motion.windowOpenMs": [
+      0,
+      3000
+    ],
+    "motion.windowCloseMs": [
+      0,
+      3000
+    ],
+    "motion.minimizeMs": [
+      0,
+      3000
+    ],
+    "motion.controlExpandMs": [
+      0,
+      3000
+    ],
+    "motion.controlReturnMs": [
+      0,
+      3000
+    ],
+    "motion.controlMinimumMs": [
+      0,
+      3000
+    ],
+    "menu.barFadeOutMs": [1, 1000],
+    "motion.controlShowMs": [0, 1000],
+    "motion.controlHideMs": [0, 1000],
+    "motion.controlHeightMs": [
+      0,
+      3000
+    ],
+    "motion.barRevealMs": [
+      0,
+      3000
+    ],
+    "motion.searchResultsMs": [
+      0,
+      3000
+    ],
+    "motion.scrollbarFadeMs": [
+      0,
+      3000
+    ],
+    "motion.scrollbarIdleMs": [
+      50,
+      10000
+    ],
+    "motion.opacityEpsilon": [
+      0.0001,
+      0.1
+    ],
+    "motion.minimizeOpacityPower": [
+      0.25,
+      8
+    ],
+    "motion.minimizeFrameInset": [
+      0,
+      32
+    ],
+    "motion.minimizeTargetWidth": [
+      1,
+      256
+    ],
+    "motion.minimizeTargetHeight": [
+      1,
+      256
+    ],
+    "bar.textSize": [10, 42],
+    "bar.edgePadding": [0, 40],
+    "bar.itemPadding": [2, 40],
+    "bar.itemGap": [0, 18],
+    "bar.verticalPadding": [1, 12],
+    "bar.appWidthFraction": [0.1, 0.6],
+    "notificationPanel.preferredWidth": [280, 700],
+    "notificationPanel.margin": [0, 40],
+    "notificationPanel.anchorGap": [0, 40],
+    "spotlight.windowWidth": [410, 1200],
+    "spotlight.preferredWidth": [440, 1200],
+    "spotlight.preferredHeight": [280, 900],
+    "spotlight.compactHeight": [44, 120],
+    "spotlight.margin": [0, 80],
+    "spotlight.verticalOffset": [0, 80],
+    "spotlight.compactOffset": [0, 100],
+    "control.screenMargin": [0, 40],
+    "control.anchorGap": [0, 40],
+    "control.preferredWidth": [240, 540],
+    "control.tileHeight": [56, 104],
+    "control.tileGap": [0, 30],
+    "control.gridTop": [0, 96],
+    "control.editorPadding": [4, 30],
+    "control.editorTextSize": [10, 24],
+    "control.editorTitleSize": [10, 36],
+    "control.editorRowGap": [2, 18],
+    "control.editorGap": [6, 56],
+    "bar.height": [
+      18,
+      80
+    ],
+    "bar.hideTravel": [
+      0,
+      80
+    ],
+    "bar.edgePollMs": [
+      16,
+      1000
+    ],
+    "bar.revealDwellMs": [0, 1000],
+    "bar.trayPollMs": [
+      250,
+      10000
+    ],
+    "bar.revealEdge": [
+      0,
+      24
+    ],
+    "bar.revealInset": [
+      0,
+      24
+    ],
+    "motion.curve.out.x1": [
+      0,
+      1
+    ],
+    "motion.curve.out.y1": [
+      0,
+      1
+    ],
+    "motion.curve.out.x2": [
+      0,
+      1
+    ],
+    "motion.curve.out.y2": [
+      0,
+      1
+    ],
+    "motion.genieMs": [
+      0,
+      1200
+    ],
+    "motion.genieStripHeight": [
+      1,
+      8
+    ],
+    "motion.genieThumbnailStrips": [
+      1,
+      96
+    ],
+    "motion.curve.dockFan.x1": [0, 1],
+    "motion.curve.dockFan.y1": [0, 1],
+    "motion.curve.dockFan.x2": [0, 1],
+    "motion.curve.dockFan.y2": [0, 1],
+    "motion.curve.dockGrid.x1": [0, 1],
+    "motion.curve.dockGrid.y1": [0, 1],
+    "motion.curve.dockGrid.x2": [0, 1],
+    "motion.curve.dockGrid.y2": [0, 1],
+    "motion.genieFadeStart": [
+      0,
+      0.99
+    ],
+    "motion.curve.standard.x1": [
+      0,
+      1
+    ],
+    "motion.curve.standard.y1": [
+      0,
+      1
+    ],
+    "motion.curve.standard.x2": [
+      0,
+      1
+    ],
+    "motion.curve.standard.y2": [
+      0,
+      1
+    ],
+    "motion.settingsPageMs": [
+      1,
+      3000
+    ],
+    "motion.settingsHoverMs": [
+      1,
+      3000
+    ],
+    "motion.settingsPressMs": [
+      1,
+      3000
+    ],
+    "motion.settingsStateMs": [
+      1,
+      3000
+    ],
+    "motion.settingsScrollMs": [
+      1,
+      3000
+    ],
+    "motion.settingsScrollLongestMs": [
+      1,
+      3000
+    ],
+    "motion.settingsScrollPerPixel": [
+      0,
+      4
+    ],
+    "widget.dictionary.compactInsetX": [
+      0.03,
+      0.22
+    ],
+    "widget.dictionary.wideInsetX": [
+      0.03,
+      0.15
+    ],
+    "widget.dictionary.insetY": [
+      0.001,
+      0.95
+    ],
+    "widget.dictionary.wideHeaderFraction": [
+      0.25,
+      0.6
+    ],
+    "widget.dictionary.titleHeight": [
+      0.001,
+      0.95
+    ],
+    "widget.dictionary.phoneticTop": [
+      0.001,
+      0.95
+    ],
+    "widget.dictionary.phoneticHeight": [
+      0.001,
+      0.95
+    ],
+    "widget.dictionary.partTop": [
+      0.001,
+      0.95
+    ],
+    "widget.dictionary.partHeight": [
+      0.001,
+      0.95
+    ],
+    "widget.dictionary.footerTop": [
+      0.001,
+      0.95
+    ],
+    "widget.dictionary.footerHeight": [
+      0.001,
+      0.95
+    ],
+    "widget.dictionary.buttonWidth": [
+      0.1,
+      0.4
+    ],
+    "widget.dictionary.columnGap": [
+      0.01,
+      0.1
+    ],
+    "widget.dictionary.definitionTop": [
+      0.001,
+      0.95
+    ],
+    "widget.dictionary.definitionFooterGap": [
+      0.001,
+      0.95
+    ],
+    "widget.dictionary.compactTitleFont": [
+      0.025,
+      0.25
+    ],
+    "widget.dictionary.alternateTitleFont": [
+      0.025,
+      0.25
+    ],
+    "widget.dictionary.wideTitleFont": [
+      0.025,
+      0.25
+    ],
+    "widget.dictionary.phoneticFont": [
+      0.025,
+      0.25
+    ],
+    "widget.dictionary.partFont": [
+      0.025,
+      0.25
+    ],
+    "widget.dictionary.definitionFont": [
+      0.025,
+      0.25
+    ],
+    "widget.dictionary.definitionMinimumFont": [
+      0.025,
+      0.25
+    ],
+    "widget.dictionary.footerFont": [
+      0.025,
+      0.25
+    ],
+    "widget.dictionary.buttonStroke": [
+      0.001,
+      0.95
+    ],
+    "widget.dictionary.buttonRadius": [
+      0.001,
+      0.95
+    ],
+    "widget.dictionary.fitStep": [
+      1,
+      4
+    ],
+    "widget.dictionary.titleWeight": [
+      100,
+      900
+    ],
+    "widget.dictionary.bodyWeight": [
+      100,
+      900
+    ],
+    "widget.dictionary.footerWeight": [
+      100,
+      900
+    ],
+    "widget.dictionary.minimumDefinitionHeight": [
+      0.08,
+      0.3
+    ],
+    "widget.custom.minimumMargin": [
+      1,
+      64
+    ],
+    "widget.custom.margin": [
+      1,
+      64
+    ],
+    "widget.custom.minimumHeader": [
+      1,
+      64
+    ],
+    "widget.custom.headerHeight": [
+      1,
+      64
+    ],
+    "widget.custom.titleInset": [
+      1,
+      64
+    ],
+    "widget.custom.titleTop": [
+      1,
+      64
+    ],
+    "widget.custom.titleHeight": [
+      1,
+      64
+    ],
+    "widget.custom.titleFont": [
+      6,
+      36
+    ],
+    "widget.darkGlassInkOpacity": [
+      0,
+      1
+    ],
+    "widget.darkSolidInkOpacity": [
+      0,
+      1
+    ],
+    "dock.stack.imageCacheCount": [
+      32,
+      2048
+    ],
+    "dock.stack.reloadDelayMs": [
+      10,
+      2000
+    ],
+    "dock.stack.springOpenMs": [
+      100,
+      3000
+    ],
+    "dock.stack.fanCapacity": [
+      1,
+      24
+    ],
+    "dock.stack.maximumEntries": [
+      64,
+      100000
+    ],
+    "dock.stack.scanBudgetMs": [
+      100,
+      30000
+    ],
+    "dock.stack.screenInset": [
+      0,
+      100
+    ],
+    "dock.stack.margin": [
+      4,
+      64
+    ],
+    "dock.stack.headerHeight": [
+      24,
+      120
+    ],
+    "dock.stack.footerHeight": [
+      24,
+      100
+    ],
+    "dock.stack.cellWidth": [
+      64,
+      240
+    ],
+    "dock.stack.cellHeight": [
+      80,
+      260
+    ],
+    "dock.stack.anchorGap": [
+      0,
+      64
+    ],
+    "dock.stack.fanStep": [
+      32,
+      120
+    ],
+    "dock.stack.fanWidth": [
+      200,
+      1000
+    ],
+    "dock.stack.maximumColumns": [
+      1,
+      16
+    ],
+    "dock.stack.maximumRows": [
+      1,
+      24
+    ],
+    "dock.stack.borderInset": [
+      0,
+      8
+    ],
+    "dock.stack.backWidth": [
+      20,
+      80
+    ],
+    "dock.stack.radius": [
+      4,
+      64
+    ],
+    "dock.stack.fanLabelRadius": [
+      4,
+      36
+    ],
+    "dock.stack.iconSize": [
+      32,
+      160
+    ],
+    "dock.stack.fanArcRadius": [
+      3000,
+      10000
+    ],
+    "dock.stack.iconTop": [
+      0,
+      40
+    ],
+    "dock.stack.font": [
+      9,
+      24
+    ],
+    "dock.stack.titleFont": [
+      10,
+      32
+    ],
+    "dock.stack.backFont": [
+      16,
+      48
+    ],
+    "dock.stack.fanLabelGap": [
+      0,
+      40
+    ],
+    "dock.stack.fanLabelPadding": [
+      2,
+      40
+    ],
+    "dock.stack.fanLabelHeight": [
+      18,
+      64
+    ],
+    "dock.stack.imageBatchCount": [
+      1,
+      128
+    ],
+    "dock.stack.selectionOpacity": [
+      0,
+      1
+    ],
+    "dock.stack.selectionInset": [
+      0,
+      24
+    ],
+    "dock.stack.selectionRadius": [
+      0,
+      40
+    ],
+    "dock.stack.nameInset": [
+      0,
+      24
+    ],
+    "dock.stack.nameGap": [
+      0,
+      24
+    ],
+    "dock.stack.nameHeight": [
+      16,
+      72
+    ],
+    "dock.stack.scrollMinimum": [
+      8,
+      100
+    ],
+    "dock.stack.scrollWidth": [
+      1,
+      16
+    ],
+    "dock.stack.scrollInset": [
+      0,
+      24
+    ],
+    "dock.stack.dragIconSize": [
+      24,
+      160
+    ],
+    "dock.stack.wheelRows": [
+      0.2,
+      10
+    ],
+    "dock.stack.listMaximumEntries": [
+      16,
+      2000
+    ],
+    "dock.stack.listMaximumDepth": [
+      1,
+      64
+    ],
+    "dock.stack.gridOpenMs": [
+      0,
+      1000
+    ],
+    "dock.stack.gridCloseMs": [
+      0,
+      1000
+    ],
+    "dock.stack.fanOpenMs": [
+      0,
+      1000
+    ],
+    "dock.stack.fanCloseMs": [
+      0,
+      1000
+    ],
+    "dock.stack.transitionMinimumScale": [
+      0.01,
+      1
+    ],
+    "dock.stack.anchorReplayMs": [
+      50,
+      1000
+    ],
+    "dock.stack.fanIconSize": [
+      24,
+      128
+    ],
+    "dock.stack.fanArrowFont": [
+      20,
+      64
+    ],
+    "dock.stack.pointerWidth": [
+      8,
+      80
+    ],
+    "dock.stack.pointerDepth": [
+      4,
+      40
+    ],
+    "dock.stack.pointerOverlap": [
+      0.5,
+      8
+    ],
+    "dock.stack.previewCacheCount": [
+      8,
+      256
+    ],
+    "dock.stack.previewPixels": [
+      64,
+      512
+    ],
+    "dock.stack.previewLayers": [
+      1,
+      6
+    ],
+    "dock.stack.previewImageRatio": [
+      0.3,
+      0.9
+    ],
+    "dock.stack.previewLayerStep": [
+      0,
+      0.1
+    ],
+    "dock.stack.previewRotation": [
+      -15,
+      15
+    ],
+    "dock.stack.openChevronRatio": [
+      0.3,
+      1
+    ],
+    "dock.stack.listIconPixels": [
+      16,
+      64
+    ],
+    "dock.stack.scrollHitWidth": [
+      6,
+      32
+    ],
+    "dock.recentLimit": [
+      0,
+      20
+    ],
+    "dock.separatorGap": [
+      1,
+      64
+    ],
+    "dock.separatorWidth": [
+      0.5,
+      8
+    ],
+    "dock.separatorHeightRatio": [
+      0.1,
+      1.5
+    ],
+    "finder.sidebar.glassRadius": [
+      0,
+      48
+    ],
+    "finder.glassCaptureMs": [
+      8,
+      1000
+    ]
+  },
+  "menu.rasterInset": 4,
+  "menu.rasterDisabledOpacity": 0.35,
+  "menu.nativeRasterWidth": 220,
+  "menu.nativeRasterHeight": 24,
+  "menu.nativeRasterCanvas.dark": "#2b2b2b",
+  "menu.nativeRasterCanvas.light": "#f5f5f5",
+  "motion.selectorCloseEpsilon": 0.02,
+  "widget.contextFont": 13,
+  "tray.iconSize": 32,
+  "tray.iconXRatio": 0.09375,
+  "tray.iconYRatio": 0.21875,
+  "tray.iconWidthRatio": 0.8125,
+  "tray.iconHeightRatio": 0.5625,
+  "tray.powerPollMs": 2000,
+  "finder.type.small": 12,
+  "finder.type.sidebar": 13,
+  "finder.sidebar.rowGap": 1,
+  "finder.sidebar.sectionInset": 8,
+  "finder.sidebar.sectionBottom": 8,
+  "finder.scrollbarWidth": 6,
+  "finder.scrollbarRadius": 3,
+  "finder.sidebar.selectionRadius": 9,
+  "finder.hoverDurationMs": 100,
+  "finder.sidebar.iconInset": 10,
+  "finder.sidebar.iconSize": 22,
+  "finder.sidebar.iconStroke": 1.7,
+  "finder.sidebar.textInset": 36,
+  "finder.sidebar.textRightInset": 10,
+  "finder.sidebar.sectionHeight": 34,
+  "finder.scrollbarActiveOpacity": 0.8,
+  "finder.type.list": 13,
+  "finder.info.sectionHeight": 34,
+  "finder.info.disclosureInset": 15,
+  "finder.info.disclosureSize": 12,
+  "finder.info.sectionTitleInset": 35,
+  "finder.info.sectionBodyInset": 20,
+  "finder.info.sectionSpacing": 5,
+  "finder.info.sectionBottom": 14,
+  "finder.type.body": 13,
+  "finder.list.inset": 10,
+  "finder.list.headerSeparatorHeight": 16,
+  "finder.list.headerRightInset": 10,
+  "finder.list.sortIconSize": 12,
+  "finder.list.iconRasterSize": 64,
+  "finder.list.topInset": 2,
+  "finder.list.bottomInset": 8,
+  "finder.list.selectionInset": 10,
+  "finder.list.selectionRadius": 7,
+  "finder.list.disclosureInset": 6,
+  "finder.list.disclosureSize": 10,
+  "finder.list.iconInset": 18,
+  "finder.list.iconSize": 16,
+  "finder.list.nameInset": 38,
+  "finder.list.cellPadding": 8,
+  "finder.grid.inset": 14,
+  "finder.grid.cellHeight": 112,
+  "finder.grid.selectionInset": 4,
+  "finder.grid.selectionRadius": 10,
+  "finder.grid.iconTop": 12,
+  "finder.grid.iconSize": 54,
+  "finder.grid.labelInset": 8,
+  "finder.grid.labelTop": 73,
+  "finder.grid.labelHeight": 32,
+  "finder.emptyStateGap": 12,
+  "finder.emptyStateIconSize": 42,
+  "finder.emptyStateIconStroke": 1.3,
+  "finder.list.nameRatio": 0.46,
+  "finder.list.kindRatio": 0.23,
+  "finder.list.headerHeight": 28,
+  "finder.list.headerNameInset": 35,
+  "finder.list.nameRightOffset": 46,
+  "finder.grid.minimumCellWidth": 116,
+  "finder.list.menuAnchorY": 40,
+  "finder.list.menuBottomInset": 20,
+  "finder.list.menuAnchorX": 32,
+  "finder.type.title": 14,
+  "finder.info.width": 430,
+  "finder.info.height": 800,
+  "finder.info.minimumWidth": 390,
+  "finder.info.minimumHeight": 400,
+  "finder.info.radius": 22,
+  "finder.info.titlebarHeight": 48,
+  "finder.info.trafficInset": 16,
+  "finder.info.titleInset": 104,
+  "finder.info.summaryHeight": 94,
+  "finder.info.summaryIconInset": 20,
+  "finder.info.summaryIconTop": 22,
+  "finder.info.summaryIconSize": 42,
+  "finder.info.summaryRasterSize": 96,
+  "finder.info.summaryTextInset": 78,
+  "finder.info.summaryTextTop": 19,
+  "finder.info.summaryRightInset": 20,
+  "finder.info.summaryNameTop": 21,
+  "finder.info.summaryDetailTop": 47,
+  "finder.info.rowGap": 7,
+  "finder.info.labelWidth": 66,
+  "finder.info.flagsInset": 73,
+  "finder.info.flagsTopPadding": 10,
+  "finder.info.fieldHeight": 34,
+  "finder.info.fieldRadius": 9,
+  "finder.info.applicationRadius": 7,
+  "finder.info.applicationIconInset": 10,
+  "finder.info.applicationIconTop": 7,
+  "finder.info.applicationIconSize": 20,
+  "finder.info.applicationTextInset": 38,
+  "finder.info.previewHeight": 190,
+  "finder.info.previewImageHeight": 174,
+  "finder.info.previewRasterWidth": 650,
+  "finder.info.previewRasterHeight": 450,
+  "finder.info.previewIconWidth": 88,
+  "finder.info.previewIconHeight": 100,
+  "finder.info.previewIconRasterSize": 160,
+  "finder.info.cascadeX": 45,
+  "finder.info.cascadeY": 30,
+  "finder.info.expandThreshold": 850,
+  "finder.info.expandedHeight": 900,
+  "finder.info.collapsedHeight": 650,
+  "finder.info.titleRightInset": 20,
+  "finder.info.applicationRightOffset": 48,
+  "finder.type.caption": 11,
+  "finder.type.previewTitle": 16,
+  "finder.trafficInset": 18,
+  "finder.trafficTop": 19,
+  "finder.sidebar.bottomInset": 12,
+  "finder.sidebar.inset": 10,
+  "finder.toolbar.inset": 8,
+  "finder.toolbar.gap": 6,
+  "finder.toolbar.navigationWidth": 72,
+  "finder.toolbar.capsuleHeight": 36,
+  "finder.toolbar.buttonWidth": 36,
+  "finder.toolbar.buttonHeight": 34,
+  "finder.toolbar.navigationSeparatorHeight": 20,
+  "finder.toolbar.navigationSeparatorTop": 7,
+  "finder.toolbar.locationIconSize": 16,
+  "finder.toolbar.locationIconGap": 6,
+  "finder.toolbar.minimumTitleWidth": 30,
+  "finder.toolbar.titleGap": 2,
+  "finder.toolbar.viewsWidth": 140,
+  "finder.toolbar.viewButtonWidth": 35,
+  "finder.toolbar.viewButtonHeight": 32,
+  "finder.toolbar.sortWidth": 46,
+  "finder.toolbar.sortArrowX": 33,
+  "finder.toolbar.sortArrowY": 14,
+  "finder.toolbar.sortArrowSize": 8,
+  "finder.toolbar.searchTextInset": 33,
+  "finder.path.inset": 8,
+  "finder.path.topInset": 2,
+  "finder.path.fieldHeight": 28,
+  "finder.path.textInset": 14,
+  "finder.path.newWindowSize": 28,
+  "finder.document.cellPadding": 4,
+  "finder.document.loadDelayMs": 90,
+  "finder.quickLook.screenFraction": 0.9,
+  "finder.preview.inset": 20,
+  "finder.preview.gap": 12,
+  "finder.preview.minimumSpacer": 12,
+  "finder.preview.imageHeight": 180,
+  "finder.preview.rasterWidth": 600,
+  "finder.preview.rasterHeight": 480,
+  "finder.preview.iconSize": 96,
+  "finder.preview.iconRasterSize": 96,
+  "finder.preview.titleLines": 3,
+  "finder.preview.separatorGap": 12,
+  "finder.preview.emptyBottomInset": 20,
+  "finder.sidebar.resizeHitWidth": 6,
+  "finder.goto.width": 460,
+  "finder.goto.minimumHeight": 50,
+  "finder.goto.topOffset": 50,
+  "finder.goto.headerHeight": 36,
+  "finder.goto.fieldInset": 14,
+  "finder.goto.fieldFont": 15,
+  "finder.goto.closeWidth": 48,
+  "finder.goto.rowHeight": 22,
+  "finder.goto.minResultsHeight": 144,
+  "finder.goto.maxResultsHeight": 300,
+  "finder.goto.visibleRows": 5.3,
+  "finder.goto.resizeMs": 100,
+  "finder.dialog.renameWidth": 360,
+  "finder.dialog.radius": 14,
+  "finder.dialog.fieldRadius": 6,
+  "finder.sidebar.gradientExtent": 32,
+  "finder.toolbar.wideMinimumWidth": 900,
+  "finder.toolbar.expandedMinimumWidth": 1100,
+  "finder.toolbar.compactOptionsWidth": 38,
+  "finder.toolbar.searchWidth": 210,
+  "finder.path.height": 38,
+  "finder.path.rightOffset": 54,
+  "finder.preview.minimumWidth": 240,
+  "finder.preview.maximumWidth": 300,
+  "finder.preview.widthRatio": 0.29,
+  "finder.statusHeight": 24,
+  "finder.sidebar.minimumWidth": 160,
+  "finder.sidebar.maximumWidth": 300,
+  "finder.resizeHitWidth": 5,
+  "finder.scrollbar.dark": "#666666",
+  "finder.scrollbar.light": "#909090",
+  "finder.sidebarSelection.dark": "#454545",
+  "finder.sidebarSelection.light": "#c9c9cc",
+  "finder.sidebarHover.dark": "#343434",
+  "finder.sidebarHover.light": "#dddddf",
+  "finder.rowHover.dark": "#363636",
+  "finder.rowHover.light": "#e8e8eb",
+  "finder.gridSelection.dark": "#304763",
+  "finder.gridSelection.light": "#c7ddfa",
+  "finder.gridHover.dark": "#303030",
+  "finder.gridHover.light": "#ececee",
+  "finder.selectedText.dark": "#ffffff",
+  "finder.selectedText.light": "#ffffff",
+  "finder.field.dark": "#181818",
+  "finder.field.light": "#ffffff",
+  "finder.error.dark": "#ff8c83",
+  "finder.error.light": "#c72b24",
+  "finder.windowBorder.dark": "#494949",
+  "finder.windowBorder.light": "#b7b7bb",
+  "finder.dialogButton.dark": "#454545",
+  "finder.dialogButton.light": "#e7e7e9",
+  "finder.dialog.dark": "#323232",
+  "finder.dialog.light": "#f4f4f6",
+  "finder.dialogBorder.dark": "#606060",
+  "finder.dialogBorder.light": "#b8b8bd",
+  "metricRelations": [
+    {
+      "name": "popup time range",
+      "kind": "ordered",
+      "keys": [
+        "motion.popupMinimumDeltaMs",
+        "motion.popupMaximumDeltaMs"
+      ]
+    },
+    {
+      "name": "Finder width",
+      "kind": "ordered",
+      "keys": [
+        "finder.minimumWidth",
+        "finder.windowWidth"
+      ]
+    },
+    {
+      "name": "Finder height",
+      "kind": "ordered",
+      "keys": [
+        "finder.minimumHeight",
+        "finder.windowHeight"
+      ]
+    },
+    {
+      "name": "Finder sidebar",
+      "kind": "ordered",
+      "keys": [
+        "finder.sidebar.minimumWidth",
+        "finder.sidebarWidth",
+        "finder.sidebar.maximumWidth"
+      ]
+    },
+    {
+      "name": "Finder preview",
+      "kind": "ordered",
+      "keys": [
+        "finder.preview.minimumWidth",
+        "finder.preview.maximumWidth"
+      ]
+    },
+    {
+      "name": "Finder info width",
+      "kind": "ordered",
+      "keys": [
+        "finder.info.minimumWidth",
+        "finder.info.width"
+      ]
+    },
+    {
+      "name": "Finder info height",
+      "kind": "ordered",
+      "keys": [
+        "finder.info.minimumHeight",
+        "finder.info.height"
+      ]
+    },
+    {
+      "name": "Finder info expanded height",
+      "kind": "ordered",
+      "keys": [
+        "finder.info.collapsedHeight",
+        "finder.info.expandThreshold",
+        "finder.info.expandedHeight"
+      ]
+    },
+    {
+      "name": "Finder responsive thresholds",
+      "kind": "ordered",
+      "keys": [
+        "finder.toolbar.wideMinimumWidth",
+        "finder.toolbar.expandedMinimumWidth"
+      ]
+    },
+    {
+      "name": "Finder list columns",
+      "kind": "sumAtMost",
+      "keys": [
+        "finder.list.nameRatio",
+        "finder.list.kindRatio"
+      ],
+      "maximum": 0.95
+    },
+    {
+      "name": "Tray icon horizontal bounds",
+      "kind": "sumAtMost",
+      "keys": [
+        "tray.iconXRatio",
+        "tray.iconWidthRatio"
+      ],
+      "maximum": 1
+    },
+    {
+      "name": "Tray icon vertical bounds",
+      "kind": "sumAtMost",
+      "keys": [
+        "tray.iconYRatio",
+        "tray.iconHeightRatio"
+      ],
+      "maximum": 1
+    },
+    {
+      "name": "Dock user icon range",
+      "kind": "ordered",
+      "keys": [
+        "dock.minimumUserIcon",
+        "dock.defaultIcon",
+        "dock.maximumUserIcon"
+      ]
+    },
+    {
+      "name": "Dock magnification range",
+      "kind": "ordered",
+      "keys": [
+        "dock.minimumMagnificationPercent",
+        "dock.defaultMagnificationPercent",
+        "dock.maximumMagnificationPercent"
+      ]
+    },
+    {
+      "name": "Widget grid gap",
+      "kind": "ordered",
+      "keys": [
+        "widget.grid.minimumGap",
+        "widget.grid.gap",
+        "widget.grid.maximumGap"
+      ]
+    },
+    {
+      "name": "Widget forecast regions",
+      "kind": "ordered",
+      "keys": [
+        "widget.weather.summaryDividerRatio",
+        "widget.weather.hourlyTopRatio",
+        "widget.weather.dailyDividerRatio"
+      ]
+    },
+    {
+      "name": "Finder tab width",
+      "kind": "ordered",
+      "keys": [
+        "finder.tabs.minimumWidth",
+        "finder.tabs.maximumWidth"
+      ]
+    },
+    {
+      "name": "native raster width",
+      "kind": "ordered",
+      "keys": [
+        "menu.nativeRasterMinimumWidth",
+        "menu.nativeRasterMaximumWidth"
+      ]
+    },
+    {
+      "name": "native raster height",
+      "kind": "ordered",
+      "keys": [
+        "menu.nativeRasterMinimumHeight",
+        "menu.nativeRasterMaximumHeight"
+      ]
+    },
+    {
+      "name": "menu bar hide within height",
+      "kind": "ordered",
+      "keys": [
+        "bar.hideTravel",
+        "bar.height"
+      ]
+    },
+    {
+      "name": "control expand duration floor",
+      "kind": "ordered",
+      "keys": [
+        "motion.controlMinimumMs",
+        "motion.controlExpandMs"
+      ]
+    },
+    {
+      "name": "control return duration floor",
+      "kind": "ordered",
+      "keys": [
+        "motion.controlMinimumMs",
+        "motion.controlReturnMs"
+      ]
+    },
+    {
+      "name": "settings wheel glide duration range",
+      "kind": "ordered",
+      "keys": [
+        "motion.settingsScrollMs",
+        "motion.settingsScrollLongestMs"
+      ]
+    },
+    {
+      "name": "dictionary body below phonetic",
+      "kind": "ordered",
+      "keys": [
+        "widget.dictionary.insetY",
+        "widget.dictionary.phoneticTop",
+        "widget.dictionary.definitionTop",
+        "widget.dictionary.footerTop"
+      ]
+    },
+    {
+      "name": "dictionary font floor",
+      "kind": "ordered",
+      "keys": [
+        "widget.dictionary.definitionMinimumFont",
+        "widget.dictionary.definitionFont"
+      ]
+    },
+    {
+      "name": "dictionary header and gap fit",
+      "kind": "sumAtMost",
+      "keys": [
+        "widget.dictionary.wideHeaderFraction",
+        "widget.dictionary.columnGap"
+      ],
+      "maximum": 0.85
+    },
+    {
+      "name": "dictionary footer fits",
+      "kind": "sumAtMost",
+      "keys": [
+        "widget.dictionary.footerTop",
+        "widget.dictionary.footerHeight"
+      ],
+      "maximum": 0.98
+    },
+    {
+      "name": "dictionary title before phonetic",
+      "kind": "sumAtMostField",
+      "keys": [
+        "widget.dictionary.insetY",
+        "widget.dictionary.titleHeight"
+      ],
+      "maximumKey": "widget.dictionary.phoneticTop"
+    },
+    {
+      "name": "dictionary phonetic before definition",
+      "kind": "sumAtMostField",
+      "keys": [
+        "widget.dictionary.phoneticTop",
+        "widget.dictionary.phoneticHeight"
+      ],
+      "maximumKey": "widget.dictionary.definitionTop"
+    },
+    {
+      "name": "dictionary preserves body height",
+      "kind": "sumAtMostField",
+      "keys": [
+        "widget.dictionary.definitionTop",
+        "widget.dictionary.definitionFooterGap",
+        "widget.dictionary.minimumDefinitionHeight"
+      ],
+      "maximumKey": "widget.dictionary.footerTop"
+    },
+    {
+      "name": "custom minimum margin",
+      "kind": "ordered",
+      "keys": [
+        "widget.custom.minimumMargin",
+        "widget.custom.margin"
+      ]
+    },
+    {
+      "name": "custom minimum titlebar",
+      "kind": "ordered",
+      "keys": [
+        "widget.custom.minimumHeader",
+        "widget.custom.headerHeight"
+      ]
+    },
+    {
+      "name": "custom title within header",
+      "kind": "sumAtMostField",
+      "keys": [
+        "widget.custom.titleTop",
+        "widget.custom.titleHeight"
+      ],
+      "maximumKey": "widget.custom.headerHeight"
+    },
+    {
+      "kind": "sumAtMostField",
+      "keys": [
+        "dock.stack.iconSize",
+        "dock.stack.iconTop",
+        "dock.stack.nameGap",
+        "dock.stack.nameHeight"
+      ],
+      "maximumKey": "dock.stack.cellHeight"
+    },
+    {
+      "kind": "ordered",
+      "keys": [
+        "dock.stack.imageBatchCount",
+        "dock.stack.imageCacheCount"
+      ]
+    },
+    {
+      "kind": "sumAtMostField",
+      "keys": [
+        "dock.stack.fanIconSize",
+        "dock.stack.margin",
+        "dock.stack.margin"
+      ],
+      "maximumKey": "dock.stack.fanWidth"
+    },
+    {
+      "kind": "ordered",
+      "keys": [
+        "dock.stack.fanLabelHeight",
+        "dock.stack.fanStep"
+      ]
+    }
+  ],
+  "dock.defaultIcon": 32,
+  "dock.minimumUserIcon": 24,
+  "dock.maximumUserIcon": 96,
+  "dock.defaultMagnificationPercent": 320,
+  "dock.minimumMagnificationPercent": 100,
+  "dock.maximumMagnificationPercent": 400,
+  "dock.indicatorRadius": 1.7,
+  "dock.indicatorInset": 5,
+  "dock.badgeMinimumSize": 13,
+  "dock.badgeSizeRatio": 0.3,
+  "dock.badgeRadius": 3,
+  "dock.badgeGlyphInset": 2,
+  "dock.tooltipFont": 13,
+  "dock.tooltipMaximumWidth": 240,
+  "dock.tooltipTextPadding": 26,
+  "dock.tooltipHeight": 28,
+  "dock.tooltipGap": 9,
+  "dock.tooltipRadius": 12,
+  "dock.tooltipScreenInset": 2,
+  "dock.tooltipVisibleThreshold": 0.95,
+  "dock.edgeHitWidth": 3,
+  "dock.autoHideHitSlop": 8,
+  "dock.autoHideDelayMs": 450,
+  "dock.captureVisibleThreshold": 0.05,
+  "dock.minimizeVisibleThreshold": 0.1,
+  "dock.indicator.dark": "#b5ffffff",
+  "dock.indicator.light": "#b5ffffff",
+  "dock.badge.dark": "#e62c2c2e",
+  "dock.badge.light": "#e6eeeeef",
+  "dock.badgeRim.dark": "#96ffffff",
+  "dock.badgeRim.light": "#803c3c40",
+  "dock.separator.dark": "#45ffffff",
+  "dock.separator.light": "#45ffffff",
+  "widget.grid.cell": 164,
+  "widget.battery.listRows": 6,
+  "widget.weather.hourlySlots": 6,
+  "widget.weather.dailySlots": 5,
+  "widget.weather.summaryDividerRatio": 0.278,
+  "widget.weather.dailyDividerRatio": 0.539,
+  "widget.weather.hourlyTopRatio": 0.298,
+  "widget.weather.hourlyIconOffsetRatio": 0.083,
+  "widget.weather.hourlyTemperatureOffsetRatio": 0.17,
+  "widget.weather.largeLocationFontRatio": 0.07,
+  "widget.weather.largeTemperatureFontRatio": 0.18,
+  "widget.weather.compactConditionFontRatio": 0.058,
+  "widget.weather.wideConditionFontRatio": 0.052,
+  "widget.weather.largeConditionFontRatio": 0.05,
+  "widget.weather.conditionGapRatio": 0.014,
+  "widget.weather.largeRangeFontRatio": 0.1,
+  "widget.weather.largeHourlyFontRatio": 0.053,
+  "widget.weather.largeDailyLabelFontRatio": 0.056,
+  "widget.weather.largeDailyTemperatureFontRatio": 0.055,
+  "widget.clock.cardInsetRatio": 0.018,
+  "widget.clock.faceInsetRatio": 0.022,
+  "widget.clock.dialInsetRatio": 0.04,
+  "widget.clock.dialRadiusRatio": 0.455,
+  "widget.clock.cityLabelHeightRatio": 0.13,
+  "widget.clock.cityLabelGapRatio": 0.012,
+  "widget.grid.gap": 16,
+  "widget.cornerRadius": 26,
+  "widget.grid.minimumGap": 4,
+  "widget.grid.maximumGap": 28,
+  "widget.grid.referenceScreenHeight": 1080,
+  "widget.grid.minimumScreenFactor": 0.72,
+  "widget.grid.maximumScreenFactor": 1.65,
+  "widget.grid.screenAdaptation": 0,
+  "finder.separatorWidth": 1,
+  "finder.tabs.height": 32,
+  "finder.tabs.minimumWidth": 120,
+  "finder.tabs.maximumWidth": 280,
+  "finder.tabs.labelInset": 20,
+  "finder.tabs.closeWidth": 28,
+  "finder.tabs.addWidth": 32,
+  "finder.columns.width": 224,
+  "finder.columns.labelRightInset": 22,
+  "finder.gallery.previewInset": 24,
+  "finder.gallery.rasterSize": 1600,
+  "finder.gallery.fallbackRatio": 0.48,
+  "finder.gallery.iconRasterSize": 256,
+  "finder.gallery.detailsWidth": 208,
+  "finder.gallery.detailsMinimumWidth": 600,
+  "finder.gallery.detailInset": 18,
+  "finder.gallery.detailGap": 12,
+  "finder.gallery.stripHeight": 112,
+  "finder.gallery.tileGap": 4,
+  "finder.gallery.stripInset": 12,
+  "finder.gallery.tileWidth": 92,
+  "finder.gallery.tileInset": 6,
+  "finder.gallery.thumbnailSize": 68,
+  "finder.gallery.thumbnailRasterSize": 192,
+  "finder.gallery.labelBottom": 12,
+  "finder.inactiveSelection.dark": "#535353",
+  "finder.inactiveSelection.light": "#dcdcdc",
+  "finder.columns.previewInset": 20,
+  "finder.columns.previewGap": 12,
+  "finder.columns.previewRasterSize": 1024,
+  "finder.columns.previewIconSize": 128,
+  "finder.columns.previewTitleLines": 3,
+  "finder.sidebar.dragScrollIntervalMs": 16,
+  "finder.sidebar.dragEdge": 28,
+  "finder.sidebar.dragScrollStep": 12,
+  "finder.sidebar.insertionInset": 16,
+  "finder.sidebar.insertionWidth": 2,
+  "finder.drag.iconSize": 48,
+  "finder.drag.targetStroke": 2,
+  "finder.search.debounceMs": 180,
+  "finder.search.statusHeight": 30,
+  "menu.nativeRasterMinimumWidth": 24,
+  "menu.nativeRasterMaximumWidth": 600,
+  "menu.nativeRasterMinimumHeight": 18,
+  "menu.nativeRasterMaximumHeight": 80,
+  "finder.info.summaryIconHeight": 42,
+  "finder.info.summaryNameRightOffset": 142,
+  "finder.info.summaryDetailRightOffset": 98,
+  "finder.iconDefaultStroke": 1.5,
+  "finder.iconDefaultSize": 20,
+  "finder.group.headerHeight": 32,
+  "finder.group.iconHeaderInset": 10,
+  "motion.windowOpenMs": 180,
+  "motion.windowCloseMs": 150,
+  "motion.minimizeMs": 230,
+  "motion.genieMs": 500,
+  "motion.genieFadeStart": 0.91,
+  "motion.genieStripHeight": 2,
+  "motion.genieThumbnailStrips": 72,
+  "motion.curve.dockFan.x1": 0.42,
+  "motion.curve.dockFan.y1": 0,
+  "motion.curve.dockFan.x2": 0.58,
+  "motion.curve.dockFan.y2": 1,
+  "motion.curve.dockGrid.x1": 0.25,
+  "motion.curve.dockGrid.y1": 0.1,
+  "motion.curve.dockGrid.x2": 0.25,
+  "motion.curve.dockGrid.y2": 1,
+  "motion.controlExpandMs": 270,
+  "motion.controlReturnMs": 230,
+  "motion.controlMinimumMs": 70,
+  "motion.controlShowMs": 250,
+  "motion.controlHideMs": 200,
+  "motion.controlHeightMs": 160,
+  "motion.barRevealMs": 150,
+  "motion.searchResultsMs": 170,
+  "motion.scrollbarFadeMs": 120,
+  "motion.scrollbarIdleMs": 800,
+  "motion.opacityEpsilon": 0.01,
+  "motion.minimizeOpacityPower": 2,
+  "motion.minimizeFrameInset": 2,
+  "motion.minimizeTargetWidth": 40,
+  "motion.minimizeTargetHeight": 20,
+  "bar.height": 38,
+  "bar.textSize": 14,
+  "bar.edgePadding": 8,
+  "bar.itemPadding": 8,
+  "bar.itemGap": 4,
+  "bar.verticalPadding": 2,
+  "bar.appWidthFraction": 0.26,
+  "notificationPanel.preferredWidth": 374,
+  "notificationPanel.margin": 12,
+  "notificationPanel.anchorGap": 6,
+  "spotlight.windowWidth": 640,
+  "spotlight.preferredWidth": 1000,
+  "spotlight.preferredHeight": 690,
+  "spotlight.compactHeight": 56,
+  "spotlight.margin": 28,
+  "spotlight.verticalOffset": 20,
+  "spotlight.compactOffset": 48,
+  "control.screenMargin": 4,
+  "control.anchorGap": 7,
+  "control.preferredWidth": 313,
+  "control.tileHeight": 73,
+  "control.tileGap": 14,
+  "control.gridTop": 6,
+  "control.editorPadding": 14,
+  "control.editorTextSize": 13,
+  "control.editorTitleSize": 20,
+  "control.editorRowGap": 5,
+  "control.editorGap": 18,
+  "bar.hideTravel": 36,
+  "bar.edgePollMs": 150,
+  "bar.revealDwellMs": 50,
+  "bar.trayPollMs": 2000,
+  "bar.revealEdge": 3,
+  "bar.revealInset": 2,
+  "motion.curve.out.x1": 0.3333333333333333,
+  "motion.curve.out.y1": 1,
+  "motion.curve.out.x2": 0.6666666666666666,
+  "motion.curve.out.y2": 1,
+  "motion.curve.standard.x1": 0.645,
+  "motion.curve.standard.y1": 0.045,
+  "motion.curve.standard.x2": 0.355,
+  "motion.curve.standard.y2": 1,
+  "motion.settingsPageMs": 130,
+  "motion.settingsHoverMs": 180,
+  "motion.settingsPressMs": 90,
+  "motion.settingsStateMs": 180,
+  "motion.settingsScrollMs": 260,
+  "motion.settingsScrollLongestMs": 420,
+  "motion.settingsScrollPerPixel": 0.5,
+  "widget.dictionary.compactInsetX": 0.11,
+  "widget.dictionary.wideInsetX": 0.065,
+  "widget.dictionary.insetY": 0.1,
+  "widget.dictionary.wideHeaderFraction": 0.45,
+  "widget.dictionary.titleHeight": 0.17,
+  "widget.dictionary.phoneticTop": 0.3,
+  "widget.dictionary.phoneticHeight": 0.11,
+  "widget.dictionary.partTop": 0.47,
+  "widget.dictionary.partHeight": 0.1,
+  "widget.dictionary.footerTop": 0.79,
+  "widget.dictionary.footerHeight": 0.13,
+  "widget.dictionary.buttonWidth": 0.25,
+  "widget.dictionary.columnGap": 0.05,
+  "widget.dictionary.definitionTop": 0.445,
+  "widget.dictionary.definitionFooterGap": 0.04,
+  "widget.dictionary.compactTitleFont": 0.134,
+  "widget.dictionary.alternateTitleFont": 0.146,
+  "widget.dictionary.wideTitleFont": 0.146,
+  "widget.dictionary.phoneticFont": 0.078,
+  "widget.dictionary.partFont": 0.073,
+  "widget.dictionary.definitionFont": 0.079,
+  "widget.dictionary.definitionMinimumFont": 0.067,
+  "widget.dictionary.footerFont": 0.073,
+  "widget.dictionary.buttonStroke": 0.003,
+  "widget.dictionary.buttonRadius": 0.037,
+  "widget.dictionary.fitStep": 1,
+  "widget.dictionary.titleWeight": 600,
+  "widget.dictionary.bodyWeight": 400,
+  "widget.dictionary.footerWeight": 400,
+  "widget.dictionary.titleInk": "#eef7faff",
+  "widget.dictionary.phoneticInk": "#cdbfcbe0",
+  "widget.dictionary.definitionInk": "#dcdae2f2",
+  "widget.dictionary.footerInk": "#b9aab8d3",
+  "widget.dictionary.buttonInk": "#b4d7e2fa",
+  "widget.dictionary.minimumDefinitionHeight": 0.12,
+  "widget.custom.minimumMargin": 3,
+  "widget.custom.margin": 8,
+  "widget.custom.minimumHeader": 20,
+  "widget.custom.headerHeight": 34,
+  "widget.custom.titleInset": 16,
+  "widget.custom.titleTop": 5,
+  "widget.custom.titleHeight": 24,
+  "widget.custom.titleFont": 12,
+  "widget.custom.titleInk": "#ffdce6f6",
+  "widget.darkGlassInkOpacity": 0.95,
+  "widget.darkSolidInkOpacity": 0.9,
+  "dock.stack.imageCacheCount": 256,
+  "dock.stack.reloadDelayMs": 180,
+  "dock.stack.springOpenMs": 650,
+  "dock.stack.fanCapacity": 12,
+  "dock.stack.maximumEntries": 10000,
+  "dock.stack.scanBudgetMs": 5000,
+  "dock.stack.screenInset": 16,
+  "dock.stack.margin": 20,
+  "dock.stack.headerHeight": 36,
+  "dock.stack.footerHeight": 36,
+  "dock.stack.cellWidth": 128,
+  "dock.stack.cellHeight": 128,
+  "dock.stack.anchorGap": 8,
+  "dock.stack.fanStep": 64,
+  "dock.stack.fanWidth": 500,
+  "dock.stack.maximumColumns": 8,
+  "dock.stack.maximumRows": 12,
+  "dock.stack.borderInset": 1,
+  "dock.stack.backWidth": 32,
+  "dock.stack.radius": 28,
+  "dock.stack.fanLabelRadius": 12,
+  "dock.stack.iconSize": 88,
+  "dock.stack.fanArcRadius": 3000,
+  "dock.stack.iconTop": 4,
+  "dock.stack.font": 13,
+  "dock.stack.titleFont": 13,
+  "dock.stack.backFont": 28,
+  "dock.stack.fanLabelGap": 10,
+  "dock.stack.fanLabelPadding": 12,
+  "dock.stack.fanLabelHeight": 28,
+  "dock.stack.imageBatchCount": 32,
+  "dock.stack.selectionOpacity": 0.25,
+  "dock.stack.selectionInset": 3,
+  "dock.stack.selectionRadius": 12,
+  "dock.stack.nameInset": 4,
+  "dock.stack.nameGap": 4,
+  "dock.stack.nameHeight": 26,
+  "dock.stack.scrollMinimum": 30,
+  "dock.stack.scrollWidth": 4,
+  "dock.stack.scrollInset": 5,
+  "dock.stack.dragIconSize": 64,
+  "dock.stack.wheelRows": 1,
+  "dock.stack.listMaximumEntries": 200,
+  "dock.stack.listMaximumDepth": 24,
+  "dock.stack.anchorReplayMs": 350,
+  "dock.stack.gridOpenMs": 250,
+  "dock.stack.gridCloseMs": 250,
+  "dock.stack.fanOpenMs": 250,
+  "dock.stack.fanCloseMs": 250,
+  "dock.stack.transitionMinimumScale": 0.04,
+  "dock.stack.fanIconSize": 64,
+  "dock.stack.fanArrowFont": 40,
+  "dock.stack.pointerWidth": 28,
+  "dock.stack.pointerDepth": 14,
+  "dock.stack.pointerOverlap": 2,
+  "dock.stack.previewCacheCount": 64,
+  "dock.stack.previewPixels": 128,
+  "dock.stack.previewLayers": 3,
+  "dock.stack.previewImageRatio": 0.90,
+  "dock.stack.previewLayerStep": 0.035,
+  "dock.stack.previewRotation": -5,
+  "dock.stack.openChevronRatio": 0.75,
+  "dock.stack.listIconPixels": 32,
+  "dock.stack.scrollHitWidth": 14,
+  "dock.recentLimit": 3,
+  "dock.separatorGap": 19,
+  "dock.separatorWidth": 1,
+  "dock.separatorHeightRatio": 1.2,
+  "finder.sidebar.glassRadius": 12,
+  "finder.glassCaptureMs": 33
+}

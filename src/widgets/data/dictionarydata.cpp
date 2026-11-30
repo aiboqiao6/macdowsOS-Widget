@@ -30,7 +30,7 @@ void DesktopWidget::refreshDictionary()
     QNetworkRequest request(QUrl(QStringLiteral("https://api.dictionaryapi.dev/api/v2/entries/en/%1")
                                   .arg(QString::fromUtf8(QUrl::toPercentEncoding(m_dictionaryWord)))));
     request.setHeader(QNetworkRequest::UserAgentHeader,
-                      QStringLiteral("macdowsOS Widget/1.0 (Qt)"));
+                      QStringLiteral("macdowsOS Desktop/1.0 (Qt)"));
     QNetworkReply* reply = CardRequest::get(*m_dictionaryNetwork, request);
     m_dictionaryReply = reply;
     reply->setProperty("dictionarySerial", m_dictionaryReplySerial);
@@ -38,6 +38,7 @@ void DesktopWidget::refreshDictionary()
     m_dictionaryPhonetic.clear();
     m_dictionaryPartOfSpeech.clear();
     m_dictionaryDefinition = QStringLiteral("读取在线释义中…");
+    setToolTip(m_dictionaryWord + QStringLiteral("\n") + m_dictionaryDefinition);
     update();
 
 }
@@ -94,6 +95,7 @@ void DesktopWidget::handleDictionaryReply(QNetworkReply* reply)
     }
     if (!word.isEmpty())
         m_dictionaryWord = word;
+    setToolTip(m_dictionaryWord + QStringLiteral("\n") + m_dictionaryDefinition);
     reply->deleteLater();
     update();
 }

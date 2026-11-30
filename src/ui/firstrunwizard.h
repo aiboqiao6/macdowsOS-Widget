@@ -27,7 +27,6 @@ protected:
     void mousePressEvent(QMouseEvent* event) override;
     void mouseMoveEvent(QMouseEvent* event) override;
     void mouseReleaseEvent(QMouseEvent* event) override;
-    bool wallpaperOnlyWhenIdle() const override { return !liveBackdropEnabled(); }
 
 private:
     void finish();
@@ -37,6 +36,7 @@ private:
     QWidget* m_pages[3] = {nullptr, nullptr, nullptr};
     QParallelAnimationGroup* m_transition = nullptr;
     int m_currentPage = 0;
+    int m_pendingPage = -1;
     bool m_introPlayed = false;
     QSlider* m_scaleSlider = nullptr;
     ScaleSelector* m_scaleSelector = nullptr;

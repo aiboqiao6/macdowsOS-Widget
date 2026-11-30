@@ -1,0 +1,112 @@
+{
+  "includesWorkingTreeChanges": true,
+  "sourceRepository": "macdowsOS Files",
+  "baseCommit": "7cf04c80e34ed99a0e18cb270bd049b9fb67cbf6",
+  "copiedOn": "2026-11-28",
+  "files": [
+    {
+      "sourceSha256": "224D61C56C7D507E038EDE09B747AFEC658FB684FED1339AC6473D7E38C3D040",
+      "file": "FileFilterModel.cpp"
+    },
+    {
+      "sourceSha256": "AF2FF861899AE91EB87D0E021893427E93D746776E0D04BEFB7F343E2373E438",
+      "file": "FileFilterModel.h"
+    },
+    {
+      "sourceSha256": "41FE450C8206959E3AB87F5DE419DE6187266DAF878B199B3C9193CA094BF0A5",
+      "file": "FileIconProvider.cpp"
+    },
+    {
+      "sourceSha256": "5E1CC3869EF830DAB5C6168219847054607FBB92F289B03F6D9496CCEF345E15",
+      "file": "FileIconProvider.h"
+    },
+    {
+      "sourceSha256": "63E9DBF5FC4FA13D84BD9ECD71FEF378B61AA7EFE3C4A6A2AFD657FFE7D8CA85",
+      "file": "FileInfoWindow.qml"
+    },
+    {
+      "sourceSha256": "08E6DFBD6AB937F98E57504D5DBE586D76773DCCA5F0710025F3882293007AE9",
+      "file": "FileListView.qml"
+    },
+    {
+      "sourceSha256": "120FC7DD0CB294394E3AA7516C33706D78AE20E7541E112502E467FA54410808",
+      "file": "FileLocations.cpp"
+    },
+    {
+      "sourceSha256": "448BB58F7EDC1E1D566261B217444BBB554B3EDFEA4A54652F7931F59AC37ED7",
+      "file": "FileLocations.h"
+    },
+    {
+      "sourceSha256": "96A9DC476886FD66F630C36612EFA3E1990D8316BD2D61233A53AC5498C15FD0",
+      "file": "FinderButton.qml"
+    },
+    {
+      "sourceSha256": "F70144B1F6FBC0F28AD76620F7C54AAF707872AD5C65A4ACE84CD164133C7C91",
+      "file": "FinderMenu.qml"
+    },
+    {
+      "sourceSha256": "47A047C73B315B4533E425E1540BD46429968F1215F62246C5F8946054312C95",
+      "file": "FinderMenuItem.qml"
+    },
+    {
+      "sourceSha256": "DF3993602BD1A9179B9CA608C00AFF060F54E3FC261E1995776A3F30A847402F",
+      "file": "FinderTheme.qml"
+    },
+    {
+      "sourceSha256": "CC45C73546E20E2BB507975DB2120F19F18875C70D190594B03DE2D5AF605A3F",
+      "file": "GlassSurface.qml"
+    },
+    {
+      "sourceSha256": "384348C104AFE8270253AF7DD3611631B0624AACBD665FA0130E6918E456CEE7",
+      "file": "InfoSection.qml"
+    },
+    {
+      "sourceSha256": "C0F519769AA67F0526EB0B2BCA4AF4372812842805A83C620469591BA3EBE6AD",
+      "file": "LineIcon.qml"
+    },
+    {
+      "sourceSha256": "4EE5D3C9E38429106940A5E4ED0C3ADE93A544E45F3564CF800FA500AFFCACDE",
+      "file": "main.qml"
+    },
+    {
+      "sourceSha256": "2AF55311B7733A435D660E91F040EA8090723143874B1D26B4F79F446EE66947",
+      "file": "NativeShell.cpp"
+    },
+    {
+      "sourceSha256": "05C6E181AAE7BF2694B9943784B8808343F14F6675CD328B5595ED858D9334F0",
+      "file": "NativeShell.h"
+    },
+    {
+      "sourceSha256": "E18CA6411B378F97C6341B2F775E8F034F747719C4E30A84A8EF5BA11B335BED",
+      "file": "SidebarList.qml"
+    },
+    {
+      "sourceSha256": "C0D84B910EE67FC4D066D16CA135D9B0CD3D80EB5393C85998989FBEFA6CD743",
+      "file": "WidgetGlass.cpp"
+    },
+    {
+      "sourceSha256": "B388DBBC5AC1CA23C79CDA044BD683009CCD285F3787846D0176265DEEDF7C22",
+      "file": "WidgetGlass.h"
+    },
+    {
+      "sourceSha256": "BA94D29EE738311AEFDAE21551CB7D074718E15FB506CCFEE1D96A3E7FACB42F",
+      "file": "WindowControls.qml"
+    },
+    {
+      "sourceSha256": "651C81D9AAD93F642A0FE9944164A65191097622BAA6DA8E69B349EF4EF8EFC0",
+      "file": "WindowManager.cpp"
+    },
+    {
+      "sourceSha256": "83D4724E70C0AA8BFE5D2D0CCF7B9D6344489A0573244BB7DB6E11EC06C69A8B",
+      "file": "WindowManager.h"
+    },
+    {
+      "sourceSha256": "E37042055B73817A7443C528FC851139AB6983641FF77AE43F59F0F59F924A44",
+      "file": "WindowsIntegration.cpp"
+    },
+    {
+      "sourceSha256": "7306D5DBA48A59EF89377FEF3FB4DA12D98600B0356B4FDF096A5F4DFB63EF37",
+      "file": "WindowsIntegration.h"
+    }
+  ]
+}

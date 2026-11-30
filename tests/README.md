@@ -3,7 +3,7 @@
 设置窗口与更新检查定向回归：
 
 ```bat
-release\widget_regression.exe updatesCompareOnlyFirstEightDigits ^
+widget_regression.exe updatesCompareOnlyFirstEightDigits ^
   updatesHandleUnsortedDraftAndInvalidResponses ^
   updatesRecoverFromNetworkFailureAndPreventDuplicateRequests ^
   settingsNavigationAndUpdatePopupShowTitleAndNotes ^
@@ -30,24 +30,21 @@ release\widget_regression.exe updatesCompareOnlyFirstEightDigits ^
 
 `settingsLayoutCacheTracksFontAndNewControls` 检查字体变化、运行时新增和删除控件后的布局与主题更新；`settingsClockStopsWhileMinimizedAndRestarts` 检查最小化时线程停止、恢复显示后继续工作。单独运行 `settingsWindowPerformance` 可测量完整设置页的缩放布局、背景响应、240×600 模糊耗时，以及静止和最小化时的进程 CPU 时间与内存；内存和 CPU 包含测试进程及共享采集组件，结果用于同机对照，不作为稳定阈值。
 
-在 Windows 的 **x64 Native Tools Command Prompt for VS 2022** 中运行。将 Qt 6 的 MSVC 64 位 `bin` 目录加入 PATH；当前验证环境为 Qt 6.11.1、MSVC v143、Windows 11。
+在 Visual Studio 2022 中打开项目根目录的 `macdowsOS Desktop.sln`，配置 Qt VS Tools 的 MSVC x64 安装，选择 `Release / x64`，右键 `macdowsOS Desktop.Tests` → 生成。测试工程与主程序使用同一套源码，输出和中间文件独立。
 
-从项目根目录构建：
+在 `x64/Release/tests` 目录运行：
 
 ```bat
-set "PATH=C:\Qt\6.11.1\msvc2022_64\bin;%PATH%"
-mkdir obj\regression
-cd obj\regression
-qmake ..\..\tests\widget_regression.pro CONFIG+=release CONFIG-=debug
-nmake /nologo
-release\widget_regression.exe -o full.txt,txt
+widget_regression.exe -o full.txt,txt
 ```
+
+历史验收报告已迁至 [docs/reviews](../docs/reviews/)，其中结果仅供历史参考。
 
 持续运行测试（默认测试仅运行数秒；下面运行两分钟）：
 
 ```bat
 set WIDGET_STRESS_MS=120000
-release\widget_regression.exe liveCaptureSoak captureSurvivesResizeRecreationAndCancelledReceivers -o stress.txt,txt
+widget_regression.exe liveCaptureSoak captureSurvivesResizeRecreationAndCancelledReceivers -o stress.txt,txt
 set WIDGET_STRESS_MS=
 ```
 
@@ -64,7 +61,7 @@ python -X utf8 tests\review_comments.py
 自定义组件定向回归：
 
 ```bat
-release\widget_regression.exe ^
+widget_regression.exe ^
   customWidgetValidationAndImportExport customCatalogPreservesBrokenFiles ^
   customWidgetDesktopUpdatesAndRestoresSnapshot customSaveRollsBackOnCatalogFailure ^
   customEditorMaintainsBlocksAndSaves customEditorImportImmediatelyAddsToCatalogAndGallery ^
@@ -96,7 +93,7 @@ release\widget_regression.exe ^
 ```bat
 set WIDGET_EDITOR_OPEN_SETTINGS=
 set WIDGET_EDITOR_PREVIEW_MS=60000
-release\widget_regression.exe customEditorManualVisualCheck -o custom-editor-visual.txt,txt
+widget_regression.exe customEditorManualVisualCheck -o custom-editor-visual.txt,txt
 set WIDGET_EDITOR_PREVIEW_MS=
 ```
 
@@ -107,7 +104,7 @@ set WIDGET_EDITOR_PREVIEW_MS=
 ```bat
 set WIDGET_EDITOR_OPEN_SETTINGS=1
 set WIDGET_EDITOR_PREVIEW_MS=120000
-release\widget_regression.exe customEditorManualVisualCheck -o custom-editor-settings-manual.txt,txt
+widget_regression.exe customEditorManualVisualCheck -o custom-editor-settings-manual.txt,txt
 set WIDGET_EDITOR_OPEN_SETTINGS=
 set WIDGET_EDITOR_PREVIEW_MS=
 ```
@@ -136,11 +133,11 @@ set WIDGET_EDITOR_PREVIEW_MS=
 
 ```bat
 set WIDGET_PIPELINE_OUTPUT=artifacts\pipeline-before
-release\widget_regression.exe renderingPipelineParityAndTiming -o pipeline-before.txt,txt
+widget_regression.exe renderingPipelineParityAndTiming -o pipeline-before.txt,txt
 rem 使用修改前构建生成基线，再构建修改后版本执行以下命令。
 set WIDGET_PIPELINE_BASELINE=artifacts\pipeline-before
 set WIDGET_PIPELINE_OUTPUT=artifacts\pipeline-after
-release\widget_regression.exe renderingPipelineParityAndTiming -o pipeline-after.txt,txt
+widget_regression.exe renderingPipelineParityAndTiming -o pipeline-after.txt,txt
 set WIDGET_PIPELINE_OUTPUT=
 set WIDGET_PIPELINE_BASELINE=
 ```
@@ -152,7 +149,7 @@ set WIDGET_PIPELINE_BASELINE=
 多组件首帧、句柄重建与捕获调度定向检查：
 
 ```bat
-release\widget_regression.exe ^
+widget_regression.exe ^
   firstShowSeedsEveryGlassBackdrop sceneRepairsMissingBlurTargetAndReusesValidTargets ^
   completeCaptureFramesAvoidFallbackAllocation duplicateNativeRegistrationDoesNotDiscardBackdrop ^
   queuedBackdropRequestsCoalesceWithoutLosingCompletions partialCaptureStillPreservesFallbackAndCoverage ^
@@ -164,7 +161,7 @@ release\widget_regression.exe ^
 WGC 工具窗口异常定向回归：
 
 ```bat
-release\widget_regression.exe ^
+widget_regression.exe ^
   captureSkipsUnsupportedToolWindows wizardQualityPopupIsExcludedFromCapture ^
   liveBackdropAndStableCapture stationaryLiveBackdropFollowsAnimation ^
   captureSurvivesResizeRecreationAndCancelledReceivers -o capture-results.txt,txt
@@ -175,7 +172,7 @@ release\widget_regression.exe ^
 自研字体栅格与边缘高光检查：
 
 ```bat
-release\widget_regression.exe ^
+widget_regression.exe ^
   customRasterizerPreservesCountersAndMixedScripts glassRimHighlightsStayVisibleInBothThemes ^
   macTextUsesGrayscaleCoverageAndRestoresGlPainter unifiedTextMatchesNativeImageAndGlCoverage ^
   customTextRetainsNativeCoverageAtFractionalScale weatherReferenceWithCustomTextAndRim ^
@@ -185,3 +182,36 @@ release\widget_regression.exe ^
 字形测试验证空洞、半粗体、单通道灰阶覆盖率、中英文及复杂文字整形、分数缩放下的原生分辨率和 CPU/GL 合成一致性。高光检查覆盖亮暗模式和三个画质档位，要求上下边缘反光可见、中央颜色稳定、圆角外透明。可配合 `QT_SCREEN_SCALE_FACTORS=1、1.25、1.5、2` 检查像素落点。实现与验证范围见 [custom-text-rim-review-2026-10-22.md](custom-text-rim-review-2026-10-22.md)。
 
 `customTextCoversEditorsSelectionsAndRichDocuments` 检查输入框、数字框、编辑器、列表和富文本经过同一栅格器，并覆盖选区、撤销和 IME 组合文字。`customTextEnforcesPingFangAndHandlesTransforms` 检查字体归一、旋转、非等比缩放、渐变画笔及裁剪。`textAdapterScansAtFinalDeviceResolution` 对照直接绘制与适配绘制在四种 DPR 下的最终像素；`customHtmlLoadsBundledPingFangOffline` 验证浏览器离线字体加载，以及元数据修复前后字形与横向字距一致。旧的非零抗锯齿档位统一兼容到 macOS 灰阶；`defaultMacTextMigratesRetiredSmoothingChoice` 验证默认开启和旧配置迁移，设置页已移除字体选项与说明行。架构及 WebView2 边界见 [字体渲染说明](../docs/text-rendering.md)。
+
+
+## 2026-11-28本轮最终验收候选（尚未运行）
+
+- H-E01：emptyDesktopKeepsApplicationServicesAndRestoresWithoutDefaults，移除最后组件、空配置恢复、图库/设置入口与重新添加。
+- H-E02：settingsSurviveCardRemovalWithoutStaleCallbacks，发起卡片移除后设置仍可操作并保存。
+- H-D01：integratedFinderSharesSelectionAcrossItemViewsAndKeyboard，真实Quick窗口加载及列表/图标/画廊选择切换、键盘扩选和全选。
+- H-D02：integratedFinderTabsRetainIndependentModelsAndRecycleClosedState，标签独立模型、搜索/视图/选择保留和关闭重开状态清理。
+- H-D03：integratedFinderColumnsNavigateRealFoldersAndKeepParentSelection，真实临时目录层级、左右键导航、祖先选择保留与文件目标。
+- H-C01：dockReferenceScaleGroupsAndSharedTooltipLifecycle，32→102.4 基准、分区、指针锚点、底栏居中和提示/隐藏生命周期。
+
+这些用例与后续完整功能/视觉清单一起，在主开发大纲完成后集中执行一次；当前只有源码与Release编译诊断，不把准备好的用例记为通过。原有测试清单及历史结果不代表本轮验收。
+
+- H-D04：integratedFinderFavoritesPersistOrderAndExplicitEmptyState，规范路径去重、顺序恢复、无效目录拒绝及清空持久化；收藏移除保留真实文件。
+- H-D05：integratedFinderCreatesUniqueFolderAndSelectsActualShellResult，临时目录重名创建、实际 Shell 路径回传、项目选择和取消命名。以上仅已准备，尚未运行。
+
+- H-D06：integratedFinderDropCopiesAndMovesActualContents，临时目录复制/移动后验证真实内容、源是否保留及非法动作拒绝。跨应用手势仍需独立最终验收。
+- H-D07：integratedFinderRecursiveSearchCancelsStaleQueriesAndRestoresDirectory，嵌套字面匹配、关闭递归、快速改词、恢复普通目录及关闭窗口。
+- H-D08：integratedFinderMenuDescriptionsFollowViewsAndFocusedEditor，四视图勾选、空选择禁用和输入框复制目标。以上尚未运行。
+
+- H-D09：integratedFinderGroupingKeepsRealIndicesAndSelectedPath，种类组计数、真实项目索引唯一性、虚拟图标行及分组切换选择保留；已准备，尚未运行。
+
+
+最终验收 H-G01：desktopMinimizeMotionSettingCancelsFramesAndPreservesSystemAttributes 替换原手动取消用例，使用真实窗口最小化后立即关闭动画，检查合成帧即时释放、原窗口实际最小化且DWM属性/扩展样式保留。已有desktopControlMotionSettingFinalizesZeroAndRunningTransitions继续覆盖控制中心关闭动画的收束路径，不另重复同一路径。本轮仅调整候选用例，尚未运行。
+
+
+最终验收H-D10：integratedFinderInfoAndWindowMenuKeepOwnershipAndTargets 覆盖两个主窗口和简介的真实窗口菜单、当前窗口勾选、简介内文本复制、最小化恢复、隐藏目标拒绝激活及父窗口销毁后失效标识。仍为未执行候选用例；不将已有主窗口菜单用例重复计入。
+
+
+最终验收H-B01：desktopThemeRejectsOverlappingInvalidGroupsAndPreservesIndependentOverrides 在独立子进程载入一份非法组合，覆盖schema/约束不可被覆盖、字段越界、后续回退触发先前约束复核，并确认独立的合法时长和墨色覆盖保留。只在最终集中验收执行。词典原有长文本/缩放/深浅色用例保留，改为更换释义可见开头以验证164卡片的正文；正文省略后不会要求不可见末尾产生画面差异，标题和刷新区域须保持不变。
+
+
+最终验收H-C03（尚未运行）：Dock文件夹网格/扇状/列表/自动、排序与每目录偏好、原生图标和叠放预览、目录导航/键盘/滚轮/滚动条、Finder打开、再点击关闭和异步失效；与H-D06共享临时文件拖放断言，覆盖Dock直接投放和悬停展开，不重复执行同一复制/移动用例。新增共享玻璃旋转/附属箭头在现有材质矩阵中一次检查轮廓透明、同材质、背景采样、指向连接、DPI裁剪及命中，避免另跑重复截图循环。

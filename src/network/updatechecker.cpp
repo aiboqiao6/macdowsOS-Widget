@@ -100,7 +100,7 @@ void UpdateChecker::readReleases(const QByteArray& json)
     m_releaseTag = newest.value(QStringLiteral("tag_name")).toString();
     m_releaseName = newest.value(QStringLiteral("name")).toString().trimmed();
     if (m_releaseName.isEmpty())
-        m_releaseName = QStringLiteral("macdowsOS Widget %1").arg(newestDate);
+        m_releaseName = QStringLiteral("macdowsOS Desktop %1").arg(newestDate);
     m_releaseNotes = newest.value(QStringLiteral("body")).toString();
     // 下载按钮只打开本项目的 HTTPS 发布页面。
     m_releaseUrl = QUrl(QStringLiteral("https://github.com/aiboqiao6/macdowsOS-Widget/releases/tag/%1")

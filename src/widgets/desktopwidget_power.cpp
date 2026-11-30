@@ -1,9 +1,6 @@
 #include "widgets/desktopwidget.h"
 #include "platform/powerdevices.h"
 #include "widgets/cardmetrics.h"
-#include <QElapsedTimer>
-#include <QSystemTrayIcon>
-#include <QtConcurrent/QtConcurrentRun>
 
 void DesktopWidget::refreshBattery()
 {
@@ -23,28 +20,15 @@ void DesktopWidget::refreshBattery()
     const bool changed = previousLevel != m_batteryLevel
                          || previousCharging != m_charging
                          || previousHasBattery != m_hasBattery;
-    // 电源状态未变化时跳过重绘和托盘图标更新。
+    // The application tray polls power independently of battery cards.
     if (changed)
         update();
-    if (changed && m_trayIcon) {
-        m_trayIcon->setIcon(createTrayIcon());
-        m_trayIcon->setToolTip(m_hasBattery
-                                   ? QStringLiteral("macdowsOS Widget  ·  %1%").arg(m_batteryLevel)
-                                   : QStringLiteral("macdowsOS Widget  ·  电源适配器"));
-    }
 }
 
 void DesktopWidget::refreshConnectedDevices()
 {
     if (m_deviceWatcher.isRunning())
         return;
-    // 设备发现可能阻塞数秒；电量卡片共用后台任务，结果交付界面线程，任务不捕获窗口指针。
-    static QFuture<QVector<ConnectedDevice>> shared;
-    static QElapsedTimer age;
-    if (!age.isValid() || (age.elapsed() >= 30000 && shared.isFinished())) {
-        shared = QtConcurrent::run(&PowerDevices::connectedDevices, CardMetrics::kMaxConnectedDevices);
-        age.restart();
-    }
-    m_deviceWatcher.setFuture(shared);
+    // Device discovery is shared with the shell and other battery cards.
+    m_deviceWatcher.setFuture(PowerDevices::requestDeviceSnapshot());
 }
-

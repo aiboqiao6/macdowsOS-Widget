@@ -78,7 +78,7 @@ void paint(QPainter& painter, const QRectF& bounds, const MediaSnapshot& media)
     painter.save();
     painter.setRenderHint(QPainter::Antialiasing, GraphicsQuality::enabled());
     painter.setRenderHint(QPainter::SmoothPixmapTransform, GraphicsQuality::enabled());
-    const qreal cardRadius = m.size(LiquidGlassStyle::kCardCornerRadius / CardMetrics::kGridBaseCell);
+    const qreal cardRadius = m.size(LiquidGlassStyle::cardCornerRadius() / CardMetrics::gridBaseCell());
     // 封面与卡片采用同心的大圆角，扣除边距后保持内外轮廓协调。
     const qreal artworkRadius = qMax(m.size(.04), cardRadius - m.size(.073));
     QPainterPath cardClip;

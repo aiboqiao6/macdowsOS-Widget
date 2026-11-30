@@ -32,6 +32,22 @@ Frame grab(const QRect& area, qreal pixelScale, WId target = 0);
 bool validate(Frame& frame);
 // 最后一个玻璃窗口销毁后释放持续捕获会话，也供独立测试清理使用。
 void resetWorkerStreams();
+// Notify only for changed capture sources intersecting the context's last request.
+// An empty callback removes the listener; delivery stays on the UI thread.
+void setFrameListener(QObject* context, std::function<void()> ready);
+#ifdef QT_TESTLIB_LIB
+// Read-only request observation for isolated performance/lifecycle regressions.
+// This seam is absent from the production build.
+void observeRequestsForTest(QObject* lifetime, std::function<void(QObject*)> observer);
+struct TimingForTest {
+    qint64 prepareNs = 0, queueNs = 0, workerNs = 0, workerCpuNs = 0;
+    qint64 snapshotNs = 0, reconstructionNs = 0, scaleNs = 0, readbackNs = 0;
+    qint64 deliveryNs = 0, validationNs = 0;
+    int readbacks = 0, sourceBitmapCreates = 0, targetBitmapCreates = 0, bitmapReuses = 0;
+};
+void observeTimingsForTest(QObject* lifetime,
+                          std::function<void(QObject*, const TimingForTest&)> observer);
+#endif
 
 // 只缓存验证过的外部像素；玻璃合成结果不得写回此缓存，以免产生反馈。
 class Cache {

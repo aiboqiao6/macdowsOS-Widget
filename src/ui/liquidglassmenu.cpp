@@ -4,9 +4,20 @@
 #include "rendering/renderdiagnostics.h"
 #include "rendering/responsivelayout.h"
 #include "ui/settingsmotion.h"
-#include "widgets/cardink.h"
+#include "shell/shellappearance.h"
+#include "shell/shellmotion.h"
+#include "shell/shellpreferences.h"
 
 #include <QAction>
+#include <QWidgetAction>
+#include <QContextMenuEvent>
+#include <QClipboard>
+#include <QLabel>
+#include <QTextDocument>
+#include <QLineEdit>
+#include <QTextEdit>
+#include <QPlainTextEdit>
+#include <memory>
 #include <QApplication>
 #include <QElapsedTimer>
 #include <QGuiApplication>
@@ -15,15 +26,22 @@
 #include <QVector>
 #include "app/appsettings.h"
 #include <QShowEvent>
+#include <QWindow>
+#include <algorithm>
 #include <cmath>
 #include <QtMath>
+#include <cstring>
+
+#ifdef Q_OS_WIN
+#include <qt_windows.h>
+#endif
 
 namespace {
-constexpr qreal kRadius = 16;
-// 弹簧回弹时面板会长过最终尺寸；窗口比面板每侧多留这么多像素，
-// 回弹就有地方长出去，不会被窗口边界裁掉圆角。
-constexpr int kPanelInset = 10;
+qreal menuMetric(const char* name) { return ShellAppearance::number(name); }
+int menuPixels(const char* name) { return qRound(menuMetric(name)); }
+// Menu padding reserves room for spring overshoot; layout and paint use it together.
 constexpr auto kIconProperty = "liquidGlassMenuIcon";
+constexpr auto kRasterProperty = "liquidGlassMenuRaster";
 // 与设置页下拉菜单同一套弹簧：progress 峰值 1.0659，缩放峰值 0.60 + 0.40 × 1.0659 ≈ 1.026。
 // 静止时缩放保持 1.0（面板填满窗口），只有回弹瞬间短暂超出，由窗口边界裁掉。
 
@@ -33,7 +51,7 @@ void drawIcon(QPainter& painter, const QRectF& box, LiquidGlassMenu::Icon icon)
     painter.translate(box.topLeft());
     painter.scale(box.width() / 18.0, box.height() / 18.0);
     QPen pen = painter.pen();
-    pen.setWidthF(1.5);
+    pen.setWidthF(menuMetric("menu.glyphStroke"));
     pen.setCapStyle(Qt::RoundCap);
     pen.setJoinStyle(Qt::RoundJoin);
     painter.setPen(pen);
@@ -64,56 +82,17 @@ void drawIcon(QPainter& painter, const QRectF& box, LiquidGlassMenu::Icon icon)
 }
 }
 
-// 全屏压暗层：直接铺满整块屏幕，不再按元素挖洞。
-// 需要保持原样的卡片与菜单靠原生窗口层级抬到蒙版之上（见 elevateForMenu），
-// 这样蒙版就是一张规整的半透明黑，边缘不会出现 alpha 清除带来的锯齿和接缝。
-class MenuScrim final : public QWidget
-{
-public:
-    explicit MenuScrim(const QRect& screenGeometry)
-        : QWidget(nullptr)
-    {
-        setWindowFlags(Qt::Tool | Qt::FramelessWindowHint | Qt::WindowStaysOnTopHint
-                       | Qt::WindowDoesNotAcceptFocus | Qt::NoDropShadowWindowHint);
-        setAttribute(Qt::WA_TranslucentBackground);
-        setAttribute(Qt::WA_ShowWithoutActivating);
-        setAttribute(Qt::WA_TransparentForMouseEvents);
-        setFocusPolicy(Qt::NoFocus);
-        setGeometry(screenGeometry);
-    }
-    void setLevel(qreal level)
-    {
-        const qreal next = qBound<qreal>(0.0, level, 1.0);
-        if (qFuzzyCompare(m_level + 1.0, next + 1.0))
-            return;
-        m_level = next;
-        update();
-    }
-protected:
-    void paintEvent(QPaintEvent*) override
-    {
-        if (m_level <= 0.01)
-            return;
-        QPainter painter(this);
-        painter.fillRect(rect(), QColor(0, 0, 0, qRound(92 * m_level)));
-    }
-private:
-    qreal m_level = 0.0;
-};
-
-// 回收动画：菜单关闭时用最后一帧做一块幽灵窗口，淡出并轻微回缩，
-// 同时把压暗层一起淡掉。QMenu 的关闭路径不能延迟，所以用快照代替真实窗口。
 class MenuClosingGhost final : public QWidget
 {
 public:
     MenuClosingGhost(const QImage& frame, const QRect& frameGeometry,
-                     qreal anchorX, qreal anchorY, MenuScrim* scrim,
-                     LiquidGlassWidget* owner, quint64 elevation, WId ownerWindow)
+                     qreal anchorX, qreal anchorY, qreal fadeDuration, bool easeOutFade = false)
         : QWidget(nullptr), m_frame(frame), m_anchorX(anchorX), m_anchorY(anchorY),
-          m_scrim(scrim), m_owner(owner), m_elevation(elevation), m_ownerWindow(ownerWindow)
+          m_fadeDuration(fadeDuration), m_easeOutFade(easeOutFade)
     {
+        setObjectName(QStringLiteral("glassMenuClosingFrame"));
         setWindowFlags(Qt::Tool | Qt::FramelessWindowHint | Qt::WindowStaysOnTopHint
-                       | Qt::WindowDoesNotAcceptFocus | Qt::NoDropShadowWindowHint);
+                       | Qt::WindowTransparentForInput | Qt::WindowDoesNotAcceptFocus | Qt::NoDropShadowWindowHint);
         setAttribute(Qt::WA_TranslucentBackground);
         setAttribute(Qt::WA_ShowWithoutActivating);
         setAttribute(Qt::WA_TransparentForMouseEvents);
@@ -123,61 +102,116 @@ public:
         // 而不是固定时长的缓动曲线，两处的收起手感才一致。
         m_ticker = new QTimer(this);
         m_ticker->setTimerType(Qt::PreciseTimer);
-        m_ticker->setInterval(8);
+        m_ticker->setInterval(menuPixels("motion.popupTickMs"));
         connect(m_ticker, &QTimer::timeout, this, [this]() { tick(); });
-        m_clock.start();
     }
-    // 必须先把窗口显示出来并画完第一帧，弹簧才开始跑：之前只在构造函数里启动定时器，
-    // 窗口从头到尾没有 show()，弹簧就在一张看不见的窗口上跑完了，所以永远看不到回收动画。
+    ~MenuClosingGhost() override
+    {
+#ifdef Q_OS_WIN
+        if (m_layerDc) {
+            SelectObject(m_layerDc, m_oldBitmap);
+            DeleteObject(m_bitmap);
+            DeleteDC(m_layerDc);
+        }
+#endif
+        NativeWindows::unregisterGlassWindow(internalWinId());
+    }
+    void setFrame(const QImage& frame, const QRect& frameGeometry)
+    {
+        m_frame = frame;
+        setGeometry(frameGeometry);
+#ifdef Q_OS_WIN
+        if (m_fadeDuration > 0.)
+            prepareLayer();
+#endif
+    }
+    void alignTo(const QPoint& logicalOrigin, WId popupWindow)
+    {
+        move(logicalOrigin);
+#ifdef Q_OS_WIN
+        // The prepared ghost is shown directly by Win32. Its hidden QWidget
+        // geometry does not always propagate to the layered native window.
+        m_nativeOrigin = {};
+        m_hasNativeOrigin = ClientToScreen(reinterpret_cast<HWND>(popupWindow), &m_nativeOrigin);
+#else
+        Q_UNUSED(popupWindow);
+#endif
+    }
+    void prime()
+    {
+#ifdef Q_OS_WIN
+        if (m_fadeDuration > 0. && prepareLayer() && presentLayer(0.)) {
+            SetWindowPos(reinterpret_cast<HWND>(winId()), HWND_TOPMOST, 0, 0, 0, 0,
+                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            NativeWindows::registerGlassWindow(winId());
+        }
+#endif
+    }
     void startFade()
     {
-        show();
-        // 压暗层在最下面、宿主卡片压在它上面，回收面板必须再抬一次才盖在卡片上。
-        NativeWindows::placeDragging(winId());
-        repaint();
-        m_ticker->start();
-    }
-    ~MenuClosingGhost() override { releaseScrim(); }
-    bool scrimAttached() const { return m_scrim != nullptr; }
-    // 蒙版与宿主层级一起收尾：先撤蒙版，再把卡片放回桌面层。
-    void releaseScrim()
-    {
-        if (m_scrim) {
-            delete m_scrim;
-            m_scrim = nullptr;
+        NativeWindows::registerGlassWindow(winId());
+#ifdef Q_OS_WIN
+        // Publish the existing layered surface before Qt withdraws the popup.
+        if (m_fadeDuration > 0. && (m_layerDc || prepareLayer()) && presentLayer(1.)) {
+            SetWindowPos(reinterpret_cast<HWND>(winId()), HWND_TOPMOST, 0, 0, 0, 0,
+                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            m_nativeFade = true;
+            m_clock.start();
+            m_ticker->start();
+            return;
         }
-        if (m_owner) {
-            m_owner->dropMenuElevation(m_elevation);
-            m_owner = nullptr;
+#endif
+        show();
+        NativeWindows::placeDragging(winId());
+        if (m_fadeDuration <= 0.) {
+            m_clock.start();
+            m_ticker->start();
         }
     }
 protected:
     void tick()
     {
-        constexpr qreal dt = 0.008;
-        const qreal stiffness = SettingsAppearance::Motion::popupStiffnessOut;
-        const qreal damping = SettingsAppearance::Motion::popupDampingOut;
-        m_velocity += (-stiffness * m_level - damping * m_velocity) * dt;
-        m_level += m_velocity * dt;
-        if (m_level <= 0.012) {
-            m_level = 0.0;
-            m_ticker->stop();
-            if (m_scrim)
-                m_scrim->setLevel(0.0);
+        if (m_fadeDuration > 0.) {
+            const qreal remaining = qMax(0., 1 - m_clock.elapsed() / m_fadeDuration);
+            m_level = m_easeOutFade ? remaining * remaining : remaining;
+#ifdef Q_OS_WIN
+            if (m_nativeFade) {
+                if (m_level > 0. && presentLayer(m_level))
+                    return;
+                ShowWindow(reinterpret_cast<HWND>(winId()), SW_HIDE);
+                m_level = 0.;
+            }
+#endif
+            if (m_level > 0.) {
+                update();
+                return;
+            }
+        } else {
+            advanceSpring();
+        }
+        if (m_level > menuMetric("motion.popupCloseEpsilon")) {
             update();
-            releaseScrim();
-            close();
-            deleteLater();
-            RenderDiagnostics::write(QStringLiteral("menu.ghost"),
-                QStringLiteral("done frames=%1 elapsed=%2ms")
-                    .arg(m_frames).arg(m_clock.elapsed()));
             return;
         }
-        // 压暗层比菜单更早退场（约 2.4 倍速）：菜单还在淡出时，桌面已经恢复，
-        // 否则面板收回后还会残留一小块暗色痕迹。
-        if (m_scrim)
-            m_scrim->setLevel(qMin<qreal>(1.0, m_level * 2.4));
-        update();
+        m_ticker->stop();
+        close();
+        deleteLater();
+        RenderDiagnostics::write(QStringLiteral("menu.ghost"),
+            QStringLiteral("done frames=%1 elapsed=%2ms")
+                .arg(m_frames).arg(m_clock.elapsed()));
+    }
+    void advanceSpring()
+    {
+        qreal remaining = qBound<qreal>(menuMetric("motion.popupMinimumDeltaMs"), qreal(m_clock.elapsed() - m_lastTick), menuMetric("motion.popupMaximumDeltaMs")) / 1000.0;
+        m_lastTick = m_clock.elapsed();
+        const qreal stiffness = SettingsAppearance::Motion::popupStiffnessOut();
+        const qreal damping = SettingsAppearance::Motion::popupDampingOut();
+        while (remaining > 0) {
+            const qreal dt = qMin<qreal>(SettingsAppearance::Motion::popupIntegrationStep(stiffness, damping), remaining);
+            m_velocity += (-stiffness * m_level - damping * m_velocity) * dt;
+            m_level += m_velocity * dt;
+            remaining -= dt;
+        }
     }
     void paintEvent(QPaintEvent*) override
     {
@@ -187,8 +221,8 @@ protected:
         painter.setOpacity(m_level);
         painter.setRenderHint(QPainter::SmoothPixmapTransform);
         // 与展开同一套映射：收起时缩回起始比例。
-        const qreal scale = SettingsAppearance::Motion::popupScaleFrom
-                          + (1.0 - SettingsAppearance::Motion::popupScaleFrom) * m_level;
+        const qreal scale = m_fadeDuration > 0. ? 1. : SettingsAppearance::Motion::popupScaleFrom()
+                          + (1.0 - SettingsAppearance::Motion::popupScaleFrom()) * m_level;
         painter.translate((width() - width() * scale) * m_anchorX,
                           (height() - height() * scale) * m_anchorY);
         painter.scale(scale, scale);
@@ -196,19 +230,80 @@ protected:
         // 按 1:1 画会超出窗口被裁掉一圈，必须铺满整个逻辑矩形。
         painter.drawImage(QRectF(0, 0, width(), height()), m_frame);
         ++m_frames;
+        if (m_fadeDuration > 0. && !m_clock.isValid()) {
+            m_clock.start();
+            m_ticker->start();
+        }
     }
 private:
+#ifdef Q_OS_WIN
+    bool prepareLayer()
+    {
+        const auto hwnd = reinterpret_cast<HWND>(winId());
+        if (m_frame.isNull())
+            return false;
+        const QSize size = m_frame.size();
+        if (m_layerDc && size != m_layerSize) {
+            SelectObject(m_layerDc, m_oldBitmap);
+            DeleteObject(m_bitmap);
+            DeleteDC(m_layerDc);
+            m_layerDc = nullptr;
+        }
+        if (!m_layerDc) {
+            BITMAPINFO info{};
+            info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+            info.bmiHeader.biWidth = size.width();
+            info.bmiHeader.biHeight = -size.height();
+            info.bmiHeader.biPlanes = 1;
+            info.bmiHeader.biBitCount = 32;
+            info.bmiHeader.biCompression = BI_RGB;
+            m_layerDc = CreateCompatibleDC(nullptr);
+            if (!m_layerDc)
+                return false;
+            m_bitmap = CreateDIBSection(m_layerDc, &info, DIB_RGB_COLORS, &m_layerPixels, nullptr, 0);
+            if (!m_bitmap) {
+                DeleteDC(m_layerDc);
+                m_layerDc = nullptr;
+                return false;
+            }
+            m_oldBitmap = SelectObject(m_layerDc, m_bitmap);
+            m_layerSize = size;
+        }
+        const auto image = m_frame.convertToFormat(QImage::Format_ARGB32_Premultiplied);
+        std::memcpy(m_layerPixels, image.constBits(), image.sizeInBytes());
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, GetWindowLongPtrW(hwnd, GWL_EXSTYLE) | WS_EX_LAYERED);
+        return true;
+    }
+
+    bool presentLayer(qreal opacity)
+    {
+        const auto hwnd = reinterpret_cast<HWND>(winId());
+        SIZE extent{m_layerSize.width(), m_layerSize.height()};
+        POINT source{};
+        BLENDFUNCTION blend{AC_SRC_OVER, 0, BYTE(qRound(opacity * 255)), AC_SRC_ALPHA};
+        return UpdateLayeredWindow(hwnd, nullptr, m_hasNativeOrigin ? &m_nativeOrigin : nullptr,
+                                   &extent, m_layerDc, &source, 0, &blend, ULW_ALPHA);
+    }
+
+    HDC m_layerDc = nullptr;
+    HBITMAP m_bitmap = nullptr;
+    HGDIOBJ m_oldBitmap = nullptr;
+    void* m_layerPixels = nullptr;
+    QSize m_layerSize;
+    POINT m_nativeOrigin{};
+    bool m_hasNativeOrigin = false;
+    bool m_nativeFade = false;
+#endif
     QImage m_frame;
     qreal m_anchorX = 0.0;
     qreal m_anchorY = 0.0;
     qreal m_level = 1.0;
+    qreal m_fadeDuration = 0.;
+    bool m_easeOutFade = false;
     qreal m_velocity = 0.0;
     QTimer* m_ticker = nullptr;
-    MenuScrim* m_scrim = nullptr;
-    QPointer<LiquidGlassWidget> m_owner;
-    quint64 m_elevation = 0;
-    WId m_ownerWindow = 0;
     QElapsedTimer m_clock;
+    qint64 m_lastTick = 0;
     int m_frames = 0;
 };
 
@@ -221,10 +316,14 @@ public:
         setAttribute(Qt::WA_TransparentForMouseEvents);
         setFocusPolicy(Qt::NoFocus);
         setAnimationEnabled(false);
-        // 菜单与卡片一样跟随外观模式：亮色白磨砂配深色墨，暗色深磨砂配浅色墨。
-        setLightSurface(true);
+        setLiquidGlassSurface(LiquidGlassStyle::Surface::ContextMenu);
+        synchronizeMaterial();
         m_object = addGlassObject({}, QSizeF(menu->size()));
-        setGlassObjectCornerRadius(m_object, float(kRadius));
+        setGlassObjectCornerRadius(m_object, float(menuMetric("menu.radius")));
+    }
+    void synchronizeMaterial()
+    {
+        reloadMaterialFromSettings(ShellPreferences::instance()->dark(), true);
     }
     void fit(const QRect& bounds)
     {
@@ -234,8 +333,8 @@ public:
     }
     void setRadius(qreal radius)
     {
-        setGlassObjectCornerRadius(m_object, float(radius));
-        update();
+        m_radius = radius;
+        updateOpenGeometry();
     }
     void setOpenAnchor(const QPointF& anchor)
     {
@@ -259,14 +358,11 @@ public:
         if (qFuzzyCompare(m_surfaceOpacity, next))
             return;
         m_surfaceOpacity = next;
-        setGlassOpacity(float(next));
-        update();
+        setGlassPresentationOpacity(float(next));
     }
 protected:
     void paintOverlay(QPainter& painter) override
     {
-        // 墨色与表面一起翻转，避免亮色磨砂上出现白色文字。
-        CardInk::setDark(darkModeEnabled());
         painter.save();
         painter.setOpacity(m_surfaceOpacity);
         painter.translate(panelRect().topLeft() + openOffset());
@@ -274,27 +370,29 @@ protected:
         // 内容严格裁在面板的圆角里：窗口四周的 10px 是留给回弹的透明留白，
         // 行底、高亮和分割线都不能画到面板之外。
         QPainterPath panelPath;
-        panelPath.addRoundedRect(QRectF(QPointF(0, 0), panelRect().size()), kRadius, kRadius);
+        panelPath.addRoundedRect(QRectF(QPointF(0, 0), panelRect().size()), m_radius, m_radius);
         painter.setClipPath(panelPath);
         m_menu->paintContents(painter);
         painter.restore();
     }
 private:
-    // 面板就是窗口去掉四周 kPanelInset 的部分；行底顶到面板边缘（由菜单圆角裁形）。
+    // 面板就是窗口去掉四周配置内边距的部分；行底顶到面板边缘（由菜单圆角裁形）。
     QRectF panelRect() const
     {
-        return QRectF(QPointF(kPanelInset, kPanelInset),
-                      QSizeF(qMax(1, m_bounds.width() - kPanelInset * 2),
-                             qMax(1, m_bounds.height() - kPanelInset * 2)));
+        return QRectF(QPointF(menuPixels("menu.panelInset"), menuPixels("menu.panelInset")),
+                      QSizeF(qMax(1, m_bounds.width() - menuPixels("menu.panelInset") * 2),
+                             qMax(1, m_bounds.height() - menuPixels("menu.panelInset") * 2)));
     }
     qreal openScale() const
     {
+        if (m_menu->m_presentation != LiquidGlassMenu::Presentation::Default)
+            return 1.;
         // 与设置里的下拉菜单同一套弹簧：从 60% 长起，带初速，越过 1.0 后回弹一次。
-        // 窗口比面板每侧大 kPanelInset，回弹的空间由留白吸收；这里再按面板宽度
+        // 窗口比面板每侧大 menuPixels("menu.panelInset")，回弹的空间由留白吸收；这里再按面板宽度
         // 夹一次上限，保证再宽的菜单也不会长出留白。
-        const qreal from = SettingsAppearance::Motion::popupScaleFrom;
+        const qreal from = SettingsAppearance::Motion::popupScaleFrom();
         const QRectF panel = panelRect();
-        const qreal limit = 1.0 + kPanelInset / qMax<qreal>(1.0, panel.width());
+        const qreal limit = 1.0 + menuPixels("menu.panelInset") / qMax<qreal>(1.0, panel.width());
         return qMin(limit, from + (1.0 - from) * m_progress);
     }
     QPointF openOffset() const
@@ -308,6 +406,23 @@ private:
     {
         const QRectF panel = panelRect();
         const qreal scale = openScale();
+        PointerSide side = PointerSide::None;
+        if (m_menu->m_anchored) {
+            switch (m_menu->m_facingEdge) {
+            case Qt::BottomEdge: side = PointerSide::Bottom; break;
+            case Qt::LeftEdge: side = PointerSide::Left; break;
+            case Qt::RightEdge: side = PointerSide::Right; break;
+            case Qt::TopEdge: side = PointerSide::Top; break;
+            }
+        }
+        const bool horizontal = side == PointerSide::Bottom || side == PointerSide::Top;
+        const qreal edgeLength = horizontal ? panel.width() : panel.height();
+        const qreal pointerWidth = qMin(menuMetric("dock.menuPointerWidth"), qMax(0., edgeLength - 2 * m_radius));
+        const qreal limit = qMax(0., (edgeLength - pointerWidth) / 2 - m_radius);
+        setGlassObjectPointer(m_object, side, qBound(-limit, m_menu->m_pointerOffset, limit),
+                              pointerWidth, qMin(menuMetric("dock.menuPointerDepth"), menuMetric("menu.panelInset")),
+                              menuMetric("dock.stack.pointerOverlap"));
+        setGlassObjectCornerRadius(m_object, float(m_radius * scale));
         setGlassObjectGeometry(m_object, panel.topLeft() + openOffset(),
                                QSizeF(panel.width() * scale, panel.height() * scale));
     }
@@ -317,24 +432,89 @@ private:
     QPointF m_openAnchor{0.0, 0.0};
     qreal m_progress = 1.0;
     qreal m_surfaceOpacity = 1.0;
+    qreal m_radius = menuMetric("menu.radius");
 };
 
-LiquidGlassMenu::LiquidGlassMenu(const QFont& textFont, QWidget* parent)
-    : QMenu(parent)
+LiquidGlassMenu::LiquidGlassMenu(const QFont& textFont, QWidget* parent, Presentation presentation)
+    : QMenu(parent), m_presentation(presentation)
 {
+    if (auto* parentMenu = dynamic_cast<LiquidGlassMenu*>(parent))
+        m_presentation = parentMenu->m_presentation;
+    setHostWidget(parent);
     setObjectName(QStringLiteral("liquidGlassContextMenu"));
     setWindowFlags(Qt::Popup | Qt::FramelessWindowHint | Qt::NoDropShadowWindowHint);
     setAttribute(Qt::WA_TranslucentBackground);
     setAttribute(Qt::WA_OpaquePaintEvent, false);
-    setFont(textFont);
+    QFont menuFont = textFont;
+    if (m_presentation == Presentation::Dock)
+        menuFont.setPixelSize(menuPixels("dock.menuFont"));
+    setFont(menuFont);
     // QMenu 只负责布局和命中区域，所有像素由透明玻璃子窗口绘制。
     applyMenuStyle();
     AppSettings settings;
     m_renderScale = qBound(.5f, settings.value(QStringLiteral("performance/renderScale"), 0.60).toFloat(), 1.5f);
-    m_liveBackdrop = settings.value(QStringLiteral("appearance/liveBackdrop"), true).toBool();
-    m_captureTimer.setTimerType(Qt::PreciseTimer);
+    // QMenu::sizeHint can create the native raster window. Attach the GL child
+    // first, so Qt selects texture composition before creating that handle.
+    // No GL context/FBO is allocated until the menu is actually shown.
+    createSurface();
+    m_captureTimer.setInterval(menuPixels("menu.captureActiveMs"));
     connect(&m_captureTimer, &QTimer::timeout, this, &LiquidGlassMenu::refreshBackdrop);
-    connect(this, &QMenu::hovered, this, [this]() { if (m_surface) m_surface->update(); });
+    connect(this, &QMenu::hovered, this, [this]() {
+        if (usesPreparedClosingFrame() && m_progress >= 1.)
+            m_closingFrameDirty = true;
+        if (m_surface)
+            m_surface->update();
+    });
+}
+
+void LiquidGlassMenu::setHostWidget(QWidget* host)
+{
+    if (m_hostWindow)
+        setHostWindow(nullptr);
+    if (m_hostWidget == host)
+        return;
+    QObject::disconnect(m_hostDestroyed);
+    if (m_hostWidget)
+        m_hostWidget->removeEventFilter(this);
+    m_hostWidget = host;
+    if (host) {
+        host->installEventFilter(this);
+        m_hostDestroyed = connect(host, &QObject::destroyed, this, &QWidget::close);
+    }
+}
+void LiquidGlassMenu::setHostWindow(QWindow* host)
+{
+    if (m_hostWidget)
+        setHostWidget(nullptr);
+    if (m_hostWindow == host)
+        return;
+    QObject::disconnect(m_hostDestroyed);
+    if (m_hostWindow)
+        m_hostWindow->removeEventFilter(this);
+    m_hostWindow = host;
+    if (host) {
+        host->installEventFilter(this);
+        m_hostDestroyed = connect(host, &QObject::destroyed, this, &QWidget::close);
+    }
+    // Menu bar popups are natively owned by the bar or their parent menu.
+    if (m_presentation == Presentation::MenuBar)
+        return;
+    if (host)
+        winId();
+    if (windowHandle())
+        windowHandle()->setTransientParent(host);
+}
+
+bool LiquidGlassMenu::eventFilter(QObject* target, QEvent* event)
+{
+    if (target == m_hostWindow && (event->type() == QEvent::Hide || event->type() == QEvent::Close))
+        close();
+    if (target == m_hostWindow && event->type() == QEvent::WindowStateChange
+        && m_hostWindow->windowState() == Qt::WindowMinimized)
+        close();
+    if (target == m_hostWidget && event->type() == QEvent::Hide && isVisible())
+        close();
+    return QMenu::eventFilter(target, event);
 }
 
 void LiquidGlassMenu::createSurface()
@@ -344,6 +524,28 @@ void LiquidGlassMenu::createSurface()
     m_surface = new LiquidGlassMenuSurface(this);
     m_surface->setRenderScale(m_renderScale);
     m_surface->setRadius(m_style.radius);
+    if (usesPreparedClosingFrame()) {
+        connect(m_surface, &QOpenGLWidget::frameSwapped, this, [this] {
+            if (!m_closingFrameDirty || !isVisible() || !m_registeredWindow || closingFrameDuration() <= 0)
+                return;
+            const QImage frame = m_surface->surfaceSnapshot(true);
+            if (frame.isNull())
+                return;
+            m_closingFrameDirty = false;
+            const QRect globalRect(m_surface->mapToGlobal(QPoint()), m_surface->size());
+            if (auto* ghost = static_cast<MenuClosingGhost*>(m_preparedClosingGhost.data())) {
+                ghost->setFrame(frame, globalRect);
+            } else {
+                auto* prepared = new MenuClosingGhost(frame, globalRect, 0, 0,
+                                                      closingFrameDuration(),
+                                                      m_presentation == Presentation::Dock);
+                prepared->winId();
+                prepared->alignTo(globalRect.topLeft(), m_registeredWindow);
+                prepared->prime();
+                m_preparedClosingGhost = prepared;
+            }
+        });
+    }
 }
 
 void LiquidGlassMenu::applyMenuStyle()
@@ -353,45 +555,62 @@ void LiquidGlassMenu::applyMenuStyle()
         settings.value(QStringLiteral("material/style"),
                        LiquidGlassStyle::styleIndex(LiquidGlassStyle::kDefaultStyle)).toInt());
     MenuStyle style;
-    if (material == LiquidGlassStyle::Style::Ios18Blur) {
-        // 磨砂玻璃：iPadOS 的行底顶到菜单边缘，没有内缩，首尾行由菜单圆角裁出形状；
-        // 行更紧（扁长），行间一条发丝线，分组只用间距。
-        style.radius = 16;
-        style.rowPadding = 7;
-        style.minWidth = 208;
-        style.menuPadding = kPanelInset;
-        style.separatorHeight = 1;
-        style.rowDividers = true;
-        style.pillHighlight = false;
-        style.separatorLine = false;
-    } else {
-        // 液态玻璃：macOS 的内缩圆角高亮块与分组短线，行更松、菜单更窄。
-        style.radius = 18;
-        style.rowPadding = 8;
-        style.minWidth = 144;
-        style.menuPadding = kPanelInset;
-        style.separatorHeight = 9;
+    const bool blur = material == LiquidGlassStyle::Style::Ios18Blur;
+    style.radius = menuMetric("menu.radius");
+    style.rowPadding = menuPixels(blur ? "menu.blurRowPadding" : "menu.liquidRowPadding");
+    style.minWidth = menuPixels(blur ? "menu.blurMinimumWidth" : "menu.liquidMinimumWidth");
+    style.textInset = menuPixels("menu.textInset");
+    style.textRightInset = menuPixels("menu.textRightInset");
+    style.menuPadding = menuPixels("menu.panelInset");
+    style.separatorHeight = menuPixels(blur ? "menu.blurSeparatorHeight" : "menu.liquidSeparatorHeight");
+    style.rowDividers = blur;
+    style.pillHighlight = !blur;
+    style.separatorLine = !blur;
+    if (m_presentation == Presentation::Dock) {
+        const auto menuActions = actions();
+        const bool hasLeadingGlyph = std::any_of(menuActions.cbegin(), menuActions.cend(),
+            [](const QAction* action) {
+                return action->isCheckable() || !action->icon().isNull() || action->property(kIconProperty).isValid();
+            });
+        style.radius = menuMetric("dock.menuRadius");
+        style.rowPadding = qMax(0, (menuPixels("dock.menuRowHeight") - fontMetrics().height()) / 2);
+        style.textInset = menuPixels(hasLeadingGlyph ? "menu.textInset" : "dock.menuTextInset");
+        style.minWidth = 0;
+        style.separatorHeight = menuPixels("dock.menuSeparatorHeight");
         style.rowDividers = false;
         style.pillHighlight = true;
         style.separatorLine = true;
     }
+    const bool menuBar = m_presentation == Presentation::MenuBar;
+    if (menuBar) {
+        style.textInset = 16;
+        style.textRightInset = 19;
+        style.minWidth = 209;
+        style.rowPadding = 0;
+        style.separatorHeight = 11;
+    }
     m_style = style;
-    setStyleSheet(QStringLiteral(
-        "QMenu { background: transparent; border: none; padding: %3px; }"
-        "QMenu::item { padding: %1px 14px %1px 36px; min-width: %2px; }"
-        "QMenu::separator { height: %4px; margin: 0px 12px; }")
+    const int verticalPadding = style.menuPadding
+        + (m_presentation == Presentation::Dock ? menuPixels("dock.menuVerticalInset") : menuBar ? 5 : 0);
+    QString stylesheet = QStringLiteral(
+        "QMenu { background: transparent; border: none; padding: %8px %3px; }"
+        "QMenu::item { padding: %1px %6px %1px %5px; min-width: %2px; }"
+        "QMenu::separator { height: %4px; margin: 0px %7px; }")
         .arg(style.rowPadding).arg(style.minWidth).arg(style.menuPadding)
-        .arg(style.separatorHeight));
+        .arg(style.separatorHeight).arg(style.textInset)
+        .arg(style.textRightInset)
+        .arg(menuMetric("menu.separatorLayoutInset")).arg(verticalPadding);
+    if (menuBar)
+        stylesheet += QStringLiteral("QMenu::item { min-height: 24px; }");
+    if (styleSheet() != stylesheet)
+        setStyleSheet(stylesheet);
 }
 
 LiquidGlassMenu::~LiquidGlassMenu()
 {
-    // 右键菜单是临时对象，多数情况下 exec() 返回后直接析构、不经过 hideEvent，
+    // 部分宿主在 exec() 返回后直接析构菜单，析构路径也需要回收动画，
     // 所以回收动画必须在这里也触发一次。
     spawnClosingGhost();
-    // 没有回收动画可播（例如快照为空）时，蒙版与卡片层级要在这里收尾，
-    // 否则压暗层会一直盖在桌面上、卡片也回不到桌面层。
-    dropOwnerElevation();
     releaseBackdrop();
     delete m_surface;
     m_surface = nullptr;
@@ -404,48 +623,44 @@ QAction* LiquidGlassMenu::addGlassAction(const QString& text, Icon icon)
     return action;
 }
 
+QAction* LiquidGlassMenu::addRasterAction(const QString& accessibleName, const QImage& image,
+                                               const QSizeF& logicalSize)
+{
+    auto* action = new QWidgetAction(this);
+    // This widget supplies QMenu's row geometry and accessibility only. The GL
+    // overlay draws the raster so it shares clipping, scale and fade with text rows.
+    auto* space = new QWidget;
+    space->setAccessibleName(accessibleName);
+    space->setAttribute(Qt::WA_TransparentForMouseEvents);
+    space->setAttribute(Qt::WA_NoSystemBackground);
+    space->setFocusPolicy(Qt::NoFocus);
+    const int inset = menuPixels("menu.rasterInset");
+    space->setFixedSize(qMax(1, qCeil(logicalSize.width())) + 2 * inset,
+                        qMax(1, qCeil(logicalSize.height())) + 2 * inset);
+    action->setText(accessibleName);
+    action->setProperty(kRasterProperty, image);
+    action->setDefaultWidget(space);
+    addAction(action);
+    return action;
+}
+
 void LiquidGlassMenu::showEvent(QShowEvent* event)
 {
+    if (!m_popupPrepared)
+        move(preparePopup(pos() + QPoint(menuPixels("menu.panelInset"), menuPixels("menu.panelInset"))));
+    m_popupPrepared = false;
     QMenu::showEvent(event);
-    // 材质可能在两次弹出之间被切换，外观与圆角都要重新取。
-    applyMenuStyle();
     createSurface();
     m_surface->setRadius(m_style.radius);
     m_surface->fit(rect());
+    m_surface->synchronizeMaterial();
     m_surface->setOpenAnchor(m_openAnchor);
-    // 每次弹出都按当前材质重建表面：右键菜单跟随“液态玻璃 / 磨砂玻璃”。
-    m_surface->reloadMaterialFromSettings();
-    // 右键菜单是浮层，不画外描边（材质预设里的 hairline 在这里覆盖为 0）。
-    m_surface->setHairlineAmount(0.0f);
-    // 先缩到起始比例再显示，避免完整尺寸的一帧闪出。
-    applyOpenProgress(0.0);
-    // 全屏压暗层：整屏一层黑，不挖洞。要露出来的卡片与菜单靠原生窗口层级抬到蒙版上面，
-    // 这样蒙版的边界永远是屏边，不会再出现圆角洞口的锯齿和接缝。
-    m_ownerWindow = parentWidget() ? parentWidget()->winId() : 0;
-    m_ownerGlass = dynamic_cast<LiquidGlassWidget*>(parentWidget());
-    if (QScreen* menuScreen = screen()) {
-        delete m_scrim;
-        m_scrim = new MenuScrim(menuScreen->geometry());
-        m_scrim->setLevel(0.0);
-        m_scrim->show();
-        // 宿主卡片排在蒙版正上方；菜单随后再压在卡片上。
-        if (m_ownerGlass)
-            m_ownerElevation = m_ownerGlass->elevateForMenu(m_scrim->winId());
-        else if (m_ownerWindow)
-            NativeWindows::placeDragging(m_ownerWindow);
-    }
+    m_ghostSpawned = false;
+    applyOpenProgress(m_presentation == Presentation::MenuBar ? 1. : 0.);
+    m_surface->show();
     m_registeredWindow = winId();
     NativeWindows::registerGlassWindow(m_registeredWindow);
-    m_surface->show();
-    // 顺序固定为「压暗层 < 宿主卡片 < 菜单」。Qt 的置顶标志和弹出窗口的首次显示
-    // 都要到自己那一轮事件循环走完才稳定，所以先按当前状态排一次，
-    // 再在下一轮补一次最终层级，否则卡片和菜单会被压到蒙版下面。
-    if (m_scrim) {
-        applyMenuLayering();
-        QTimer::singleShot(0, this, [this]() { applyMenuLayering(true); });
-    } else {
-        raise();
-    }
+    raise();
     RenderDiagnostics::write(QStringLiteral("menu.show"),
         QStringLiteral("geometry=%1,%2 %3x%4 screenGeometry=%5,%6 %7x%8 dpr=%9 host=%10,%11 %12x%13")
             .arg(geometry().x()).arg(geometry().y()).arg(width()).arg(height())
@@ -454,80 +669,77 @@ void LiquidGlassMenu::showEvent(QShowEvent* event)
             .arg(screen() ? screen()->geometry().width() : -1)
             .arg(screen() ? screen()->geometry().height() : -1)
             .arg(devicePixelRatioF())
-            .arg(parentWidget() ? parentWidget()->frameGeometry().x() : -1)
-            .arg(parentWidget() ? parentWidget()->frameGeometry().y() : -1)
-            .arg(parentWidget() ? parentWidget()->frameGeometry().width() : -1)
-            .arg(parentWidget() ? parentWidget()->frameGeometry().height() : -1));
+            .arg(m_hostWidget ? m_hostWidget->frameGeometry().x() : -1)
+            .arg(m_hostWidget ? m_hostWidget->frameGeometry().y() : -1)
+            .arg(m_hostWidget ? m_hostWidget->frameGeometry().width() : -1)
+            .arg(m_hostWidget ? m_hostWidget->frameGeometry().height() : -1));
     // 弹出后立刻补一次真实捕获：菜单这时还在淡入，替换背景不会被看见。
-    // 有压暗层时跳过：否则会把压暗后的桌面采进菜单背景，菜单自己也会变暗。
-    if (!m_scrim)
-        QTimer::singleShot(0, this, &LiquidGlassMenu::refreshBackdrop);
+    QTimer::singleShot(0, this, &LiquidGlassMenu::refreshBackdrop);
     startOpenAnimation();
-    if (m_liveBackdrop && !m_scrim)
-        m_captureTimer.start();
-}
-
-void LiquidGlassMenu::applyMenuLayering(bool finalPass)
-{
-    if (!m_scrim)
-        return;
-    // 只用 HWND_TOPMOST 逐个抬：每次调用都把窗口放到置顶层最前面，
-    // 于是调用顺序就是最终的上下顺序——压暗层 < 宿主卡片 < 菜单 < 玻璃表面。
-    // 不要改成「插到某个窗口之后」：SetWindowPos 的锚点语义在置顶/普通两层交界处不可靠，
-    // 之前那样写反而会把卡片和菜单排到蒙版下面。
-    NativeWindows::placeDragging(m_scrim->winId());
-    if (m_ownerWindow)
-        NativeWindows::placeDragging(m_ownerWindow);
-    NativeWindows::placeDragging(winId());
-    // 玻璃表面一般是菜单窗口的子窗口，这一句只在它作为独立窗口时才真正生效。
-    if (m_surface)
-        NativeWindows::placeDragging(m_surface->winId());
-    if (!finalPass)
-        return;
-    const NativeWindows::Stack stack = NativeWindows::snapshot();
-    RenderDiagnostics::write(QStringLiteral("menu.layers"),
-        QStringLiteral("scrim=%1 owner=%2 menu=%3 topmost=%4")
-            .arg(NativeWindows::indexOf(stack, m_scrim->winId()))
-            .arg(m_ownerWindow ? NativeWindows::indexOf(stack, m_ownerWindow) : -1)
-            .arg(NativeWindows::indexOf(stack, winId()))
-            .arg(NativeWindows::isTopmost(m_scrim->winId()) ? 1 : 0));
+    m_frameNotificationsActive = true;
+#ifdef QT_TESTLIB_LIB
+    m_frameNotificationsActive = !property("forcePopupPollingForTest").toBool();
+#endif
+    if (m_frameNotificationsActive) {
+        DesktopCapture::setFrameListener(this, [this] {
+            if (!isVisible() || !m_registeredWindow) return;
+            m_frameAvailable = true;
+            refreshBackdrop();
+        });
+        m_captureTimer.setInterval(menuPixels("menu.captureIdleMs"));
+    }
+    m_captureTimer.start(); // Independent of the desktop-card live setting.
 }
 
 void LiquidGlassMenu::startOpenAnimation()
 {
     if (!m_surface)
         return;
-    if (!QApplication::isEffectEnabled(Qt::UI_AnimateMenu)) {
+    if (m_presentation == Presentation::MenuBar
+        || SettingsAppearance::motionSpeed(m_hostWidget ? m_hostWidget->window() : this) <= 0) {
         applyOpenProgress(1.0);
         return;
     }
     if (!m_openTicker) {
         m_openTicker = new QTimer(this);
         m_openTicker->setTimerType(Qt::PreciseTimer);
-        m_openTicker->setInterval(8);
+        m_openTicker->setInterval(menuPixels("motion.popupTickMs"));
         connect(m_openTicker, &QTimer::timeout, this, &LiquidGlassMenu::tickSpring);
     }
     // 与设置页下拉菜单同一套参数：带初速的弹簧，越过 1.0 后回弹一次再落定。
     m_progress = 0.0;
-    m_velocity = SettingsAppearance::Motion::popupInitialVelocity;
+    m_velocity = SettingsAppearance::Motion::popupInitialVelocity();
     applyOpenProgress(0.0);
+    m_openClock.start();
     m_openTicker->start();
 }
 
 void LiquidGlassMenu::tickSpring()
 {
-    constexpr qreal dt = 0.008;
-    const qreal stiffness = SettingsAppearance::Motion::popupStiffnessIn;
-    // 越过波峰后切到临界阻尼，只回弹一次，不会在最终尺寸下方再摆一次。
-    const bool returning = m_progress > 1.0 && m_velocity <= 0;
-    const qreal damping = returning ? 2.0 * std::sqrt(stiffness)
-                                    : SettingsAppearance::Motion::popupDampingIn;
+    if (m_presentation == Presentation::Dock) {
+        const qreal progress = qMin(1., m_openClock.elapsed() / menuMetric("dock.menuFadeInMs"));
+        applyOpenProgress(progress);
+        if (progress >= 1.)
+            m_openTicker->stop();
+        return;
+    }
+    // Advance by elapsed wall time so a busy first frame cannot stretch the fade.
+    qreal remaining = qBound<qreal>(menuMetric("motion.popupMinimumDeltaMs"), qreal(m_openClock.restart()), menuMetric("motion.popupMaximumDeltaMs")) / 1000.0;
     const qreal before = m_progress;
-    m_velocity += (stiffness * (1.0 - m_progress) - damping * m_velocity) * dt;
-    m_progress += m_velocity * dt;
+    const qreal stiffness = SettingsAppearance::Motion::popupStiffnessIn();
+    while (remaining > 0) {
+        const bool returning = m_progress > 1.0 && m_velocity <= 0;
+        const qreal damping = returning ? 2.0 * std::sqrt(stiffness)
+                                       : SettingsAppearance::Motion::popupDampingIn();
+        const qreal dt = qMin<qreal>(SettingsAppearance::Motion::popupIntegrationStep(stiffness, damping), remaining);
+        m_velocity += (stiffness * (1.0 - m_progress) - damping * m_velocity) * dt;
+        m_progress += m_velocity * dt;
+        remaining -= dt;
+    }
     applyOpenProgress(m_progress);
     if ((before > 1.0 && m_progress <= 1.0)
-        || (qAbs(m_progress - 1.0) < 0.0015 && qAbs(m_velocity) < 0.04)) {
+        || (qAbs(m_progress - 1.0) < menuMetric("motion.popupPositionEpsilon")
+            && qAbs(m_velocity) < menuMetric("motion.popupVelocityEpsilon"))) {
         m_openTicker->stop();
         applyOpenProgress(1.0);
     }
@@ -537,81 +749,161 @@ void LiquidGlassMenu::applyOpenProgress(qreal progress)
 {
     m_progress = progress;
     // 透明度与设置页下拉菜单共用同一条映射：材质先于形状落定。
-    const qreal fade = qBound<qreal>(0.0,
-        SettingsAppearance::Motion::popupOpacityBias
-            + progress * SettingsAppearance::Motion::popupOpacityGain, 1.0);
+    const qreal fade = qBound<qreal>(0.0, progress, 1.0);
+    if (usesPreparedClosingFrame() && fade >= 1.)
+        m_closingFrameDirty = true;
     if (m_surface) {
         m_surface->setSurfaceOpacity(fade);
         m_surface->setOpenProgress(progress);
     }
-    // 压暗层与菜单同步解析：菜单淡入的同时桌面逐渐压暗。
-    if (m_scrim)
-        m_scrim->setLevel(fade);
 }
 
 QAction* LiquidGlassMenu::exec(const QPoint& position)
 {
-    return QMenu::exec(preparePopup(position));
+    if (m_executing)
+        return nullptr;
+    QPointer<LiquidGlassMenu> guard(this);
+    m_executing = true;
+    QAction* selected = QMenu::exec(preparePopup(position));
+    if (guard)
+        m_executing = false;
+    return guard ? selected : nullptr;
+}
+
+LiquidGlassMenu* LiquidGlassMenu::reusable(QWidget* owner, const QString& role)
+{
+    if (!owner)
+        return nullptr;
+    LiquidGlassMenu* result = nullptr;
+    for (auto* child : owner->children()) {
+        auto* menu = dynamic_cast<LiquidGlassMenu*>(child);
+        if (menu && menu->property("glassMenuRole").toString() == role) {
+            if (menu->m_executing || menu->isVisible())
+                return nullptr;
+            result = menu;
+            break;
+        }
+    }
+    if (!result) {
+        result = new LiquidGlassMenu(owner->font(), owner);
+        result->setProperty("glassMenuRole", role);
+    }
+    result->clear();
+    result->setFont(owner->font());
+    result->setHostWidget(owner);
+    return result;
+}
+
+void LiquidGlassMenu::setVisible(bool visible)
+{
+    if (!visible && isVisible() && m_presentation != Presentation::Default)
+        spawnClosingGhost();
+    QMenu::setVisible(visible);
 }
 
 void LiquidGlassMenu::popup(const QPoint& position)
 {
-    QMenu::popup(preparePopup(position));
+    QElapsedTimer popupClock;
+    popupClock.start();
+    const QPoint origin = preparePopup(position);
+    const double preparationMs = popupClock.nsecsElapsed() / 1e6;
+    if (isVisible()) {
+        m_popupPrepared = false;
+        setGeometry(QRect(origin, sizeHint()));
+        m_surface->setRadius(m_style.radius);
+        m_surface->setOpenAnchor(m_openAnchor);
+        if (m_presentation == Presentation::MenuBar) {
+            m_closingFrameDirty = true;
+            m_surface->repaint();
+        } else {
+            m_surface->update();
+        }
+        QTimer::singleShot(0, this, &LiquidGlassMenu::refreshBackdrop);
+        update();
+    } else {
+        QMenu::popup(origin);
+    }
+    RenderDiagnostics::write("menu.popup.timing", QString("prepare_ms=%1 show_ms=%2")
+        .arg(preparationMs).arg(popupClock.nsecsElapsed() / 1e6 - preparationMs));
 }
 
-QPoint LiquidGlassMenu::preparePopup(const QPoint& position)
+void LiquidGlassMenu::popupAdjacent(const QRect& anchor, Qt::Edge facingEdge, int gap,
+                                    AnchorAlignment alignment)
 {
+    QMenu::popup(preparePopup(anchor.center(), anchor, facingEdge, gap, alignment));
+}
+
+QPoint LiquidGlassMenu::preparePopup(const QPoint& position, const QRect& anchor, Qt::Edge facingEdge,
+                                     int gap, AnchorAlignment alignment)
+{
+    QElapsedTimer preparationClock;
+    preparationClock.start();
+    double polishedMs = 0, layoutMs = 0, surfaceMs = 0;
+    m_popupPrepared = true;
+    m_anchored = anchor.isValid();
+    m_facingEdge = facingEdge;
+    m_pointerOffset = 0;
+    if (m_closingGhost) { delete m_closingGhost; m_closingGhost = nullptr; }
+    AppSettings settings;
+    m_renderScale = qBound(.5f, settings.value(QStringLiteral("performance/renderScale"), 0.60).toFloat(), 1.5f);
+    if (m_surface)
+        m_surface->setRenderScale(m_renderScale);
     ++m_generation;
     m_cache.clear();
     m_capturePending = false;
+    m_unchangedCaptures = 0;
+    m_captureTimer.setInterval(menuPixels("menu.captureActiveMs"));
     // 材质决定菜单外观，必须在算 sizeHint 之前应用。
     applyMenuStyle();
     QScreen* output = QGuiApplication::screenAt(position);
     if (!output)
-        output = QGuiApplication::primaryScreen();
-    // 窗口比面板每侧大 kPanelInset（留给回弹），原点反向补偿，面板仍对齐组件。
-    QPoint origin = position - QPoint(kPanelInset, kPanelInset);
+        output = m_hostWidget ? m_hostWidget->screen() : QGuiApplication::primaryScreen();
+    // 窗口比面板每侧大 menuPixels("menu.panelInset")（留给回弹），原点反向补偿，面板仍对齐鼠标。
+    QPoint origin = position - QPoint(menuPixels("menu.panelInset"), menuPixels("menu.panelInset"));
     if (output) {
         ensurePolished();
+        polishedMs = preparationClock.nsecsElapsed() / 1e6;
         const QSize extent = sizeHint();
+        layoutMs = preparationClock.nsecsElapsed() / 1e6;
         // 组件几何与 QScreen::geometry 在本应用里是同一套坐标（屏幕 2560x1440），
         // 不能再按 DPR 归一：那样会把屏幕高度缩成 960，把下方的可用空间算成负数，
         // 组件明明离屏幕底边还有几百像素也会被误判为「放不下」而翻到上方。
-        // 弹窗可以盖住任务栏，所以用整块屏幕而不是工作区判断剩余空间。
-        const QRect available = output->geometry();
-        // 组件菜单只在组件的上方或下方悬停，不压在组件上，也不占用左右两侧。
-        // 上下取剩得更多的一侧，左右优先与组件左缘对齐，右侧放不下时改为右对齐。
-        // 组件可能有一截在屏幕外，按与可用区域相交的部分计算上下空间。
-        const QRect host = parentWidget()
-            ? parentWidget()->frameGeometry().intersected(available) : QRect();
-        if (!host.isEmpty()) {
-            constexpr int kGap = 8;
-            // 上下空间按「面板」而不是「窗口」算：窗口四周多出的 kPanelInset 是留给回弹的。
-            const int panelWidth = qMax(1, extent.width() - kPanelInset * 2);
-            const int panelHeight = qMax(1, extent.height() - kPanelInset * 2);
-            const int roomBelow = available.bottom() - (host.bottom() + kGap);
-            const int roomAbove = (host.top() - kGap) - available.top();
-            bool placeBelow = roomBelow >= panelHeight - 1;
-            // 两边都放不下时选空间更大的一侧，随后仍会被夹到屏幕内。
-            if (!placeBelow && roomAbove < panelHeight - 1)
-                placeBelow = roomBelow >= roomAbove;
-            // 默认与组件的右下角对齐：面板右缘贴住组件右缘，左侧放不下时才退回左对齐。
-            const int rightAlignedX = host.right() + 1 - panelWidth;
-            const bool rightAligned = rightAlignedX >= available.left();
-            const int x = rightAligned ? rightAlignedX : host.left();
-            const int y = placeBelow ? host.bottom() + 1 + kGap
-                                     : host.top() - kGap - panelHeight;
-            // 面板对齐组件，窗口再按留白反向偏移。
-            origin = QPoint(x - kPanelInset, y - kPanelInset);
-            m_openAnchor = QPointF(rightAligned ? 1.0 : 0.0, placeBelow ? 0.0 : 1.0);
-        } else {
-            // 没有宿主组件时退回指针锚点。
-            m_openAnchor = QPointF(position.x() > available.left() + available.width() * .5 ? 1.0 : 0.0,
-                                   position.y() > available.top() + available.height() * .5 ? 1.0 : 0.0);
+        // 工作区边缘仅做屏幕夹取，避免菜单落入任务栏。
+        const QRect available = output->availableGeometry();
+        // 以鼠标为面板原点；仅在屏幕边缘夹取，不再避让宿主组件。
+        const QRect host = m_hostWidget ? m_hostWidget->frameGeometry() : QRect();
+        m_openAnchor = QPointF(0, 0);
+        if (m_anchored) {
+            const int inset = m_style.menuPadding;
+            const bool centered = alignment == AnchorAlignment::Center;
+            const int leading = menuPixels("dock.menuAnchorInset");
+            const int alongX = centered ? extent.width() / 2 : leading + inset;
+            const int alongY = centered ? extent.height() / 2 : leading + inset;
+            const int edgeInset = qFloor(inset - qMin(menuMetric("dock.menuPointerDepth"),
+                                                       menuMetric("menu.panelInset")));
+            switch (facingEdge) {
+            case Qt::BottomEdge:
+                origin = QPoint(position.x() - alongX, anchor.top() - gap - extent.height() + edgeInset);
+                break;
+            case Qt::LeftEdge:
+                origin = QPoint(anchor.right() + 1 + gap - edgeInset, position.y() - alongY);
+                break;
+            case Qt::RightEdge:
+                origin = QPoint(anchor.left() - gap - extent.width() + edgeInset, position.y() - alongY);
+                break;
+            case Qt::TopEdge:
+                origin = QPoint(position.x() - alongX, anchor.bottom() + 1 + gap - edgeInset);
+                break;
+            }
         }
         origin.setX(qBound(available.left(), origin.x(), qMax(available.left(), available.right() - extent.width() + 1)));
         origin.setY(qBound(available.top(), origin.y(), qMax(available.top(), available.bottom() - extent.height() + 1)));
         const QRect captureArea(origin, extent);
+        if (m_anchored) {
+            const QPointF center = QRectF(captureArea).center();
+            m_pointerOffset = facingEdge == Qt::BottomEdge || facingEdge == Qt::TopEdge
+                ? position.x() - center.x() : position.y() - center.y();
+        }
         RenderDiagnostics::write(QStringLiteral("menu.popup"),
             QStringLiteral("position=%1,%2 host=%3,%4 %5x%6 extent=%7x%8 origin=%9,%10 anchor=%11,%12 available=%13,%14 %15x%16")
                 .arg(position.x()).arg(position.y())
@@ -625,25 +917,31 @@ QPoint LiquidGlassMenu::preparePopup(const QPoint& position)
         // 会把菜单的出现推迟 100 ms 以上。先用壁纸切片立即出图，
         // 真实捕获在弹出后的第一帧由 refreshBackdrop 补上，期间正处在淡入过程中。
         const qreal scale = output->devicePixelRatio() * qMin(1.0f, m_renderScale);
-        m_fallback = QImage(QSize(qMax(1, qRound(extent.width() * scale)),
-                                 qMax(1, qRound(extent.height() * scale))), QImage::Format_RGB32);
-        m_fallback.fill(AppSettings().value(QStringLiteral("appearance/darkMode"), false).toBool()
-                            ? QColor(38, 47, 65) : QColor(242, 244, 248));
         QImage backdrop = LiquidGlassWidget::desktopWallpaper(captureArea, scale);
-        if (backdrop.isNull())
-            backdrop = m_fallback;
+        if (backdrop.isNull()) {
+            backdrop = QImage(QSize(qMax(1, qRound(extent.width() * scale)),
+                                    qMax(1, qRound(extent.height() * scale))), QImage::Format_RGB32);
+            backdrop.fill(QColor(42, 68, 72));
+        }
         // 回退背景不包含玻璃合成结果，防止反馈。
         m_fallback = backdrop;
         m_lastBackdrop = backdrop;
+        const double beforeSurfaceMs = preparationClock.nsecsElapsed() / 1e6;
         createSurface();
+        surfaceMs = preparationClock.nsecsElapsed() / 1e6 - beforeSurfaceMs;
         m_surface->setBackgroundImage(backdrop);
-        m_captureTimer.setInterval(qBound(8, qRound(1000.0 / qMax(30.0, output->refreshRate())), 33));
     }
+    RenderDiagnostics::write("menu.prepare.timing", QString("polished_ms=%1 layout_ms=%2 create_surface_ms=%3 total_ms=%4").arg(polishedMs).arg(layoutMs - polishedMs).arg(surfaceMs).arg(preparationClock.nsecsElapsed() / 1e6));
     return origin;
 }
 
 void LiquidGlassMenu::releaseBackdrop()
 {
+    delete m_preparedClosingGhost.data();
+    m_closingFrameDirty = false;
+    DesktopCapture::setFrameListener(this, {});
+    m_frameNotificationsActive = false;
+    m_frameAvailable = false;
     m_captureTimer.stop();
     if (m_openTicker)
         m_openTicker->stop();
@@ -656,12 +954,37 @@ void LiquidGlassMenu::releaseBackdrop()
     m_lastBackdrop = {};
 }
 
+bool LiquidGlassMenu::usesPreparedClosingFrame() const
+{
+    return m_presentation == Presentation::Dock || m_presentation == Presentation::MenuBar;
+}
+
+int LiquidGlassMenu::closingFrameDuration() const
+{
+    if (m_presentation == Presentation::MenuBar)
+        return ShellMotion::duration("menu.barFadeOutMs");
+    if (m_presentation == Presentation::Dock
+        && SettingsAppearance::motionSpeed(m_hostWidget ? m_hostWidget->window() : this) > 0)
+        return menuPixels("dock.menuFadeOutMs");
+    return 0;
+}
+
 void LiquidGlassMenu::spawnClosingGhost()
 {
-    if (m_ghostSpawned || !m_surface)
+    const int fade = closingFrameDuration();
+    if (m_ghostSpawned || !m_registeredWindow || !m_surface
+        || (usesPreparedClosingFrame() ? fade <= 0
+            : SettingsAppearance::motionSpeed(m_hostWidget ? m_hostWidget->window() : this) <= 0))
         return;
     m_ghostSpawned = true;
-    const QImage frame = m_surface->surfaceSnapshot();
+    if (auto* ghost = static_cast<MenuClosingGhost*>(m_preparedClosingGhost.data())) {
+        m_preparedClosingGhost = nullptr;
+        ghost->alignTo(m_surface->mapToGlobal(QPoint()), m_registeredWindow);
+        m_closingGhost = ghost;
+        ghost->startFade();
+        return;
+    }
+    const QImage frame = m_surface->surfaceSnapshot(true);
     // 子控件的 geometry() 是相对父窗口的（永远是 0,0），必须映射成全局坐标，
     // 否则回收动画会被放到屏幕左上角。
     const QRect globalRect(m_surface->mapToGlobal(QPoint(0, 0)), m_surface->size());
@@ -670,41 +993,13 @@ void LiquidGlassMenu::spawnClosingGhost()
             .arg(frame.width()).arg(frame.height())
             .arg(globalRect.x()).arg(globalRect.y())
             .arg(globalRect.width()).arg(globalRect.height()));
-    if (frame.isNull()) {
-        dropOwnerElevation();
-        return;
+    if (!frame.isNull()) {
+        auto* ghost = new MenuClosingGhost(frame, globalRect, m_openAnchor.x(), m_openAnchor.y(), fade,
+                                          m_presentation == Presentation::Dock);
+        ghost->alignTo(globalRect.topLeft(), m_registeredWindow);
+        m_closingGhost = ghost;
+        ghost->startFade();
     }
-    auto* ghost = new MenuClosingGhost(frame, globalRect,
-                                       m_openAnchor.x(), m_openAnchor.y(), m_scrim,
-                                       m_ownerGlass, m_ownerElevation, m_ownerWindow);
-    m_scrim = nullptr;   // 所有权转交
-    m_ownerGlass = nullptr;
-    m_ownerElevation = 0;
-    m_ownerWindow = 0;
-    RenderDiagnostics::write(QStringLiteral("menu.ghost"),
-        QStringLiteral("start geometry=%1,%2 %3x%4 dpr=%5 scrim=%6 anchor=%7,%8")
-            .arg(globalRect.x()).arg(globalRect.y())
-            .arg(globalRect.width()).arg(globalRect.height())
-            .arg(m_surface->devicePixelRatioF())
-            .arg(ghost->scrimAttached() ? 1 : 0)
-            .arg(m_openAnchor.x(), 0, 'f', 2).arg(m_openAnchor.y(), 0, 'f', 2));
-    ghost->startFade();
-}
-
-void LiquidGlassMenu::dropOwnerElevation()
-{
-    if (m_scrim) {
-        delete m_scrim;
-        m_scrim = nullptr;
-    }
-    if (m_ownerGlass) {
-        m_ownerGlass->dropMenuElevation(m_ownerElevation);
-        m_ownerGlass = nullptr;
-    } else if (m_ownerWindow) {
-        NativeWindows::placeDesktop(m_ownerWindow);
-    }
-    m_ownerWindow = 0;
-    m_ownerElevation = 0;
 }
 
 void LiquidGlassMenu::hideEvent(QHideEvent* event)
@@ -718,15 +1013,21 @@ void LiquidGlassMenu::hideEvent(QHideEvent* event)
 void LiquidGlassMenu::resizeEvent(QResizeEvent* event)
 {
     QMenu::resizeEvent(event);
-    if (m_surface)
+    if (m_surface) {
         m_surface->fit(rect());
+        if (usesPreparedClosingFrame() && isVisible() && m_progress >= 1.)
+            m_closingFrameDirty = true;
+    }
 }
 
 void LiquidGlassMenu::moveEvent(QMoveEvent* event)
 {
     QMenu::moveEvent(event);
-    if (isVisible() && m_registeredWindow)
+    if (isVisible() && m_registeredWindow) {
+            m_unchangedCaptures = 0;
+        m_captureTimer.setInterval(menuPixels("menu.captureActiveMs"));
         refreshBackdrop();
+    }
 }
 
 void LiquidGlassMenu::refreshBackdrop()
@@ -734,6 +1035,7 @@ void LiquidGlassMenu::refreshBackdrop()
     if (!isVisible() || !m_registeredWindow || m_capturePending)
         return;
     m_capturePending = true;
+    m_frameAvailable = false;
     const quint64 generation = m_generation;
     const QRect area = geometry();
     const qreal scale = devicePixelRatioF() * m_surface->renderScale();
@@ -742,15 +1044,31 @@ void LiquidGlassMenu::refreshBackdrop()
             if (generation != m_generation)
                 return;
             m_capturePending = false;
-            if (!isVisible() || area != geometry())
+            if (!isVisible())
                 return;
+            if (area != geometry()) {
+                refreshBackdrop();
+                return;
+            }
             QImage backdrop = m_cache.merge(std::move(frame), [this]() { return m_fallback; });
+            if (backdrop.isNull())
+                return;
             LiquidGlassWidget::compositeDesktopGlass(backdrop, area, m_registeredWindow);
-            if (!backdrop.isNull() && backdrop != m_lastBackdrop) {
+            const bool changed = backdrop != m_lastBackdrop;
+            if (changed) {
                 m_lastBackdrop = backdrop;
                 m_surface->setBackgroundImage(backdrop);
             }
-        });
+            m_unchangedCaptures = changed ? 0 : qMin(6, m_unchangedCaptures + 1);
+            const int interval = m_frameNotificationsActive || m_unchangedCaptures >= 6
+                                     ? menuPixels("menu.captureIdleMs") : menuPixels("menu.captureActiveMs");
+            if (m_captureTimer.isActive() && m_captureTimer.interval() != interval)
+                m_captureTimer.setInterval(interval);
+            if (m_frameAvailable)
+                QTimer::singleShot(0, this, [this, generation] {
+                    if (generation == m_generation && m_frameAvailable) refreshBackdrop();
+                });
+        }, 1, true);
 }
 
 void LiquidGlassMenu::paintEvent(QPaintEvent*)
@@ -762,13 +1080,23 @@ bool LiquidGlassMenu::event(QEvent* event)
 {
     const bool handled = QMenu::event(event);
     switch (event->type()) {
+    case QEvent::WinIdChange:
+        // A first QOpenGLWidget can recreate the native menu surface. Keep the
+        // capture exclusion attached to the current handle, including cold opens.
+        if (isVisible() && internalWinId() != m_registeredWindow) {
+            NativeWindows::unregisterGlassWindow(m_registeredWindow);
+            m_registeredWindow = internalWinId();
+            NativeWindows::registerGlassWindow(m_registeredWindow);
+            ++m_generation;
+            m_capturePending = false;
+        }
+        break;
     case QEvent::KeyPress:
-    case QEvent::MouseMove:
     case QEvent::Leave:
     case QEvent::ActionChanged:
     case QEvent::ActionAdded:
     case QEvent::ActionRemoved:
-        if (m_surface)
+        if (m_surface && isVisible())
             m_surface->update();
         break;
     default:
@@ -779,15 +1107,16 @@ bool LiquidGlassMenu::event(QEvent* event)
 
 void LiquidGlassMenu::paintContents(QPainter& painter)
 {
+    const bool dark = m_surface->darkModeEnabled();
     painter.save();
     painter.setRenderHint(QPainter::Antialiasing);
     painter.setRenderHint(QPainter::TextAntialiasing,
         !(font().styleStrategy() & QFont::NoAntialias));
     painter.setFont(font());
-    // QMenu 的行矩形已经含了面板外圈的内边距（kPanelInset），画笔也已按面板原点平移，
+    // QMenu 的行矩形已经含了面板外圈的内边距（配置的面板内边距），画笔也已按面板原点平移，
     // 这里必须把行坐标退回面板坐标系，否则内容会整体多偏一个内边距：
     // 表现为首行被撑高、分割线偏下、第二行被面板底边裁掉。
-    painter.translate(-kPanelInset, -kPanelInset);
+    painter.translate(-menuPixels("menu.panelInset"), -menuPixels("menu.panelInset"));
 
     QVector<QRectF> itemRows;
     QVector<QRectF> separatorRows;
@@ -806,52 +1135,208 @@ void LiquidGlassMenu::paintContents(QPainter& painter)
     if (m_style.rowDividers) {
         // 磨砂玻璃按 iPadOS：整个菜单是同一种底色，行与行之间只有一条 1px 发丝线，
         // 不再给「分隔带」铺底板、也不再给行铺亮底，否则线间会多出一条灰带。
-        painter.setPen(QPen(CardInk::chrome(QColor(255, 255, 255, 34)), 1));
+        painter.setPen(QPen(ShellAppearance::color("menu.separator", dark), menuMetric("menu.separatorStroke")));
         for (int i = 0; i + 1 < itemRows.size(); ++i) {
             const QRectF& geometry = itemRows.at(i);
             painter.drawLine(QPointF(geometry.left(), geometry.bottom()),
                              QPointF(geometry.right(), geometry.bottom()));
         }
-    } else {
+    } else if (m_style.separatorLine) {
         // 液态玻璃只在分组之间画一条内缩短线。
-        painter.setPen(QPen(CardInk::chrome(QColor(255, 255, 255, 30)), 1));
+        painter.setPen(QPen(ShellAppearance::color("menu.separator", dark), menuMetric("menu.separatorStroke")));
+        const qreal inset = m_presentation == Presentation::MenuBar
+            ? m_style.menuPadding + m_style.textInset : menuMetric("menu.separatorPaintInset");
         for (const QRectF& separator : separatorRows)
-            painter.drawLine(QPointF(20, separator.center().y()),
-                             QPointF(width() - 20, separator.center().y()));
+            painter.drawLine(QPointF(inset, separator.center().y()),
+                             QPointF(width() - inset, separator.center().y()));
     }
 
     for (const QAction* action : actions()) {
         const QRectF item = actionGeometry(const_cast<QAction*>(action));
         if (!action->isVisible() || item.isEmpty() || action->isSeparator())
             continue;
+        QFont rowFont = font();
+        if (action == defaultAction())
+            rowFont.setBold(true);
+        painter.setFont(rowFont);
         const bool selected = action == activeAction() && action->isEnabled();
         if (selected) {
             if (m_style.pillHighlight) {
                 // 液态玻璃：内缩的圆角高亮块，带一条上沿细线。
                 QLinearGradient highlight(item.topLeft(), item.bottomLeft());
-                highlight.setColorAt(0, CardInk::chrome(QColor(255, 255, 255, 43)));
-                highlight.setColorAt(1, CardInk::chrome(QColor(220, 237, 255, 22)));
+                highlight.setColorAt(0, ShellAppearance::color("menu.highlightTop", dark));
+                highlight.setColorAt(1, ShellAppearance::color("menu.highlightBottom", dark));
                 painter.setBrush(highlight);
-                painter.setPen(QPen(CardInk::chrome(QColor(255, 255, 255, 37)), .8));
-                painter.drawRoundedRect(item.adjusted(.5, .5, -.5, -.5), 9, 9);
+                painter.setPen(QPen(ShellAppearance::color("menu.highlightRim", dark), menuMetric("menu.highlightRimStroke")));
+                const qreal inset = menuMetric("menu.highlightInset");
+                const qreal radius = menuMetric("menu.highlightRadius");
+                painter.drawRoundedRect(item.adjusted(inset, inset, -inset, -inset), radius, radius);
             } else {
                 // 磨砂玻璃：行底顶到菜单边缘，形状由菜单圆角裁出（没有内缩、没有每行圆角）。
                 painter.setPen(Qt::NoPen);
-                painter.setBrush(CardInk::chrome(QColor(255, 255, 255, 30)));
+                painter.setBrush(ShellAppearance::color("menu.highlightFlat", dark));
                 painter.drawRect(item);
             }
         }
+        if (action->property(kRasterProperty).isValid()) {
+            const QImage image = action->property(kRasterProperty).value<QImage>();
+            const qreal inset = menuMetric("menu.rasterInset");
+            const QRectF available = item.adjusted(inset, inset, -inset, -inset);
+            const QSizeF size = QSizeF(image.size()).scaled(available.size(), Qt::KeepAspectRatio);
+            const QRectF target(available.center() - QPointF(size.width(), size.height()) / 2, size);
+            painter.save();
+            if (!action->isEnabled())
+                painter.setOpacity(painter.opacity() * menuMetric("menu.rasterDisabledOpacity"));
+            painter.drawImage(target, image);
+            painter.restore();
+            continue;
+        }
+        const bool customIcon = action->property(kIconProperty).isValid();
         const auto icon = static_cast<Icon>(action->property(kIconProperty).toInt());
-        // 删除项用系统红（iPadOS 的移除行）：亮色 (255,59,48)、暗色 (255,69,58)，
-        // 不再用 accent() 把红色再压暗成淡粉。
-        const QColor color = !action->isEnabled() ? CardInk::chrome(QColor(235, 240, 250, 88))
-            : icon == Icon::Remove
-                ? (CardInk::dark() ? QColor(255, 69, 58) : QColor(255, 59, 48))
-                : CardInk::chrome(QColor(246, 249, 255));
+        const QColor color = !action->isEnabled() ? ShellAppearance::color("menu.disabled", dark)
+            : customIcon && icon == Icon::Remove ? ShellAppearance::color("menu.destructive", dark) : ShellAppearance::color("menu.foreground", dark);
         painter.setPen(color);
-        drawIcon(painter, QRectF(item.left() + 11, item.center().y() - 8, 16, 16), icon);
-        ResponsiveLayout::drawSingleLine(painter, item.adjusted(36, 0, -14, 0),
-                                        Qt::AlignLeft | Qt::AlignVCenter, action->text());
+        const qreal iconSize = menuMetric("menu.iconSize");
+        const QRectF iconBox(item.left() + menuMetric("menu.iconInset"),
+                             item.center().y() - iconSize / 2, iconSize, iconSize);
+        if (action->isCheckable() && action->isChecked()) {
+            QPen checkPen(color, menuMetric("menu.checkStroke"), Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin);
+            painter.save();
+            painter.setPen(checkPen);
+            // The check path is normalized to the configured icon box.
+            painter.translate(iconBox.topLeft());
+            painter.scale(iconSize / 16, iconSize / 16);
+            painter.drawPolyline(QPolygonF{QPointF(2, 8), QPointF(6, 12), QPointF(14, 3)});
+            painter.restore();
+        } else if (!action->icon().isNull()) {
+            action->icon().paint(&painter, iconBox.toRect(), Qt::AlignCenter,
+                action->isEnabled() ? QIcon::Normal : QIcon::Disabled,
+                action->isChecked() ? QIcon::On : QIcon::Off);
+        } else if (customIcon) {
+            drawIcon(painter, iconBox, icon);
+        }
+        const QString label = action->text().section(QLatin1Char('\t'), 0, 0);
+        QString shortcut = action->text().section(QLatin1Char('\t'), 1);
+        if (shortcut.isEmpty()) shortcut = action->shortcut().toString(QKeySequence::NativeText);
+        const qreal shortcutWidth = shortcut.isEmpty() ? 0 : painter.fontMetrics().horizontalAdvance(shortcut) + menuMetric("menu.shortcutGap");
+        const bool menuBar = m_presentation == Presentation::MenuBar;
+        const qreal leading = menuBar && (action->isChecked() || !action->icon().isNull() || customIcon)
+            ? qMax(qreal(m_style.textInset), iconBox.right() - item.left() + 5) : m_style.textInset;
+        const qreal trailing = m_style.textRightInset;
+        const QRectF titleRect = item.adjusted(leading, 0, -trailing - shortcutWidth
+            - (action->menu() ? menuMetric("menu.submenuReserve") : 0), 0);
+        painter.drawText(titleRect, Qt::AlignLeft | Qt::AlignVCenter | Qt::TextShowMnemonic,
+                         menuBar ? painter.fontMetrics().elidedText(label, Qt::ElideRight,
+                             qMax(0, qFloor(titleRect.width())), Qt::TextShowMnemonic) : label);
+        if (!shortcut.isEmpty()) {
+            painter.setPen(action->isEnabled() ? ShellAppearance::color("menu.shortcut", dark) : color);
+            painter.drawText(item.adjusted(leading, 0, -trailing, 0), Qt::AlignRight | Qt::AlignVCenter, shortcut);
+        }
+        if (action->menu()) {
+            painter.setPen(QPen(color, menuMetric("menu.submenuStroke"), Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+            const QPointF tip(item.right() - (menuBar ? trailing : menuMetric("menu.submenuInset")), item.center().y());
+            const qreal glyph = menuMetric("menu.submenuGlyph");
+            painter.drawPolyline(QPolygonF{tip + QPointF(-glyph, -glyph), tip, tip + QPointF(-glyph, glyph)});
+        }
+
     }
     painter.restore();
+}
+
+namespace {
+class TextContextMenus final : public QObject
+{
+public:
+    using QObject::QObject;
+    static void copyActions(QMenu* source, LiquidGlassMenu* destination) {
+        for (QAction* action : source->actions()) {
+            if (action->menu()) {
+                auto* submenu = new LiquidGlassMenu(destination->font(), destination);
+                submenu->setTitle(action->text());
+                submenu->setIcon(action->icon());
+                submenu->setEnabled(action->isEnabled());
+                copyActions(action->menu(), submenu);
+                destination->addMenu(submenu);
+            } else destination->addAction(action);
+        }
+    }
+    bool eventFilter(QObject* target, QEvent* event) override
+    {
+        if (event->type() != QEvent::ContextMenu) return false;
+        auto* widget = qobject_cast<QWidget*>(target);
+        if (!widget || widget->contextMenuPolicy() != Qt::DefaultContextMenu) return false;
+        auto* request = static_cast<QContextMenuEvent*>(event);
+        QPointer<QMenu> source;
+        if (auto* line = qobject_cast<QLineEdit*>(widget))
+            source = line->createStandardContextMenu();
+        else if (auto* text = qobject_cast<QTextEdit*>(widget))
+            source = text->createStandardContextMenu();
+        else if (auto* plain = qobject_cast<QPlainTextEdit*>(widget))
+            source = plain->createStandardContextMenu();
+        else if (auto* label = qobject_cast<QLabel*>(widget)) {
+            if (!(label->textInteractionFlags() & (Qt::TextSelectableByMouse | Qt::TextSelectableByKeyboard)))
+                return false;
+            source = new QMenu(widget);
+            auto* copy = source->addAction(QApplication::translate("QWidgetTextControl", "&Copy"));
+            copy->setShortcut(QKeySequence::Copy);
+            copy->setEnabled(label->hasSelectedText());
+            connect(copy, &QAction::triggered, label, [label] { QApplication::clipboard()->setText(label->selectedText()); });
+            auto* selectAll = source->addAction(QApplication::translate("QWidgetTextControl", "Select All"));
+            selectAll->setShortcut(QKeySequence::SelectAll);
+            connect(selectAll, &QAction::triggered, label, [label] {
+                QTextDocument text;
+                if (label->textFormat() == Qt::RichText
+                    || (label->textFormat() == Qt::AutoText && Qt::mightBeRichText(label->text())))
+                    text.setHtml(label->text());
+                else text.setPlainText(label->text());
+                label->setSelection(0, text.toPlainText().size());
+            });
+        } else return false;
+        if (!source) return false;
+        QPointer<LiquidGlassMenu> menu = LiquidGlassMenu::reusable(
+            widget->window(), QStringLiteral("textEditing"));
+        if (!menu) {
+            delete source.data();
+            return true;
+        }
+        menu->setFont(widget->font());
+        menu->setHostWidget(widget);
+        copyActions(source, menu);
+        const QPoint position = request->reason() == QContextMenuEvent::Keyboard
+            ? widget->mapToGlobal(widget->rect().center()) : request->globalPos();
+        menu->exec(position);
+        if (menu)
+            menu->clear(); // Standard editing actions belong to the short-lived source menu.
+        delete source.data();
+        event->accept();
+        return true;
+    }
+};
+}
+
+void LiquidGlassMenu::installApplicationMenus()
+{
+    if (!qApp || qApp->property("glassTextMenusInstalled").toBool()) return;
+    qApp->setProperty("glassTextMenusInstalled", true);
+    // Qt raster popup effects cannot capture GL children correctly (black menus).
+    // All menus use the material renderer's own opacity animation instead.
+    QApplication::setEffectEnabled(Qt::UI_AnimateMenu, false);
+    QApplication::setEffectEnabled(Qt::UI_FadeMenu, false);
+    qApp->installEventFilter(new TextContextMenus(qApp));
+}
+
+void LiquidGlassMenu::clear()
+{
+    // QMenu::clear removes the actions, but a submenu owned by this menu can
+    // outlive its action. Retire only owned menus; borrowed menus stay intact.
+    QList<QPointer<QMenu>> owned;
+    for (auto* action : actions())
+        if (auto* menu = action->menu(); menu && menu->parent() == this)
+            owned.append(menu);
+    QMenu::clear();
+    for (const auto& menu : owned)
+        if (menu) {
+            menu->hide();
+            menu->deleteLater();
+        }
 }

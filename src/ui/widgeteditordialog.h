@@ -1,6 +1,6 @@
 #pragma once
 #include "widgets/customwidget.h"
-#include <QDialog>
+#include "macdialog.h"
 #include <QTimer>
 
 class QCheckBox;
@@ -18,7 +18,7 @@ class QStackedWidget;
 class QScrollArea;
 class HtmlWidgetView;
 
-class WidgetEditorDialog final : public QDialog {
+class WidgetEditorDialog final : public MacDialog {
 public:
     explicit WidgetEditorDialog(QWidget* parent = nullptr);
     bool selectDefinition(const CustomWidgets::Definition& definition);

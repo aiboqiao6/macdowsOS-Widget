@@ -5,6 +5,7 @@
 #include "app/fontsettings.h"
 #include "media/systemmediasession.h"
 #include "ui/widgetlibrarydialog.h"
+#include "ui/liquidglassmenu.h"
 #include <QApplication>
 #include <QNetworkAccessManager>
 #include <QNetworkReply>
@@ -46,34 +47,39 @@ void DesktopWidget::setGlobalImageAntialiasing(bool enabled)
 }
 
 QList<DesktopWidget*> DesktopWidget::s_instances;
+QPointer<LiquidGlassMenu> DesktopWidget::s_contextMenu;
 
 DesktopWidget::DesktopWidget(QWidget* parent, CardKind kind, bool ownsTray,
                              const QString& instanceId, int variant, bool previewOnly)
-    : LiquidGlassWidget(parent), m_cardKind(kind), m_ownsTray(ownsTray),
+    : LiquidGlassWidget(parent), m_cardKind(kind),
       m_cardVariant(normalizedVariant(kind, variant)),
       m_previewOnly(previewOnly),
       m_instanceId(instanceId.isEmpty()
                         ? QUuid::createUuid().toString(QUuid::WithoutBraces)
                         : instanceId)
 {
+    Q_UNUSED(ownsTray); // Kept for source compatibility; services are application-owned.
+    m_dictionaryCompactVariant = kind == CardKind::Dictionary && m_cardVariant == 2 ? 2 : 0;
     m_hostDeviceName = QSysInfo::machineHostName().trimmed();
     if (m_hostDeviceName.isEmpty())
         m_hostDeviceName = QStringLiteral("本机");
-    s_instances.append(this);
+    // Offline previews must never participate in live group updates or persistence.
+    if (!m_previewOnly)
+        s_instances.append(this);
     AppSettings settings;
     m_widgetScale = qBound<qreal>(0.40, settings.value(QStringLiteral("appearance/scale"), 1.0).toDouble(), 2.0);
     setGlassMargins(0);
-    // 卡片是唯一使用亮色磨砂表面的宿主；右键菜单、图库等面板保持深色表面。
     setLightSurface(true);
+    setLiquidGlassSurface(LiquidGlassStyle::Surface::DesktopCard);
     if (m_cardKind == CardKind::Custom)
         setWindowFlag(Qt::WindowDoesNotAcceptFocus, false);
-    const int initialCell = qMax(1, qRound(kGridBaseCell * m_widgetScale));
+    const int initialCell = qMax(1, qRound(gridBaseCell() * m_widgetScale));
     QScreen* initialScreen = QGuiApplication::primaryScreen();
     const int initialGap = initialScreen
         ? gridGapForArea(initialScreen->availableGeometry(), m_widgetScale)
-        : qMax(4, qRound(kGridBaseGap * m_widgetScale));
+        : WidgetGeometry::gridGapForArea(QRect(), m_widgetScale);
     setFixedSize(gridWidgetSize(m_cardKind, m_cardVariant, initialCell, initialGap));
-    setGlassRadius(LiquidGlassStyle::kCardCornerRadius * m_widgetScale);
+    setGlassRadius(LiquidGlassStyle::cardCornerRadius() * m_widgetScale);
     // 预览构造跳过网络、媒体会话、外设轮询和桌面捕获。
     if (previewOnly) {
         setDesktopCaptureEnabled(false);
@@ -81,7 +87,16 @@ DesktopWidget::DesktopWidget(QWidget* parent, CardKind kind, bool ownsTray,
         return;
     }
     // 时钟保持低频连续动画以插值秒针；静态卡片由数据变化触发绘制。
-    setAnimationEnabled(m_cardKind == CardKind::Clock);
+    const bool digitalClock = m_cardKind == CardKind::Clock && (m_cardVariant == 2 || m_cardVariant == 8);
+    setAnimationEnabled(m_cardKind == CardKind::Clock && !digitalClock);
+    if (digitalClock) {
+        m_clockMinuteTimer.setSingleShot(true);
+        m_clockMinuteTimer.setTimerType(Qt::PreciseTimer);
+        connect(&m_clockMinuteTimer, &QTimer::timeout, this, [this] {
+            update();
+            scheduleDigitalClockUpdate();
+        });
+    }
     const bool savedMouseThrough = settings.value(QStringLiteral("interaction/mouseThrough"), false).toBool();
     const bool savedLowPowerRefresh = settings.value(QStringLiteral("interaction/lowPowerRefresh"), false).toBool();
     const bool savedLiveBackdrop = settings.value(QStringLiteral("appearance/liveBackdrop"), true).toBool();
@@ -91,12 +106,7 @@ DesktopWidget::DesktopWidget(QWidget* parent, CardKind kind, bool ownsTray,
     setMouseThroughEnabled(savedMouseThrough);
     setLowPowerRefreshEnabled(savedLowPowerRefresh);
     setLiveBackdropEnabled(savedLiveBackdrop);
-    // Migrate the retired font preference, including an older saved "off" value.
-    if (globalFontSmoothing() != 4
-        || settings.value(QStringLiteral("appearance/fontSmoothing"), 4).toInt() != 4) {
-        settings.setValue(QStringLiteral("appearance/fontSmoothing"), 4);
-        setGlobalFontSmoothing(4);
-    }
+    setGlobalFontSmoothing(settings.value(QStringLiteral("appearance/fontSmoothing"), 4).toInt());
     setToolTip(m_cardKind == CardKind::Battery ? QStringLiteral("电量 · 拖动移动组件")
                : (m_cardKind == CardKind::Weather ? QStringLiteral("天气 · 拖动移动组件")
                   : (m_cardKind == CardKind::Clock ? QStringLiteral("时钟 · 拖动移动组件")
@@ -113,7 +123,7 @@ DesktopWidget::DesktopWidget(QWidget* parent, CardKind kind, bool ownsTray,
         connect(&m_batteryTimer, &QTimer::timeout, this, &DesktopWidget::refreshBattery);
         m_batteryTimer.start(2000);
         connect(&m_deviceWatcher, &QFutureWatcher<QVector<ConnectedDevice>>::finished, this, [this]() {
-            const auto devices = m_deviceWatcher.result();
+            const auto devices = PowerDevices::mergeDeviceReadings(m_deviceWatcher.result(), CardMetrics::maxConnectedDevices());
             if (devices != m_connectedDevices) {
                 m_connectedDevices = devices;
                 update();
@@ -203,28 +213,51 @@ DesktopWidget::DesktopWidget(QWidget* parent, CardKind kind, bool ownsTray,
     captureDesktopBackdrop();
     if (m_cardKind == CardKind::Battery)
         refreshBattery();
-    if (m_ownsTray)
-        setupTrayIcon();
 }
 
 DesktopWidget::~DesktopWidget()
 {
     NativeWindows::restoreApplicationWindows(m_dragHiddenWindows);
     m_dragHiddenWindows.clear();
-    delete m_library;
-    s_instances.removeAll(this);
+    if (!m_previewOnly) {
+        s_instances.removeAll(this);
+        updateTrayVisibilityLabel();
+        updateRearrangeLabel();
+        if (s_instances.isEmpty())
+            delete s_contextMenu.data();
+    }
 }
 
 void DesktopWidget::shutdown()
 {
     closeCustomWidgetEditor();
+    delete m_library;
+    m_library = nullptr;
+    delete s_trayPowerTimer;
+    s_trayPowerTimer = nullptr;
+    delete s_trayClickTimer;
+    s_trayClickTimer = nullptr;
+    delete s_trayMenu.data();
+    delete m_trayIcon;
+    m_trayIcon = nullptr;
+    m_visibilityAction = m_rearrangeAction = m_startupAction = nullptr;
     const auto widgets = s_instances;
     qDeleteAll(widgets);
+}
+
+void DesktopWidget::scheduleDigitalClockUpdate()
+{
+    if (!isVisible())
+        return;
+    constexpr int minuteMs = 60000;
+    m_clockMinuteTimer.start(minuteMs - QTime::currentTime().msecsSinceStartOfDay() % minuteMs);
 }
 
 void DesktopWidget::showEvent(QShowEvent* event)
 {
     LiquidGlassWidget::showEvent(event);
+    if (!m_previewOnly && m_cardKind == CardKind::Clock && (m_cardVariant == 2 || m_cardVariant == 8))
+        scheduleDigitalClockUpdate();
     // 恢复时其他组件可能仍隐藏，逐个显示时重新处理重叠。
     if (overlapsVisibleWidget(geometry(), this)) {
         const QRect target = nearbyWidgetRect(m_cardKind, m_cardVariant, pos(), m_widgetScale, this);
@@ -236,15 +269,16 @@ void DesktopWidget::showEvent(QShowEvent* event)
             captureDesktopBackdrop();
         }
     }
-    for (DesktopWidget* widget : s_instances)
-        widget->updateTrayVisibilityLabel();
+    updateTrayVisibilityLabel();
+    updateRearrangeLabel();
 }
 
 void DesktopWidget::hideEvent(QHideEvent* event)
 {
+    m_clockMinuteTimer.stop();
     LiquidGlassWidget::hideEvent(event);
-    for (DesktopWidget* widget : s_instances)
-        widget->updateTrayVisibilityLabel();
+    updateTrayVisibilityLabel();
+    updateRearrangeLabel();
 }
 
 void DesktopWidget::syncGroupSettings(qreal scale, bool mouseThrough, bool lowPower,
@@ -267,11 +301,11 @@ void DesktopWidget::syncGroupSettings(qreal scale, bool mouseThrough, bool lowPo
         widget->setLowPowerRefreshEnabled(lowPower);
         widget->setLiveBackdropEnabled(liveBackdrop);
         widget->setRenderScale(float(renderQuality));
-        if (widget->m_library) {
-            widget->m_library->updateScreenLayout();
-            widget->m_library->setLiveBackdropEnabled(liveBackdrop);
-            widget->m_library->setRenderScale(float(renderQuality));
-        }
+    }
+    if (m_library) {
+        m_library->updateScreenLayout();
+        m_library->setLiveBackdropEnabled(liveBackdrop);
+        m_library->setRenderScale(float(renderQuality));
     }
     saveAllConfigurations();
 }

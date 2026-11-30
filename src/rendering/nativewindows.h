@@ -44,5 +44,5 @@ WId desktopInsertAfter(WId id);
 bool isAtDesktopLayer(WId id, const QSet<WId>& desktopWidgets);
 void placeDragging(WId id, WId panelAbove = 0);
 bool isTopmost(WId id);
-void observeTopology(QObject* context, std::function<void()> changed);
+void observeTopology(QObject* context, std::function<void()> changed, bool externalOnly = false);
 }

@@ -1,0 +1,13 @@
+{
+    "audioAvailable": true,
+    "audioError": false,
+    "bluetoothAvailable": true,
+    "bluetoothError": false,
+    "brightnessAvailable": false,
+    "completedMs": 120,
+    "displayError": true,
+    "hasBattery": true,
+    "submissionMs": 0.0202,
+    "wifiAvailable": true,
+    "wifiError": true
+}

@@ -65,9 +65,14 @@ void DesktopWidget::saveAllConfigurations()
         item.insert(QStringLiteral("variant"), widget->m_cardVariant);
         item.insert(QStringLiteral("x"), widget->x());
         item.insert(QStringLiteral("y"), widget->y());
-        item.insert(QStringLiteral("visible"), widget->isVisible());
-        if (widget->m_cardKind == CardKind::Custom)
+        item.insert(QStringLiteral("visible"), widget->m_shellHidden ? widget->m_beforeShellVisible : widget->isVisible());
+        if (widget->m_cardKind == CardKind::Custom) {
             item.insert(QStringLiteral("custom"), widget->m_custom.toJson());
+            if (widget->m_customSizeOverride)
+                item.insert(QStringLiteral("sizeOverride"), widget->m_cardVariant);
+        }
+        if (widget->m_cardKind == CardKind::Dictionary)
+            item.insert(QStringLiteral("compactVariant"), widget->m_dictionaryCompactVariant);
         if (widget->m_cardKind == CardKind::Countdown) {
             QJsonObject event;
             event.insert(QStringLiteral("title"), widget->m_countdown.title);
@@ -85,7 +90,8 @@ void DesktopWidget::saveAllConfigurations()
         existing.close();
     }
     root.insert(QStringLiteral("version"), 4);
-    root.insert(QStringLiteral("scale"), s_instances.isEmpty() ? 1.0 : s_instances.first()->m_widgetScale);
+    root.insert(QStringLiteral("scale"), s_instances.isEmpty()
+        ? AppSettings().value("appearance/scale", 1.0).toDouble() : s_instances.first()->m_widgetScale);
     root.insert(QStringLiteral("widgets"), widgets);
     QSaveFile file(path);
     if (file.open(QIODevice::WriteOnly)) {
@@ -109,17 +115,21 @@ DesktopWidget* DesktopWidget::addWidget(CardKind kind, const QPoint& desktopPoin
     return widget;
 }
 
-QList<DesktopWidget*> DesktopWidget::restoreWidgets()
+QList<DesktopWidget*> DesktopWidget::restoreWidgets(bool* validConfiguration)
 {
+    if (validConfiguration) *validConfiguration = false;
     QList<DesktopWidget*> result;
     QFile file(configurationPath());
     if (!file.open(QIODevice::ReadOnly))
         return result;
-    const QJsonDocument document = QJsonDocument::fromJson(file.readAll());
+    QJsonParseError error;
+    const QJsonDocument document = QJsonDocument::fromJson(file.readAll(), &error);
+    file.close(); // Constructing widgets may save settings; release the read handle first.
+    if (error.error != QJsonParseError::NoError || !document.isObject()) return result;
     const QJsonObject root = document.object();
+    if (!root.value(QStringLiteral("widgets")).isArray()) return result;
     const int version = root.value(QStringLiteral("version")).toInt();
     const QJsonArray widgets = root.value(QStringLiteral("widgets")).toArray();
-    bool primaryAssigned = false;
     const auto customDefinitions = CustomWidgets::load();
     for (const QJsonValue& value : widgets) {
         const QJsonObject item = value.toObject();
@@ -135,16 +145,24 @@ QList<DesktopWidget*> DesktopWidget::restoreWidgets()
             for (const auto& definition : customDefinitions)
                 if (definition.id == custom.id) { custom = definition; break; }
         }
-        // 优先由电量组件持有托盘，配置次序变化不改变此规则。
-        const bool primary = kind == CardKind::Battery && !primaryAssigned;
+        const int sizeOverride = item.value(QStringLiteral("sizeOverride")).toInt(-1);
+        const bool customSize = kind == CardKind::Custom && sizeOverride >= 0
+            && sizeOverride < variantCount(CardKind::Custom);
+        if (customSize) custom.variant = sizeOverride;
         const int storedVariant = kind == CardKind::Custom ? custom.variant : item.contains(QStringLiteral("variant"))
             ? item.value(QStringLiteral("variant")).toInt() : defaultVariant(kind);
         auto* widget = new DesktopWidget(nullptr,
                                          kind,
-                                         primary,
+                                         false,
                                          item.value(QStringLiteral("id")).toString(),
                                          storedVariant);
-        if (kind == CardKind::Custom) widget->m_custom = custom;
+        if (kind == CardKind::Custom) {
+            widget->m_custom = custom;
+            widget->m_customSizeOverride = customSize;
+        }
+        if (kind == CardKind::Dictionary)
+            widget->m_dictionaryCompactVariant = item.value(QStringLiteral("compactVariant"))
+                .toInt(widget->m_dictionaryCompactVariant) == 2 ? 2 : 0;
         if (kind == CardKind::Countdown) {
             const QJsonObject event = item.value(QStringLiteral("countdown")).toObject();
             const QString title = event.value(QStringLiteral("title")).toString().simplified().left(80);
@@ -172,7 +190,7 @@ QList<DesktopWidget*> DesktopWidget::restoreWidgets()
             if (!targetScreen)
                 targetScreen = QGuiApplication::primaryScreen();
             if (targetScreen) {
-                const int cell = qMax(1, qRound(kGridBaseCell * widget->m_widgetScale));
+                const int cell = qMax(1, qRound(gridBaseCell() * widget->m_widgetScale));
                 const QRect targetArea = targetScreen->availableGeometry();
                 const int gap = gridGapForArea(targetArea, widget->m_widgetScale);
                 const int pitch = cell + gap;
@@ -186,7 +204,7 @@ QList<DesktopWidget*> DesktopWidget::restoreWidgets()
             restoredTarget = nearestGridRect(kind, widget->m_cardVariant,
                                              restoredPosition, widget->m_widgetScale, widget);
         } else {
-            const int cell = qMax(1, qRound(kGridBaseCell * widget->m_widgetScale));
+            const int cell = qMax(1, qRound(gridBaseCell() * widget->m_widgetScale));
             QScreen* screen = nullptr;
             int bestOverlap = 0;
             // 显示器变更后保存中心可能位于所有屏幕之外，需要重新选择目标屏幕。
@@ -220,7 +238,6 @@ QList<DesktopWidget*> DesktopWidget::restoreWidgets()
             delete widget;
             continue;
         }
-        primaryAssigned = primaryAssigned || primary;
         widget->m_restoringPosition = true;
         widget->setFixedSize(restoredTarget.size());
         widget->move(restoredTarget.topLeft());
@@ -231,11 +248,9 @@ QList<DesktopWidget*> DesktopWidget::restoreWidgets()
             widget->show();
         result.append(widget);
     }
-    if (!primaryAssigned && !result.isEmpty()) {
-        // 旧配置即使没有电量卡片，也要指定一个托盘管理者。
-        result.first()->m_ownsTray = true;
-        result.first()->setupTrayIcon();
-    }
+    // A deliberate empty array must survive restart. A nonempty array whose
+    // entries all failed restoration is treated as corrupt/unsupported.
+    if (validConfiguration) *validConfiguration = widgets.isEmpty() || !result.isEmpty();
     // 恢复旧网格配置后迁移为精确位置。
     if (!result.isEmpty())
         saveAllConfigurations();

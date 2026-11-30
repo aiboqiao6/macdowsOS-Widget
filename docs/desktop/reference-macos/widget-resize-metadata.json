@@ -1,0 +1,38 @@
+{
+  "region": [
+    0,
+    30,
+    800,
+    420
+  ],
+  "fps": 60,
+  "durationSeconds": 5,
+  "inputEvents": [
+    {
+      "action": "select small",
+      "afterFirstProgressSeconds": 0.32599116605706513
+    },
+    {
+      "action": "restore medium",
+      "afterFirstProgressSeconds": 1.916983291041106
+    }
+  ],
+  "note": "Inputs measured after first encoder progress; not exact video PTS. Medium battery widget resized small, then medium restored. Foreground and pointer restored.",
+  "accessibility": {
+    "reduceMotion": false,
+    "reduceTransparency": false
+  },
+  "observedGeometrySwaps": [
+    {
+      "lastSourceFrame": 1.017,
+      "firstTargetFrame": 1.033,
+      "direction": "medium to small"
+    },
+    {
+      "lastSourceFrame": 2.6,
+      "firstTargetFrame": 2.617,
+      "direction": "small to medium"
+    }
+  ],
+  "limits": "Encoded frame timing, not input latency. No intermediate width observed at the acquired cadence; no universal claim that all widget types or OS versions switch identically."
+}

@@ -1,4 +1,5 @@
 #include "widgets/desktopwidget.h"
+#include "widgets/widgetgeometry.h"
 #include "ui/htmlwidgetview.h"
 #include "ui/widgeteditordialog.h"
 #include "ui/widgetlibrarydialog.h"
@@ -27,7 +28,7 @@ void DesktopWidget::openCustomWidgetEditor(const QString& definitionId, QWidget*
     const auto modality = modalParent ? Qt::WindowModal : Qt::NonModal;
     if (editor->parentWidget() != modalParent || editor->windowModality() != modality) {
         editor->hide();
-        editor->setParent(modalParent, Qt::Dialog | Qt::WindowCloseButtonHint | Qt::WindowMinMaxButtonsHint);
+        editor->setParent(modalParent, Qt::Dialog | Qt::FramelessWindowHint | Qt::NoDropShadowWindowHint);
         editor->setWindowModality(modality);
     }
     editor->show(); editor->raise(); editor->activateWindow();
@@ -48,18 +49,14 @@ bool DesktopWidget::nativeEvent(const QByteArray& eventType, void* message, qint
 void DesktopWidget::resizeEvent(QResizeEvent* event) {
     LiquidGlassWidget::resizeEvent(event);
     if (m_customView) {
-        const int margin = qMax(3, qRound(8 * m_widgetScale));
-        const int header = qMax(20, qRound(34 * m_widgetScale));
-        m_customView->setGeometry(margin, header, qMax(1, width() - margin * 2), qMax(1, height() - header - margin));
+        m_customView->setGeometry(WidgetGeometry::customLayout(size(), m_widgetScale).content.toRect());
         m_customView->setContentScale(m_widgetScale);
     }
 }
 void DesktopWidget::applyCustomContent() {
     if (m_cardKind != CardKind::Custom || m_previewOnly) return;
     if (!m_customView) m_customView = new HtmlWidgetView(this);
-    const int margin = qMax(3, qRound(8 * m_widgetScale));
-    const int header = qMax(20, qRound(34 * m_widgetScale));
-    m_customView->setGeometry(margin, header, qMax(1, width() - margin * 2), qMax(1, height() - header - margin));
+    m_customView->setGeometry(WidgetGeometry::customLayout(size(), m_widgetScale).content.toRect());
     m_customView->setContentScale(m_widgetScale);
     m_customView->setDocument(CustomWidgets::sandboxedDocument(m_custom));
     m_customView->show();
@@ -105,7 +102,11 @@ bool DesktopWidget::saveCustomDefinition(const CustomWidgets::Definition& defini
         widget->setFixedSize(target.size()); widget->move(target.topLeft()); widget->m_restoringPosition = false;
     }
     if (!CustomWidgets::save(checked, error)) { rollback(); return false; }
-    for (const auto& entry : previous) { entry.widget->m_custom = checked; entry.widget->applyCustomContent(); }
+    for (const auto& entry : previous) {
+        entry.widget->m_custom = checked;
+        entry.widget->m_customSizeOverride = false;
+        entry.widget->applyCustomContent();
+    }
     if (!previous.isEmpty()) saveAllConfigurations();
     WidgetLibraryDialog::refreshCustomWidgets();
     return true;

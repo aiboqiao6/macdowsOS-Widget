@@ -48,6 +48,7 @@ struct HtmlWidgetView::Impl {
     qreal scale = 1;
     bool started = false;
     bool loaded = false;
+    bool capturing = false;
     UINT64 navigationId = 0;
 };
 
@@ -58,7 +59,8 @@ HtmlWidgetView::HtmlWidgetView(QWidget* parent) : QWidget(parent), m_impl(std::m
     m_impl->message = new AppText::Label(QStringLiteral("正在加载 HTML 引擎…"), this);
     m_impl->message->setWordWrap(true);
     m_impl->message->setAlignment(Qt::AlignCenter);
-    m_impl->message->setStyleSheet("color:#9fb3ce;background:#18243b;padding:16px;border-radius:12px");
+    m_impl->message->setProperty("secondary", true);
+    m_impl->message->setStyleSheet("background:transparent;padding:16px;border-radius:12px");
     layout->addWidget(m_impl->message);
 }
 HtmlWidgetView::~HtmlWidgetView() {
@@ -273,4 +275,53 @@ void HtmlWidgetView::resizeEvent(QResizeEvent* event) { QWidget::resizeEvent(eve
 void HtmlWidgetView::focusInEvent(QFocusEvent* event) {
     QWidget::focusInEvent(event);
     if (m_impl->controller) m_impl->controller->MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
+}
+
+void HtmlWidgetView::capturePreview(std::function<void(QImage)> callback)
+{
+    if (!m_impl->web || !m_impl->loaded || m_impl->capturing) {
+        callback({});
+        return;
+    }
+    ComPtr<IStream> stream;
+    if (FAILED(CreateStreamOnHGlobal(nullptr, TRUE, &stream))) {
+        callback({});
+        return;
+    }
+    m_impl->capturing = true;
+    const auto lifetime = m_impl->lifetime;
+    auto* view = this;
+    // Stream and callback survive until WebView completes, but never access a
+    // deleted view. Capture reuses the existing engine and performs no navigation.
+    auto complete = std::make_shared<std::function<void(QImage)>>(std::move(callback));
+    const HRESULT request = m_impl->web->CapturePreview(COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_PNG, stream.Get(),
+        Callback<ICoreWebView2CapturePreviewCompletedHandler>(
+            [view, lifetime, stream, complete](HRESULT result) -> HRESULT {
+                if (!lifetime->alive.load(std::memory_order_acquire)) return S_OK;
+                view->m_impl->capturing = false;
+                QImage image;
+                STATSTG stat{};
+                if (SUCCEEDED(result) && SUCCEEDED(stream->Stat(&stat, STATFLAG_NONAME)) &&
+                    stat.cbSize.QuadPart > 0 && stat.cbSize.QuadPart <= 16 * 1024 * 1024) {
+                    LARGE_INTEGER start{};
+                    if (SUCCEEDED(stream->Seek(start, STREAM_SEEK_SET, nullptr))) {
+                        QByteArray bytes(int(stat.cbSize.QuadPart), Qt::Uninitialized);
+                        ULONG read = 0;
+                        if (SUCCEEDED(stream->Read(bytes.data(), ULONG(bytes.size()), &read)) && read == ULONG(bytes.size()))
+                            image = QImage::fromData(bytes, "PNG");
+                    }
+                }
+                if (*complete) {
+                    auto notify = std::move(*complete);
+                    notify(std::move(image));
+                }
+                return S_OK;
+            }).Get());
+    if (FAILED(request)) {
+        m_impl->capturing = false;
+        if (*complete) {
+            auto notify = std::move(*complete);
+            notify({});
+        }
+    }
 }

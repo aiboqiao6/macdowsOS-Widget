@@ -3,6 +3,7 @@
 #include "widgets/desktopwidget.h"
 #include "app/appsettings.h"
 #include "ui/scaleselector.h"
+#include "ui/macdialog.h"
 
 #include <QApplication>
 #include <QCheckBox>
@@ -24,18 +25,19 @@
 #include <QSlider>
 #include <QTimer>
 #include <QVBoxLayout>
+#include <utility>
 
 FirstRunWizard::FirstRunWizard(QWidget* parent)
     : LiquidGlassWidget(parent)
 {
-    setWindowTitle(QStringLiteral("欢迎使用 macdowsOS Widget"));
+    MacUi::install();
+    setProperty("settingsDark", true);
+    setWindowTitle(QStringLiteral("欢迎使用 macdowsOS Desktop"));
     setPanelWindow();
     setDesktopLayerEnabled(false);
     // 读取桌面组件相同的初始设置，向导完成之前不创建配置文件。
     const AppSettings initialSettings;
-    // 向导中的画质与实时背景只预览，完成后才保存。
-    setLiveBackdropEnabled(initialSettings.value(
-        QStringLiteral("appearance/liveBackdrop")).toBool(), false);
+    setLiveBackdropEnabled(true, false);
     setGlassMargins(0);
     setGlassRadius(28);
     setRenderScale(initialSettings.value(QStringLiteral("performance/renderScale")).toFloat());
@@ -62,9 +64,11 @@ FirstRunWizard::FirstRunWizard(QWidget* parent)
         "QFrame#settingsPanel { background:transparent; border:1px solid rgba(180,211,237,120); border-radius:20px; }"
         "QComboBox { color:#ffffff; background:rgba(41,66,94,120); border:1px solid #8da8c0; border-radius:10px; padding:5px 14px; font-size:16px; }"
         "QComboBox::drop-down { border:0; width:28px; }"
-        "QComboBox QAbstractItemView { color:#ffffff; background:#263d52; selection-background-color:#467ba7; }"
+        "QComboBox::down-arrow { image:url(:/settings/chevron-down.svg); width:10px; height:10px; }"
         "QCheckBox { color:#f4f8fd; font-size:15px; spacing:10px; }"
-        "QCheckBox::indicator { width:18px; height:18px; }"
+        "QCheckBox::indicator { width:38px; height:20px; image:url(:/settings/toggle-off.svg); }"
+        "QCheckBox::indicator:checked { image:url(:/settings/toggle-on.svg); }"
+        "QCheckBox::indicator:disabled { image:url(:/settings/toggle-disabled.svg); }"
         "QPushButton#continueButton, QPushButton#primaryButton, QPushButton#startButton { color:#ffffff; background:#168af3; border:1px solid #a5d4ff; border-radius:12px; padding:0 28px; font-size:16px; font-weight:600; }"
         "QPushButton#continueButton:hover, QPushButton#primaryButton:hover, QPushButton#startButton:hover { background:#369cf7; }"
         "QPushButton#backButton { color:#eaf4ff; background:#304962; border:1px solid #7691ab; border-radius:12px; padding:0 24px; font-size:16px; }"
@@ -105,7 +109,7 @@ FirstRunWizard::FirstRunWizard(QWidget* parent)
     auto* welcomeLayout = new QVBoxLayout(welcome);
     welcomeLayout->setContentsMargins(55, 35, 55, 35);
     welcomeLayout->addStretch(2);
-    auto* welcomeTitle = new AppText::Label(QStringLiteral("欢迎使用\nmacdowsOS Widget"), welcome);
+    auto* welcomeTitle = new AppText::Label(QStringLiteral("欢迎使用\nmacdowsOS Desktop"), welcome);
     welcomeTitle->setObjectName(QStringLiteral("welcomeTitle"));
     welcomeTitle->setAlignment(Qt::AlignCenter);
     welcomeTitle->setStyleSheet(QStringLiteral(
@@ -160,7 +164,8 @@ FirstRunWizard::FirstRunWizard(QWidget* parent)
     auto* qualityLabel = new AppText::Label(QStringLiteral("渲染清晰度"), settingsPanel);
     qualityLabel->setStyleSheet(QStringLiteral("font-size:17px; font-weight:600;"));
     controls->addWidget(qualityLabel);
-    m_qualityBox = new QComboBox(settingsPanel);
+    m_qualityBox = new MacComboBox(settingsPanel);
+    m_qualityBox->setProperty("macChoices", true);
     m_qualityBox->setFixedHeight(48);
     m_qualityBox->addItem(QStringLiteral("节能 · 60%"), 0.60);
     m_qualityBox->addItem(QStringLiteral("均衡 · 80%"), 0.80);
@@ -183,9 +188,6 @@ FirstRunWizard::FirstRunWizard(QWidget* parent)
     m_liveBackdrop = new QCheckBox(QStringLiteral("实时显示小组件背后的窗口"), settingsPanel);
     m_liveBackdrop->setChecked(initialSettings.value(
         QStringLiteral("appearance/liveBackdrop")).toBool());
-    connect(m_liveBackdrop, &QCheckBox::toggled, this, [this](bool enabled) {
-        setLiveBackdropEnabled(enabled, false);
-    });
     connect(m_qualityBox, qOverload<int>(&QComboBox::currentIndexChanged), this, [this]() {
         setRenderScale(m_qualityBox->currentData().toFloat());
     });
@@ -239,8 +241,12 @@ void FirstRunWizard::showEvent(QShowEvent* event)
 
 void FirstRunWizard::showPage(int index)
 {
-    if (m_transition || index < 0 || index >= 3 || index == m_currentPage)
+    if (index < 0 || index >= 3) return;
+    if (m_transition) {
+        m_pendingPage = index;
         return;
+    }
+    if (index == m_currentPage) return;
     m_scaleSelector->setPreviewEnabled(false);
     QWidget* previous = m_pages[m_currentPage];
     QWidget* next = m_pages[index];
@@ -274,6 +280,8 @@ void FirstRunWizard::showPage(int index)
         for (QWidget* page : m_pages)
             page->setGeometry(m_pageHost->rect());
         m_scaleSelector->setPreviewEnabled(index == 1);
+        const int pending = std::exchange(m_pendingPage, -1);
+        if (pending >= 0 && pending != m_currentPage) showPage(pending);
     });
     transition->start();
 }

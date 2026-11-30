@@ -1,0 +1,121 @@
+{
+  "capturedOn": "2026-11-28",
+  "service": "lanuse 0.1.1",
+  "system": {
+    "name": "macOS",
+    "version": "27.2.1",
+    "build": "26B131"
+  },
+  "logicalDesktop": {
+    "x": 0,
+    "y": 0,
+    "width": 1710,
+    "height": 1112
+  },
+  "images": [
+    {
+      "path": "desktop-before.png",
+      "state": "Desktop before opening Finder; QQ foreground; widgets inactive"
+    },
+    {
+      "path": "finder.png",
+      "state": "Finder Recents, dark appearance; window bounds 594,363,1514,827"
+    },
+    {
+      "path": "finder-file-menu.png",
+      "state": "Finder File menu, no selected file; disabled commands visible"
+    },
+    {
+      "path": "control-center.png",
+      "state": "Expanded Control Center over Finder; captured after opening transition"
+    },
+    {
+      "path": "widget-context-menu.png",
+      "state": "Battery desktop widget context menu: size heading, checked Small, Medium, Large, Remove Widget and Edit Widgets; deep glass over widget and wallpaper"
+    },
+    {
+      "path": "desktop-current.png",
+      "state": "Current desktop before hover sampling; Edge foreground, Finder inactive; logical geometry unchanged"
+    },
+    {
+      "path": "dock-hover-timeline.png",
+      "state": "10fps contact sheet from one two-second hover/exit recording; video PTS not synchronized with input-launch timestamps"
+    },
+    {
+      "path": "dock-hover-exit-wave.png",
+      "state": "Post-exit magnification wave crossing the middle; this is not a settled-hover frame"
+    },
+    {
+      "path": "widget-resize-menu-before.png",
+      "state": "Medium battery size checked before one small/medium reference capture"
+    },
+    {
+      "path": "widget-resize-small-60fps.png",
+      "state": "Adjacent encoded frames 0.800–1.183s; full medium width at 1.017s, compact width at 1.033s, no intermediate width observed"
+    },
+    {
+      "path": "widget-resize-medium-60fps.png",
+      "state": "Adjacent encoded frames 2.400–2.783s; compact width at 2.600s, full medium width at 2.617s; reference restored"
+    },
+    {
+      "path": "dock-folder-context.png",
+      "origin": [
+        1000,
+        550
+      ],
+      "state": "Download folder menu: sort, folder/stack display, fan/grid/list/automatic, options and Open Downloads; grid initially selected"
+    },
+    {
+      "path": "dock-folder-grid.png",
+      "origin": [
+        0,
+        80
+      ],
+      "state": "Settled Downloads grid: 8 visible columns, 6 visible rows, file previews, centered title and bottom pointer; scrolling supports remaining files"
+    },
+    {
+      "path": "dock-folder-list.png",
+      "origin": [
+        1000,
+        100
+      ],
+      "state": "Partial tall Downloads list: 24px rows, directory submenus, options and Open in Finder; crop excludes top of menu"
+    },
+    {
+      "path": "dock-folder-fan.png",
+      "origin": [
+        700,
+        100
+      ],
+      "state": "Settled fan: 12 visible file items along a curve and an additional-items action; individual rounded glass labels"
+    }
+  ],
+  "limits": "Reference acquisition only. No local visual parity, animation parity, light appearance or final functional verification claimed.",
+  "videos": [
+    {
+      "path": "dock-hover.mp4",
+      "region": {
+        "x": 0,
+        "y": 852,
+        "width": 1710,
+        "height": 260
+      },
+      "durationSeconds": 2,
+      "state": "Pointer entered Finder Dock tile then left; original pointer restored, no clicks or preference changes",
+      "metadata": "dock-hover-metadata.json"
+    },
+    {
+      "path": "widget-resize.mp4",
+      "region": {
+        "x": 0,
+        "y": 30,
+        "width": 800,
+        "height": 420
+      },
+      "durationSeconds": 5,
+      "fps": 60,
+      "state": "Medium battery to small then medium. reduceMotion=false, reduceTransparency=false. Pointer and foreground app restored. Input times are not synchronized with video PTS.",
+      "metadata": "widget-resize-metadata.json"
+    }
+  ]
+}

@@ -18,12 +18,10 @@ class AppSettings final
 public:
     AppSettings()
     {
-        QFile file(filePath());
-        const bool fileExists = file.exists();
-        if (file.open(QIODevice::ReadOnly))
-            m_root = QJsonDocument::fromJson(file.readAll()).object();
+        bool fileExists = false;
+        m_root = readSnapshot(m_path, fileExists);
         if (!fileExists)
-            return; // 只读操作不能创建首次运行标记。
+            return; // A read cannot create the first-run marker.
 
         const QJsonObject saved = m_root.value(QStringLiteral("settings")).toObject();
         const QJsonObject appearance = saved.value(QStringLiteral("appearance")).toObject();
@@ -44,15 +42,20 @@ public:
             if (it.key() == QStringLiteral("startup/enabled")) {
                 QSettings runKey(QStringLiteral("HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Run"),
                                  QSettings::NativeFormat);
-                migrated = runKey.contains(QStringLiteral("macdowsOS Widget"))
+                migrated = runKey.contains(QStringLiteral("macdowsOS Desktop"))
+                           || runKey.contains(QStringLiteral("macdowsOS Widget"))
                            || runKey.contains(QStringLiteral("macdowsOSBattery"));
             }
 #endif
-            m_updates.insert(it.key(), migrated);
+            m_migrations.insert(it.key(), migrated);
         }
     }
 
-    ~AppSettings() { sync(); }
+    ~AppSettings()
+    {
+        if (hasLocalChanges())
+            sync();
+    }
     AppSettings(const AppSettings&) = delete;
     AppSettings& operator=(const AppSettings&) = delete;
 
@@ -68,6 +71,12 @@ public:
             return fallback;
         if (m_updates.contains(key))
             return m_updates.value(key);
+        bool pending = false;
+        const QVariant staged = pendingValue(m_path, key, &pending);
+        if (pending)
+            return staged;
+        if (m_migrations.contains(key))
+            return m_migrations.value(key);
         const QJsonObject saved = m_root.value(QStringLiteral("settings")).toObject();
         const QJsonValue result = findValue(saved, key);
         if (!result.isUndefined())
@@ -79,7 +88,9 @@ public:
     {
         if (isRetiredMaterialKey(key))
             return false;
-        return m_updates.contains(key)
+        bool pending = false;
+        pendingValue(m_path, key, &pending);
+        return pending || m_updates.contains(key) || m_migrations.contains(key)
                || hasKey(m_root.value(QStringLiteral("settings")).toObject(), key);
     }
 
@@ -87,8 +98,9 @@ public:
     {
         if (isRetiredMaterialKey(key))
             return;
-        if (contains(key) && this->value(key) == value)
+        if (!m_migrations.contains(key) && contains(key) && this->value(key) == value)
             return;
+        m_migrations.remove(key);
         m_updates.insert(key, value);
     }
 
@@ -96,58 +108,28 @@ public:
     {
         for (auto it = defaults().cbegin(); it != defaults().cend(); ++it)
             if (!contains(it.key()))
-                m_updates.insert(it.key(), it.value());
+                m_migrations.insert(it.key(), it.value());
     }
 
-    bool sync()
-    {
-        if (m_updates.isEmpty() && !m_removeLegacyMaterial && !m_removeLegacyBackend)
-            return true;
-        const QString path = filePath();
-        if (!QDir().mkpath(QFileInfo(path).absolutePath()))
-            return false;
-        QFile current(path);
-        QJsonObject root = m_root;
-        if (current.open(QIODevice::ReadOnly)) {
-            const QJsonDocument document = QJsonDocument::fromJson(current.readAll());
-            if (document.isObject())
-                root = document.object();
-            current.close();
-        }
-        QJsonObject saved = root.value(QStringLiteral("settings")).toObject();
-        for (auto it = m_updates.cbegin(); it != m_updates.cend(); ++it)
-            putValue(saved, it.key(), QJsonValue::fromVariant(it.value()));
-        if (m_removeLegacyMaterial) {
-            QJsonObject appearance = saved.value(QStringLiteral("appearance")).toObject();
-            appearance.remove(QStringLiteral("systemBlur"));
-            appearance.remove(QStringLiteral("blurStrength"));
-            appearance.remove(QStringLiteral("opacity"));
-            saved.insert(QStringLiteral("appearance"), appearance);
-        }
-        if (m_removeLegacyBackend) {
-            QJsonObject performance = saved.value(QStringLiteral("performance")).toObject();
-            performance.remove(QStringLiteral("renderBackend"));
-            saved.insert(QStringLiteral("performance"), performance);
-        }
-        root.insert(QStringLiteral("settings"), saved);
-        if (!root.contains(QStringLiteral("version")))
-            root.insert(QStringLiteral("version"), 4);
-        if (!root.contains(QStringLiteral("widgets")))
-            root.insert(QStringLiteral("widgets"), QJsonArray());
-        QSaveFile file(path);
-        if (!file.open(QIODevice::WriteOnly))
-            return false;
-        file.write(QJsonDocument(root).toJson(QJsonDocument::Indented));
-        if (!file.commit())
-            return false;
-        m_root = root;
-        m_updates.clear();
-        m_removeLegacyMaterial = false;
-        m_removeLegacyBackend = false;
-        return true;
-    }
+    bool sync();
+    static bool flushPendingWrites();
+    // Query queued explicit writes without opening the configuration file.
+    static bool hasPendingUpdate(const QString& key);
 
 private:
+    friend class WidgetRegression;
+    struct Storage;
+    static Storage& storage();
+    static QJsonObject readSnapshot(const QString& path, bool& fileExists);
+    static QVariant pendingValue(const QString& path, const QString& key, bool* found);
+    static bool flushPath(const QString& path, quint64 generation = 0, QJsonObject* saved = nullptr);
+    static void scheduleRetry(const QString& path, quint64 generation, int delay);
+    static void discardPendingWrites();
+    bool hasLocalChanges() const
+    {
+        return !m_updates.isEmpty() || !m_migrations.isEmpty()
+               || m_removeLegacyMaterial || m_removeLegacyBackend;
+    }
     static bool isRetiredMaterialKey(const QString& key)
     {
         return key == QStringLiteral("appearance/systemBlur")
@@ -199,8 +181,10 @@ private:
         object.insert(group, nested);
     }
 
+    const QString m_path = filePath();
     QJsonObject m_root;
     QHash<QString, QVariant> m_updates;
+    QHash<QString, QVariant> m_migrations;
     bool m_removeLegacyMaterial = false;
     bool m_removeLegacyBackend = false;
 };

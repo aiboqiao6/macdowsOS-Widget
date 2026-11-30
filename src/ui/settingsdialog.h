@@ -14,12 +14,12 @@ class QStackedWidget;
 class UpdateChecker;
 class SettingsFrameClock;
 class SettingsPageCurtain;
-namespace SettingsAppearance { class SelectorPopup; }
+namespace SettingsAppearance { class SelectorGlassSurface; class SelectorPopup; }
 
 class SettingsDialog final : public QDialog
 {
 public:
-    enum Page { General, Appearance, Material, Weather, Widgets, About };
+    enum Page { General, Appearance, Material, Weather, Widgets, About, Desktop, MenuBar, Windows, Notifications, PageCount };
     explicit SettingsDialog(bool darkMode);
     ~SettingsDialog() override;
     QVBoxLayout* addGroup(Page page, const QString& title = {});
@@ -28,6 +28,7 @@ public:
     void setDarkAppearance(bool dark);
     void setInterfaceScale(qreal scale);
     void selectPage(int index);
+    void refreshShellPreferences();
 protected:
     void showEvent(QShowEvent* event) override;
     void hideEvent(QHideEvent* event) override;
@@ -66,6 +67,7 @@ private:
     QVector<QVBoxLayout*> m_pages;
     QVector<QPushButton*> m_navigation;
     QVector<QPointer<QWidget>> m_rowControls;
+    SettingsAppearance::SelectorGlassSurface* m_selectorGlass = nullptr;
     QVector<QPointer<QWidget>> m_selectorPopups;
     QVector<int> m_pageHistory;
     int m_historyPosition = -1;
@@ -89,5 +91,6 @@ private:
     WId m_registeredWindow = 0;
     SettingsFrameClock* m_frameClock = nullptr;
     QImage m_lastBackdrop;
+    int m_unchangedBackdropSamples = 0;
     QElapsedTimer m_captureCadence;
 };

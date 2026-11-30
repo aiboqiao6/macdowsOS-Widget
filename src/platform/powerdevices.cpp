@@ -1,6 +1,13 @@
 #include "platform/powerdevices.h"
 #include <QHash>
+#include <QDebug>
 #include <QSet>
+#include <QMutexLocker>
+#include <QPromise>
+#include <QRegularExpression>
+#include <QUuid>
+#include <chrono>
+#include <QtConcurrent/QtConcurrentRun>
 #ifdef Q_OS_WIN
 #  ifndef NOMINMAX
 #    define NOMINMAX
@@ -12,22 +19,14 @@
 #  include <functiondiscoverycategories.h>
 #  include <propkey.h>
 #  include <propsys.h>
+#  include <winrt/Windows.Devices.Enumeration.h>
+#  include <winrt/Windows.Foundation.Collections.h>
+#  include <winrt/Windows.Foundation.h>
 #endif
 
 namespace PowerDevices {
 namespace {
 #ifdef Q_OS_WIN
-QString normalizedDeviceName(const QString& value)
-{
-    QString result;
-    result.reserve(value.size());
-    for (const QChar ch : value.toLower()) {
-        if (ch.isLetterOrNumber())
-            result.append(ch);
-    }
-    return result;
-}
-
 int batteryValue(const PROPVARIANT& value)
 {
     switch (value.vt) {
@@ -47,12 +46,26 @@ QString stringValue(const PROPVARIANT& value)
         return QString::fromWCharArray(value.pwszVal);
     if (value.vt == VT_BSTR && value.bstrVal)
         return QString::fromWCharArray(value.bstrVal);
+    if (value.vt == VT_CLSID && value.puuid) {
+        wchar_t id[40]{};
+        if (StringFromGUID2(*value.puuid, id, 40)) return QString::fromWCharArray(id);
+    }
     return {};
+}
+
+QString propertyString(IPropertyStore* properties, const PROPERTYKEY& key)
+{
+    PROPVARIANT value{};
+    PropVariantInit(&value);
+    QString result;
+    if (SUCCEEDED(properties->GetValue(key, &value))) result = stringValue(value);
+    PropVariantClear(&value);
+    return result;
 }
 
 struct WindowsPeripheralProperty {
     QString name;
-    QString category;
+    QString category, id, bluetoothAddress;
     int level = -1;
     bool connected = false;
 };
@@ -76,6 +89,8 @@ bool boolValue(const PROPVARIANT& value)
            || (value.vt == VT_UI1 && value.bVal != 0)
            || (value.vt == VT_UI4 && value.ulVal != 0);
 }
+
+int iconKindForBluetoothDevice(const QString& name, ULONG classOfDevice);
 
 QVector<WindowsPeripheralProperty> windowsPeripheralProperties()
 {
@@ -121,8 +136,32 @@ QVector<WindowsPeripheralProperty> windowsPeripheralProperties()
                             if (SUCCEEDED(properties->GetValue(PKEY_Devices_Connected, &connected)))
                                 device.connected = boolValue(connected);
                             // 旧驱动未提供连接标志时仍保留电量记录，后续可与蓝牙枚举结果关联。
-                            if (!device.name.isEmpty() && (device.connected || device.level >= 0))
-                                result.append(device);
+                            const QString description = device.name + QChar(' ') + device.category;
+                            if (!device.name.isEmpty()
+                                && (device.level >= 0 || iconKindForBluetoothDevice(description, 0) != 4)) {
+                                // Read identity only for peripherals we might actually display.
+                                const QString instanceId = propertyString(properties, PKEY_Devices_DeviceInstanceId);
+                                device.bluetoothAddress = bluetoothAddressForDevice({}, {}, instanceId);
+                                if (device.bluetoothAddress.isEmpty())
+                                    device.bluetoothAddress = bluetoothAddressForDevice(
+                                        propertyString(properties, PKEY_Devices_Aep_ProtocolId),
+                                        propertyString(properties, PKEY_Devices_Aep_DeviceAddress), instanceId);
+                                if (!device.bluetoothAddress.isEmpty())
+                                    device.id = QStringLiteral("bluetooth:") + device.bluetoothAddress;
+                                else {
+                                    const QUuid container(propertyString(properties, PKEY_Devices_ContainerId));
+                                    device.id = !container.isNull() ? QStringLiteral("container:") + container.toString()
+                                                                   : instanceId.toCaseFolded();
+                                }
+                                if (!device.connected && !device.bluetoothAddress.isEmpty()) {
+                                    PROPVARIANT endpoint{};
+                                    PropVariantInit(&endpoint);
+                                    if (SUCCEEDED(properties->GetValue(PKEY_Devices_Aep_IsConnected, &endpoint)))
+                                        device.connected = boolValue(endpoint);
+                                    PropVariantClear(&endpoint);
+                                }
+                                if (device.connected || device.level >= 0) result.append(device);
+                            }
                         }
                         PropVariantClear(&connected);
                         PropVariantClear(&level);
@@ -166,6 +205,81 @@ int iconKindForBluetoothDevice(const QString& name, ULONG classOfDevice)
         return 3;
     return 4;
 }
+QVector<Device> pairedBluetoothEndpoints()
+{
+    QVector<Device> devices;
+    QElapsedTimer timing;
+    if (qEnvironmentVariableIsSet("WIDGET_PROFILE_DEVICES")) timing.start();
+    try {
+        winrt::init_apartment(winrt::apartment_type::multi_threaded);
+        struct Apartment { ~Apartment() { winrt::uninit_apartment(); } } apartment;
+        using namespace winrt::Windows::Devices::Enumeration;
+        using namespace winrt::Windows::Foundation;
+        // Enumerate paired endpoints only. No pairing, connection or GATT read is requested.
+        const winrt::hstring selector =
+            L"(System.Devices.Aep.ProtocolId:=\"{e0cbf06c-cd8b-4647-bb8a-263b43f0f974}\" OR "
+            L"System.Devices.Aep.ProtocolId:=\"{bb7bb05e-5972-42b5-94fc-76eaa7084d49}\") AND "
+            L"System.Devices.Aep.IsPaired:=System.StructuredQueryType.Boolean#True";
+        const auto properties = winrt::single_threaded_vector<winrt::hstring>({
+            L"System.Devices.Aep.DeviceAddress", L"System.Devices.Aep.ProtocolId",
+            L"System.Devices.Aep.IsConnected", L"System.Devices.BatteryLife"});
+        auto query = DeviceInformation::FindAllAsync(selector, properties,
+                                                    DeviceInformationKind::AssociationEndpoint);
+        if (query.wait_for(std::chrono::seconds(2)) != AsyncStatus::Completed) {
+            query.Cancel();
+            if (timing.isValid()) qInfo() << "peripheral_aep" << "timeout" << timing.elapsed();
+            return devices;
+        }
+        for (const auto& endpoint : query.GetResults()) {
+            try {
+                if (devices.size() >= 64) break;
+                const auto fields = endpoint.Properties();
+                const auto property = [&](const wchar_t* key) -> IInspectable {
+                    return fields.HasKey(key) ? fields.Lookup(key) : nullptr;
+                };
+                Device device;
+                device.name = QString::fromWCharArray(endpoint.Name().c_str()).trimmed();
+                if (device.name.isEmpty()) continue;
+                auto protocol = property(L"System.Devices.Aep.ProtocolId").try_as<IPropertyValue>();
+                const QString type = protocol && protocol.Type() == PropertyType::Guid
+                    ? QString::fromWCharArray(winrt::to_hstring(protocol.GetGuid()).c_str()) : QString();
+                const auto address = winrt::unbox_value_or<winrt::hstring>(
+                    property(L"System.Devices.Aep.DeviceAddress"), L"");
+                device.bluetoothAddress = bluetoothAddressForDevice(
+                    type, QString::fromWCharArray(address.c_str()), {});
+                if (device.bluetoothAddress.isEmpty()) continue;
+                device.id = QStringLiteral("bluetooth:") + device.bluetoothAddress;
+                device.connected = winrt::unbox_value_or<bool>(
+                    property(L"System.Devices.Aep.IsConnected"), false);
+                device.paired = true;
+                device.iconKind = iconKindForBluetoothDevice(device.name, 0);
+                const auto battery = property(L"System.Devices.BatteryLife").try_as<IPropertyValue>();
+                if (battery) {
+                    qint64 level = -1;
+                    switch (battery.Type()) {
+                    case PropertyType::UInt8: level = battery.GetUInt8(); break;
+                    case PropertyType::Int16: level = battery.GetInt16(); break;
+                    case PropertyType::UInt16: level = battery.GetUInt16(); break;
+                    case PropertyType::Int32: level = battery.GetInt32(); break;
+                    case PropertyType::UInt32: level = battery.GetUInt32(); break;
+                    default: break;
+                    }
+                    if (level >= 0 && level <= 100) device.level = int(level);
+                }
+                devices.append(device);
+            } catch (const winrt::hresult_error&) {
+                // A disappearing endpoint must not discard the remaining snapshot.
+            }
+        }
+    } catch (const winrt::hresult_error& error) {
+        // Classic Bluetooth and driver properties remain available independently.
+        if (timing.isValid()) qInfo() << "peripheral_aep" << "error" << error.code().value << timing.elapsed();
+        return devices;
+    }
+    if (timing.isValid()) qInfo() << "peripheral_aep" << "completed" << devices.size() << timing.elapsed();
+    return devices;
+}
+
 #endif
 }
 
@@ -184,96 +298,192 @@ Status powerStatus()
     return result;
 }
 
-QVector<Device> connectedDevices(int limit)
+QString normalizedBluetoothAddress(const QString& value)
 {
-    QVector<Device> devices;
-    if (limit <= 0)
-        return devices;
-#ifdef Q_OS_WIN
-    const QVector<WindowsPeripheralProperty> properties = windowsPeripheralProperties();
-    QHash<QString, int> batteryLevels;
-    QSet<QString> seen;
-    const auto alreadySeen = [&seen](const QString& key) {
-        if (seen.contains(key))
-            return true;
-        if (key.size() < 5)
-            return false;
-        for (const QString& existing : seen) {
-            if (existing.contains(key) || key.contains(existing))
-                return true;
+    QString address = value.trimmed().toLower();
+    if (address.contains(QChar(':')) || address.contains(QChar('-'))) {
+        static const QRegularExpression formatted(QStringLiteral("^(?:[0-9a-f]{2}:){5}[0-9a-f]{2}$|^(?:[0-9a-f]{2}-){5}[0-9a-f]{2}$"));
+        if (!formatted.match(address).hasMatch()) return {};
+        address.remove(QChar(':'));
+        address.remove(QChar('-'));
+    }
+    if (address.isEmpty() || address.size() > 12) return {};
+    for (const QChar ch : address)
+        if (!((ch >= QChar('0') && ch <= QChar('9')) || (ch >= QChar('a') && ch <= QChar('f'))))
+            return {};
+    address = address.rightJustified(12, QChar('0'));
+    return address == QStringLiteral("000000000000") ? QString() : address;
+}
+
+QString bluetoothAddressForDevice(const QString& protocol, const QString& endpointAddress,
+                                  const QString& instanceId)
+{
+    // Microsoft's AEP protocol IDs distinguish Bluetooth addresses from network MACs.
+    // https://learn.microsoft.com/windows/uwp/devices-sensors/enumerate-devices-over-a-network
+    const QUuid type(protocol);
+    if (type == QUuid(QStringLiteral("{e0cbf06c-cd8b-4647-bb8a-263b43f0f974}"))
+        || type == QUuid(QStringLiteral("{bb7bb05e-5972-42b5-94fc-76eaa7084d49}"))) {
+        const QString address = normalizedBluetoothAddress(endpointAddress);
+        if (!address.isEmpty()) return address;
+    }
+    // Only an explicitly Bluetooth PnP instance can supply the fallback address.
+    if (!instanceId.startsWith(QStringLiteral("BTHENUM\\"), Qt::CaseInsensitive)
+        && !instanceId.startsWith(QStringLiteral("BTHLE\\"), Qt::CaseInsensitive))
+        return {};
+    static const QRegularExpression device(QStringLiteral("(?:^|\\\\)DEV_([0-9a-f]{12})(?:\\\\|$)"),
+                                            QRegularExpression::CaseInsensitiveOption);
+    return normalizedBluetoothAddress(device.match(instanceId).captured(1));
+}
+
+QVector<Device> mergeDeviceReadings(const QVector<Device>& readings, int limit, bool connectedOnly)
+{
+    if (limit <= 0) return {};
+    QVector<Device> merged;
+    QHash<QString, qsizetype> identities;
+    QSet<QString> conflictingLevels;
+    for (Device device : readings) {
+        device.name = device.name.trimmed();
+        if (device.name.isEmpty()) continue;
+        if (device.level < 0 || device.level > 100) device.level = -1;
+        device.bluetoothAddress = normalizedBluetoothAddress(device.bluetoothAddress);
+        const QString identity = !device.bluetoothAddress.isEmpty()
+            ? QStringLiteral("bt:") + device.bluetoothAddress
+            : device.id.isEmpty() ? QString() : QStringLiteral("id:") + device.id.toCaseFolded();
+        const auto existing = identities.constFind(identity);
+        if (!identity.isEmpty() && existing != identities.cend()) {
+            auto& current = merged[*existing];
+            current.connected |= device.connected;
+            current.paired |= device.paired;
+            if (current.iconKind == 4) current.iconKind = device.iconKind;
+            if (!conflictingLevels.contains(identity)) {
+                if (current.level >= 0 && device.level >= 0 && current.level != device.level) {
+                    current.level = -1;
+                    conflictingLevels.insert(identity);
+                } else if (current.level < 0) current.level = device.level;
+            }
+        } else {
+            if (!identity.isEmpty()) identities.insert(identity, merged.size());
+            merged.append(device);
         }
-        return false;
-    };
+    }
+    QVector<Device> result;
+    for (int priority = 0; priority < (connectedOnly ? 1 : 3); ++priority)
+        for (const auto& device : merged)
+            if ((device.connected ? 0 : device.paired ? 1 : 2) == priority && result.size() < limit)
+                result.append(device);
+    return result;
+}
 
-    // 设备发现补充旧蓝牙接口未返回的低功耗蓝牙和 HID 设备。
-    for (const WindowsPeripheralProperty& property : properties) {
-        const QString key = normalizedDeviceName(property.name);
-        if (key.isEmpty())
-            continue;
-        if (property.level >= 0)
-            batteryLevels.insert(key, property.level);
-        if (!property.connected || devices.size() >= limit || alreadySeen(key))
-            continue;
+QVector<Device> deviceSnapshot()
+{
+    QVector<Device> readings;
 
+#ifdef Q_OS_WIN
+    for (const auto& property : windowsPeripheralProperties()) {
         const QString description = property.name + QChar(' ') + property.category;
         const int iconKind = iconKindForBluetoothDevice(description, 0);
         const QString lowered = description.toLower();
         const bool internalBattery = lowered.contains(QStringLiteral("acpi"))
                                      || lowered.contains(QStringLiteral("control method battery"))
                                      || lowered.contains(QStringLiteral("电池"));
-        // 只展示可识别的输入、音频配件或实际报告电量的设备，排除普通显示器和打印机。
-        if (internalBattery || (iconKind == 4 && property.level < 0))
-            continue;
-
-        Device device;
-        device.name = property.name;
-        device.iconKind = iconKind;
-        device.level = property.level;
-        devices.append(device);
-        seen.insert(key);
+        if (internalBattery || (iconKind == 4 && property.level < 0)) continue;
+        Device device{property.name, property.level, iconKind};
+        device.id = property.id;
+        device.bluetoothAddress = property.bluetoothAddress;
+        device.connected = property.connected;
+        readings.append(device);
     }
-
+    readings += pairedBluetoothEndpoints();
     BLUETOOTH_DEVICE_SEARCH_PARAMS search{};
     search.dwSize = sizeof(search);
     search.fReturnConnected = TRUE;
+    search.fReturnAuthenticated = TRUE;
+    search.fReturnRemembered = TRUE;
     search.fIssueInquiry = FALSE;
     search.cTimeoutMultiplier = 1;
-
     BLUETOOTH_DEVICE_INFO info{};
     info.dwSize = sizeof(info);
-    HBLUETOOTH_DEVICE_FIND finder = BluetoothFindFirstDevice(&search, &info);
-    if (finder && devices.size() < limit) {
+    auto finder = BluetoothFindFirstDevice(&search, &info);
+    if (finder) {
+        int count = 0;
         do {
-            if (!info.fConnected)
-                continue;
-            const QString name = QString::fromWCharArray(info.szName).trimmed();
-            const QString key = normalizedDeviceName(name);
-            if (key.isEmpty() || alreadySeen(key))
-                continue;
-
-            Device device;
-            device.name = name;
-            device.iconKind = iconKindForBluetoothDevice(name, info.ulClassofDevice);
-            device.level = batteryLevels.value(key, -1);
-            if (device.level < 0) {
-                // 设备名可能带不同后缀，规范化后使用包含匹配，同时避免关联无关短名称。
-                for (auto it = batteryLevels.cbegin(); it != batteryLevels.cend(); ++it) {
-                    if (key.size() >= 5 && (key.contains(it.key()) || it.key().contains(key))) {
-                        device.level = it.value();
-                        break;
-                    }
-                }
+            if (info.fConnected || info.fAuthenticated || info.fRemembered) {
+                Device device;
+                device.name = QString::fromWCharArray(info.szName).trimmed();
+                device.iconKind = iconKindForBluetoothDevice(device.name, info.ulClassofDevice);
+                device.bluetoothAddress = normalizedBluetoothAddress(QString::number(info.Address.ullLong, 16));
+                device.id = QStringLiteral("bluetooth:") + device.bluetoothAddress;
+                device.connected = info.fConnected;
+                device.paired = info.fAuthenticated || info.fRemembered;
+                readings.append(device);
             }
-            devices.append(device);
-            seen.insert(key);
-        } while (devices.size() < limit
-                 && BluetoothFindNextDevice(finder, &info));
-    }
-    if (finder)
+        } while (++count < 64 && BluetoothFindNextDevice(finder, &info));
         BluetoothFindDeviceClose(finder);
-
+    }
 #endif
-    return devices;
+    return mergeDeviceReadings(readings, 64, false);
 }
 
+QVector<Device> connectedDevices(int limit)
+{
+    return limit <= 0 ? QVector<Device>{} : mergeDeviceReadings(deviceSnapshot(), limit);
+}
+
+struct DeviceSnapshotCache::State {
+    QMutex mutex;
+    QElapsedTimer age;
+    QFuture<QVector<Device>> future;
+    Provider provider;
+    quint64 requested = 0;
+    bool hasSnapshot = false, working = false;
+};
+
+DeviceSnapshotCache::DeviceSnapshotCache(Provider provider) : m_state(std::make_shared<State>())
+{
+    m_state->provider = provider ? std::move(provider) : [] { return deviceSnapshot(); };
+}
+
+QFuture<QVector<Device>> DeviceSnapshotCache::request(int maximumAgeMs)
+{
+    const auto state = m_state;
+    QMutexLocker lock(&state->mutex);
+    maximumAgeMs = qBound(0, maximumAgeMs, 30000);
+    if (state->working) {
+        // Invalidate the current read; all callers await the coalesced replacement.
+        // A radio change must not receive a read started before that change.
+        if (maximumAgeMs == 0) ++state->requested;
+        return state->future;
+    }
+    if (state->hasSnapshot && state->age.elapsed() < maximumAgeMs) return state->future;
+    ++state->requested;
+    state->working = true;
+    state->future = QtConcurrent::run([state](QPromise<QVector<Device>>& promise) {
+        for (;;) {
+            quint64 generation;
+            {
+                QMutexLocker lock(&state->mutex);
+                generation = state->requested;
+            }
+            QVector<Device> readings;
+            try { readings = mergeDeviceReadings(state->provider(), 64, false); }
+            catch (...) { /* Missing device data is never replaced with invented values. */ }
+            {
+                QMutexLocker lock(&state->mutex);
+                if (generation != state->requested) continue;
+                state->age.restart();
+                state->hasSnapshot = true;
+                state->working = false;
+                promise.addResult(readings);
+            }
+            return;
+        }
+    });
+    return state->future;
+}
+
+QFuture<QVector<Device>> requestDeviceSnapshot(int maximumAgeMs)
+{
+    static DeviceSnapshotCache cache;
+    return cache.request(maximumAgeMs);
+}
 }

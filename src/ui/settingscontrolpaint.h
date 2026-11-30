@@ -265,27 +265,27 @@ protected:
     void paintEvent(QPaintEvent*) override { paintControl(m_theme, this); }
     // Pointer feedback animates; the button's own model, focus and keyboard
     // activation are untouched. The rail-style hover curve is OutQuad over
-    // Motion::hover, matching the reference recording.
+    // Motion::hover(), matching the reference recording.
     void enterEvent(QEnterEvent* event) override
     {
-        channels()->hover.to(1, motion(m_theme, Motion::hover), QEasingCurve::OutQuad);
+        channels()->hover.to(1, motion(m_theme, Motion::hover()), QEasingCurve::OutQuad);
         QPushButton::enterEvent(event);
     }
     void leaveEvent(QEvent* event) override
     {
-        channels()->hover.to(0, motion(m_theme, Motion::hover), QEasingCurve::OutQuad);
-        channels()->press.to(0, motion(m_theme, Motion::press), QEasingCurve::OutCubic);
+        channels()->hover.to(0, motion(m_theme, Motion::hover()), QEasingCurve::OutQuad);
+        channels()->press.to(0, motion(m_theme, Motion::press()), QEasingCurve::OutCubic);
         QPushButton::leaveEvent(event);
     }
     void mousePressEvent(QMouseEvent* event) override
     {
         if (event->button() == Qt::LeftButton && isEnabled())
-            channels()->press.to(1, motion(m_theme, Motion::press), QEasingCurve::OutCubic);
+            channels()->press.to(1, motion(m_theme, Motion::press()), QEasingCurve::OutCubic);
         QPushButton::mousePressEvent(event);
     }
     void mouseReleaseEvent(QMouseEvent* event) override
     {
-        channels()->press.to(0, motion(m_theme, Motion::press), QEasingCurve::OutCubic);
+        channels()->press.to(0, motion(m_theme, Motion::press()), QEasingCurve::OutCubic);
         QPushButton::mouseReleaseEvent(event);
     }
     void focusInEvent(QFocusEvent* event) override

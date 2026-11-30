@@ -37,7 +37,6 @@ public:
 
     void setGlassMargins(int horizontal, int vertical = -1);
     void setGlassRadius(qreal radius);
-    // 玻璃圆角：右键菜单的压暗层要按卡片真实的圆角挖洞，不能用估算值。
     qreal glassRadius() const { return m_glassRadius; }
     // 启用鼠标穿透；独立的托盘与设置窗口继续接收输入。
     void setMouseThroughEnabled(bool enabled);
@@ -58,10 +57,6 @@ public:
     bool desktopCaptureEnabled() const { return m_desktopCaptureEnabled; }
     void setDesktopLayerEnabled(bool enabled) { m_desktopLayerEnabled = enabled; }
 
-    // 右键菜单的压暗层铺满全屏，不再挖洞；打开期间把这张卡片的窗口临时抬到蒙版之上，
-    // 关闭动画结束后再放回桌面层。序号用来区分先后两次打开，后开的那次不会被旧的收回压回去。
-    quint64 elevateForMenu(WId aboveWindow);
-    void dropMenuElevation(quint64 serial);
 
 protected:
     void setPanelWindow() { m_panelWindow = true; }
@@ -72,6 +67,7 @@ protected:
     void setSystemCaptureMode(bool active);
     void requestDesktopComposite(const QRect& area,
                                  std::function<void(QImage)> completed);
+    virtual void updateWindowMask();
     virtual void windowDragStarted() {}
     virtual void windowDragFinished() {}
     // 组件可选择静止时仅采样壁纸，拖动时再合成实时下层画面。
@@ -94,7 +90,6 @@ protected:
 private:
     friend class WidgetRegression;
     void updateGlassObjectGeometry();
-    void updateWindowMask();
     bool rebuildWallpaperCanvas(QScreen* screen);
     // 壁纸换代后丢弃所有基于旧壁纸的缓存，并让暂停的卡片立即重绘。
     void invalidateWallpaperBackdrop();
@@ -106,6 +101,8 @@ private:
     void updateSystemCaptureMode();
     bool captureCompositedBackdrop(QScreen* screen);
     void updateCompositeCrop();
+    QRect backdropCaptureArea() const;
+    void setCompositedBackdrop(const QImage& image, const QRect& area);
     static void queueCompositeRefresh();
     static void refreshDragRendering();
     bool fullyOccluded() const;
@@ -128,23 +125,26 @@ private:
     // 仅在目标层级变化时调整原生窗口次序。
     bool m_windowLayerInitialized = false;
     // 菜单打开期间压在 updateWindowLayer 之上，避免它把卡片又沉回蒙版下面。
-    bool m_menuElevated = false;
-    quint64 m_menuElevationSerial = 0;
     bool m_panelWindow = false;
     bool m_captureExcluded = false;
     WId m_registeredGlassWindow = 0;
     bool m_systemCaptureActive = false;
     int m_capturesInFlight = 0;
+    bool m_frameNotificationsEnabled = true; // Regression can compare the polling fallback.
+    quint64 m_captureRequestsSubmitted = 0;
+    bool m_frameListenerActive = false;
+    bool m_frameAvailable = false;
     quint64 m_captureGeneration = 0;
     DesktopCapture::Cache m_backdropCache;
     QImage m_compositeCanvas;
     QRect m_compositeArea;
     qint64 m_lastCropCanvasKey = 0;
-    QRect m_lastCropGeometry;
+    QRect m_lastCropArea;
     quint64 m_lastCropSceneRevision = 0;
     bool m_lastCropHadLayers = false;
     int m_unchangedCaptures = 0;
     QImage m_lastCompositedBackdrop;
+    QRect m_lastBackdropRect;
     QElapsedTimer m_compositeCaptureClock;
     QRect m_lastCompositeGeometry;
     QPoint m_dragOffset;

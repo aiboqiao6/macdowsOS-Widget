@@ -3,7 +3,7 @@
 #include <QCalendarWidget>
 #include <QCheckBox>
 #include <QDateEdit>
-#include <QDialog>
+#include "ui/macdialog.h"
 #include <QDialogButtonBox>
 #include <QFormLayout>
 #include <QLabel>
@@ -15,7 +15,7 @@ void DesktopWidget::editCountdown()
 {
     if (m_cardKind != CardKind::Countdown)
         return;
-    QDialog dialog(this);
+    MacDialog dialog(this);
     dialog.setObjectName(QStringLiteral("countdownEditor"));
     dialog.setWindowTitle(QStringLiteral("编辑倒数日"));
     dialog.setModal(true);
@@ -24,19 +24,8 @@ void DesktopWidget::editCountdown()
     applyFontSmoothing(font);
     dialog.setFont(font);
     const bool dark = darkModeEnabled();
-    const QString background = dark ? QStringLiteral("#202126") : QStringLiteral("#f5f5f7");
-    const QString foreground = dark ? QStringLiteral("#f5f5f7") : QStringLiteral("#202124");
-    const QString field = dark ? QStringLiteral("#303137") : QStringLiteral("#ffffff");
-    const QString border = dark ? QStringLiteral("#54555e") : QStringLiteral("#d5d6dc");
-    dialog.setStyleSheet(QStringLiteral(
-        "QDialog { background:%1; color:%2; } QLabel, QCheckBox { color:%2; }"
-        "QLineEdit, QDateEdit { background:%3; color:%2; border:1px solid %4; border-radius:8px; padding:8px; }"
-        "QCalendarWidget QWidget { background:%3; color:%2; }"
-        "QCalendarWidget QAbstractItemView { selection-background-color:#fa586a; selection-color:white; }"
-        "QPushButton { background:%3; color:%2; border:1px solid %4; border-radius:8px; padding:7px 18px; }"
-        "QPushButton:default { background:#fa586a; color:white; border-color:#fa586a; }")
-        .arg(background, foreground, field, border));
-    auto* layout = new QVBoxLayout(&dialog);
+    dialog.setDarkAppearance(dark);
+    auto* layout = new QVBoxLayout(dialog.body());
     layout->setContentsMargins(24, 24, 24, 20);
     layout->setSpacing(18);
     auto* heading = new AppText::Label(QStringLiteral("记住一个重要的日子"), &dialog);

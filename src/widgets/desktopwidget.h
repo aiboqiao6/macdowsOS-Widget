@@ -6,6 +6,7 @@
 #include "platform/powerdevices.h"
 #include "widgets/countdowncard.h"
 
+#include <QDateTime>
 #include <QPoint>
 #include <QString>
 #include <QTimer>
@@ -27,6 +28,7 @@ class QMoveEvent;
 class QContextMenuEvent;
 class WidgetLibraryDialog;
 class HtmlWidgetView;
+class LiquidGlassMenu;
 
 // 独立桌面卡片：本类协调生命周期、放置和持久化，绘制、数据与设置分文件实现。
 class DesktopWidget final : public LiquidGlassWidget
@@ -45,9 +47,16 @@ public:
     QString instanceId() const { return m_instanceId; }
     CardKind cardKind() const { return m_cardKind; }
     int cardVariant() const { return m_cardVariant; }
+    bool setCardVariant(int variant);
     bool placeAtDesktopPoint(const QPoint& point);
     void saveConfiguration() const;
-    void showSettingsDialog();
+    static void showSettingsDialog();
+    static void openLibrary() { showWidgetLibrary(); }
+    static void initializeDesktopServices();
+    static QList<DesktopWidget*> desktopInstances();
+    QImage renderSidebar(int width, qreal dpr = 1);
+    static void setShellVisibility(bool visible);
+    static void setShellDimmed(bool dimmed);
     void editCountdown();
     static void openCustomWidgetEditor(const QString& definitionId = {},
                                        QWidget* modalParent = nullptr);
@@ -55,12 +64,14 @@ public:
     static bool saveCustomDefinition(const CustomWidgets::Definition& definition, QString* error = nullptr);
     static bool confirmCustomWidgetEditorClose();
 
-    static QList<DesktopWidget*> restoreWidgets();
+    static QList<DesktopWidget*> restoreWidgets(bool* validConfiguration = nullptr);
     static DesktopWidget* addWidget(CardKind kind, const QPoint& desktopPoint,
                                     int variant = -1);
     // 图库复用桌面内容绘制；尺寸为逻辑像素，图像按目标屏幕密度生成。
+    enum class PreviewSurface { Solid, GalleryGlass };
     static QImage renderPreview(CardKind kind, int variant, const QSize& size,
-                                qreal devicePixelRatio = 1.0);
+                                qreal devicePixelRatio = 1.0,
+                                PreviewSurface surface = PreviewSurface::Solid);
     // 向导、设置和桌面共用尺寸计算，返回逻辑像素，屏幕 DPR 由 Qt 处理。
     static QSize cardSize(CardKind kind, int variant, qreal scale, const QRect& workArea);
     // 统一注册内置苹方字体，应用、测试与图库共用同一字体族。
@@ -108,45 +119,45 @@ private:
 
     void paintBatteryCard(QPainter& painter, const QRectF& card) const;
     void paintWeatherCard(QPainter& painter, const QRectF& card) const;
-    void paintClockCard(QPainter& painter, const QRectF& card) const;
+    void paintClockCard(QPainter& painter, const QRectF& card,
+                        const QDateTime& now = QDateTime::currentDateTime()) const;
     void paintDictionaryCard(QPainter& painter, const QRectF& card) const;
     void refreshBattery();
     void refreshConnectedDevices();
-    void drawBatteryIcon(QPainter& painter, const QRectF& rect, int level, bool charging) const;
+    static void drawBatteryIcon(QPainter& painter, const QRectF& rect, int level, bool charging);
     void drawDeviceRing(QPainter& painter, const QPointF& center, qreal radius,
                          int level, int iconKind, bool connected,
                          bool showCaption = true) const;
-    void setupTrayIcon();
-    void toggleWidgetVisibility();
-    void rearrangeWidgets();
+    static void setupTrayIcon();
+    static void toggleWidgetVisibility();
+    static void rearrangeWidgets();
     void applyScale(qreal scale);
-    void updateTrayVisibilityLabel();
-    void updateRearrangeLabel();
-    void setStartupEnabled(bool enabled);
-    bool isStartupEnabled() const;
+    static void updateTrayVisibilityLabel();
+    static void updateRearrangeLabel();
+    static void setStartupEnabled(bool enabled);
+    static bool isStartupEnabled();
     void showAboutDialog();
-    QIcon createTrayIcon() const;
+    static QIcon createTrayIcon();
+    static void refreshTrayPower();
     void refreshWeather();
     void handleWeatherReply(QNetworkReply* reply);
     void refreshDictionary();
     void handleDictionaryReply(QNetworkReply* reply);
-    void searchWeatherCity();
+    static void searchWeatherCity(QWidget* parent = nullptr);
     void updateCardGeometry();
-    void drawAnalogClock(QPainter& painter, const QRectF& rect, int hourOffset = 0,
-                         bool darkPlate = false) const;
-    void drawClockFace(QPainter& painter, const QRectF& rect, int style,
-                       const QString& city = QString(), int hourOffset = 0) const;
-    void drawDigitalClock(QPainter& painter, const QRectF& rect,
-                          const QString& city = QString(), int hourOffset = 0,
-                          bool transparentFace = false) const;
+    void drawAnalogClock(QPainter& painter, const QRectF& rect, QTime time,
+                         bool darkPlate, bool transparentDial, bool worldDial = false) const;
+    void drawClockFace(QPainter& painter, const QRectF& rect, int style, const QDateTime& now) const;
+    void drawDigitalClock(QPainter& painter, const QRectF& rect, const QDateTime& now) const;
     QRectF drawWeatherIcon(QPainter& painter, const QRectF& rect, bool night,
                            int weatherCode = -1) const;
-    void arrangeGroup();
+    static void arrangeGroup();
     void syncGroupSettings(qreal scale, bool mouseThrough, bool lowPower,
                            bool liveBackdrop, qreal renderQuality, int fontSmoothing,
                            bool imageAntialiasing = true);
     void moveToGroupPosition();
-    void showWidgetLibrary();
+    static void showWidgetLibrary();
+    void removeFromDesktop();
     void applyCustomContent();
     static void closeCustomWidgetEditor();
     static QRect nearestGridRect(CardKind kind, int variant,
@@ -167,20 +178,30 @@ private:
 
     QTimer m_batteryTimer;
     QTimer m_weatherTimer;
+    void scheduleDigitalClockUpdate();
+    QTimer m_clockMinuteTimer;
     QTimer m_settingsTimer;
-    QTimer m_trayClickTimer;
+    static QTimer* s_trayClickTimer;
+    static QTimer* s_trayPowerTimer;
+    static QPointer<LiquidGlassMenu> s_trayMenu;
     int m_batteryLevel = -1;          // 首次系统电量读取前为未知状态。
     bool m_charging = false;
     bool m_hasBattery = false;
     CardKind m_cardKind = CardKind::Battery;
     int m_cardVariant = 0;
+    int m_dictionaryCompactVariant = 0;
+    bool m_customSizeOverride = false;
     bool m_previewOnly = false;
+    bool m_shellHidden = false;
+    bool m_beforeShellVisible = false;
+    PreviewSurface m_previewSurface = PreviewSurface::Solid;
     CountdownCard::Event m_countdown;
     CustomWidgets::Definition m_custom;
     HtmlWidgetView* m_customView = nullptr;
+    QImage m_sidebarCustomPreview;
+    bool m_sidebarCapturePending = false;
     QDate m_countdownLastDate = QDate::currentDate();
     QString m_hostDeviceName;
-    bool m_ownsTray = true;
     QString m_instanceId;
     bool m_restoringPosition = false;
     bool m_hasSavedPosition = false;
@@ -191,11 +212,11 @@ private:
     int m_devicePollCount = 0;
     QVector<ConnectedDevice> m_connectedDevices;
     QFutureWatcher<QVector<ConnectedDevice>> m_deviceWatcher;
-    QSystemTrayIcon* m_trayIcon = nullptr;
-    QAction* m_visibilityAction = nullptr;
-    QAction* m_rearrangeAction = nullptr;
-    QAction* m_startupAction = nullptr;
-    WidgetLibraryDialog* m_library = nullptr;
+    static QSystemTrayIcon* m_trayIcon;
+    static QAction* m_visibilityAction;
+    static QAction* m_rearrangeAction;
+    static QAction* m_startupAction;
+    static WidgetLibraryDialog* m_library;
     QNetworkAccessManager* m_weatherNetwork = nullptr;
     QNetworkAccessManager* m_dictionaryNetwork = nullptr;
     QPointer<QNetworkReply> m_weatherReply;
@@ -218,4 +239,5 @@ private:
     QString m_dictionaryDefinition;
     int m_dictionaryReplySerial = 0;
     static QList<DesktopWidget*> s_instances;
+    static QPointer<LiquidGlassMenu> s_contextMenu;
 };

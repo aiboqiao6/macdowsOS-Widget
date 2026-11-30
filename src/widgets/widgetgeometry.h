@@ -6,9 +6,17 @@ namespace WidgetGeometry {
 int defaultVariant(DesktopWidget::CardKind kind);
 int variantCount(DesktopWidget::CardKind kind);
 int normalizedVariant(DesktopWidget::CardKind kind, int variant);
+QVector<int> sizeVariants(DesktopWidget::CardKind kind, int current, int compactDictionary = 0);
+QString sizeLabel(DesktopWidget::CardKind kind, int variant);
 int gridColumnSpan(DesktopWidget::CardKind kind, int variant);
 int gridRowSpan(DesktopWidget::CardKind kind, int variant);
 int gridGapForArea(const QRect& area, qreal scale);
 QSize gridWidgetSize(DesktopWidget::CardKind kind, int variant, int cell, int gap);
 QPoint gridOrigin(const QRect& area, int gap);
+struct DictionaryLayout {
+    QRectF title, phonetic, partOfSpeech, definition, footer, refresh;
+};
+DictionaryLayout dictionaryLayout(const QRectF& bounds, int variant);
+struct CustomLayout { QRectF header, content; };
+CustomLayout customLayout(const QSize& windowSize, qreal scale);
 }

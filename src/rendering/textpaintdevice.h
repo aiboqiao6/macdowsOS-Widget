@@ -14,7 +14,7 @@ public:
     explicit PaintDevice(QPainter& destination);
     ~PaintDevice() override;
     QPaintEngine* paintEngine() const override;
-    bool drawText(QPainter& source, const QPointF& baseline, const QString& text);
+    bool drawText(QPainter& source, const QPointF& baseline, const QString& text, bool phonetic = false);
     static PaintDevice* forPainter(const QPainter& painter);
 protected:
     int metric(PaintDeviceMetric metric) const override;

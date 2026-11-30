@@ -1,0 +1,327 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Project DefaultTargets="Build" ToolsVersion="17.0" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <ItemGroup Label="ProjectConfigurations">
+    <ProjectConfiguration Include="Debug|x64">
+      <Configuration>Debug</Configuration>
+      <Platform>x64</Platform>
+    </ProjectConfiguration>
+    <ProjectConfiguration Include="Release|x64">
+      <Configuration>Release</Configuration>
+      <Platform>x64</Platform>
+    </ProjectConfiguration>
+  </ItemGroup>
+  <PropertyGroup Label="Globals">
+    <ProjectGuid>{AE1894D5-23C6-4227-9CDF-3BBC612BB8AF}</ProjectGuid>
+    <Keyword>QtVS_v304</Keyword>
+    <WindowsTargetPlatformVersion Condition="'$(Configuration)|$(Platform)' == 'Debug|x64'">10.0</WindowsTargetPlatformVersion>
+    <WindowsTargetPlatformVersion Condition="'$(Configuration)|$(Platform)' == 'Release|x64'">10.0</WindowsTargetPlatformVersion>
+    <QtMsBuild Condition="'$(QtMsBuild)'=='' AND Exists('$(LOCALAPPDATA)\QtMsBuild\qt.targets')">$(LOCALAPPDATA)\QtMsBuild</QtMsBuild>
+    <QtMsBuild Condition="'$(QtMsBuild)'=='' OR !Exists('$(QtMsBuild)\qt.targets')">$(MSBuildProjectDirectory)\QtMsBuild</QtMsBuild>
+  </PropertyGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.Default.props" />
+  <PropertyGroup Condition="'$(Configuration)|$(Platform)' == 'Debug|x64'" Label="Configuration">
+    <ConfigurationType>Application</ConfigurationType>
+    <PlatformToolset>v143</PlatformToolset>
+    <UseDebugLibraries>true</UseDebugLibraries>
+    <CharacterSet>Unicode</CharacterSet>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(Configuration)|$(Platform)' == 'Release|x64'" Label="Configuration">
+    <ConfigurationType>Application</ConfigurationType>
+    <PlatformToolset>v143</PlatformToolset>
+    <UseDebugLibraries>false</UseDebugLibraries>
+    <WholeProgramOptimization>true</WholeProgramOptimization>
+    <CharacterSet>Unicode</CharacterSet>
+  </PropertyGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.props" />
+  <ImportGroup Condition="Exists('$(QtMsBuild)\qt_defaults.props')">
+    <Import Project="$(QtMsBuild)\qt_defaults.props" />
+  </ImportGroup>
+  <PropertyGroup Condition="'$(Configuration)|$(Platform)' == 'Debug|x64'" Label="QtSettings">
+    <QtInstall>6.11.1_msvc2022_64</QtInstall>
+    <QtModules>core;gui;widgets;network;opengl;openglwidgets;concurrent;quick;quickcontrols2;testlib</QtModules>
+    <QtBuildConfig>debug</QtBuildConfig>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(Configuration)|$(Platform)' == 'Release|x64'" Label="QtSettings">
+    <QtInstall>6.11.1_msvc2022_64</QtInstall>
+    <QtModules>core;gui;widgets;network;opengl;openglwidgets;concurrent;quick;quickcontrols2;testlib</QtModules>
+    <QtBuildConfig>release</QtBuildConfig>
+  </PropertyGroup>
+  <Target Name="QtMsBuildNotFound" BeforeTargets="CustomBuild;ClCompile" Condition="!Exists('$(QtMsBuild)\qt.targets') or !Exists('$(QtMsBuild)\qt.props')">
+    <Message Importance="High" Text="QtMsBuild: could not locate qt.targets, qt.props; project may not build correctly." />
+  </Target>
+  <ImportGroup Label="ExtensionSettings" />
+  <ImportGroup Label="Shared" />
+  <ImportGroup Label="PropertySheets" Condition="'$(Configuration)|$(Platform)' == 'Debug|x64'">
+    <Import Project="$(UserRootDir)\Microsoft.Cpp.$(Platform).user.props" Condition="exists('$(UserRootDir)\Microsoft.Cpp.$(Platform).user.props')" Label="LocalAppDataPlatform" />
+    <Import Project="$(QtMsBuild)\Qt.props" />
+  </ImportGroup>
+  <ImportGroup Label="PropertySheets" Condition="'$(Configuration)|$(Platform)' == 'Release|x64'">
+    <Import Project="$(UserRootDir)\Microsoft.Cpp.$(Platform).user.props" Condition="exists('$(UserRootDir)\Microsoft.Cpp.$(Platform).user.props')" Label="LocalAppDataPlatform" />
+    <Import Project="$(QtMsBuild)\Qt.props" />
+  </ImportGroup>
+  <PropertyGroup Label="UserMacros" />
+  <PropertyGroup>
+    <OutDir>$(ProjectDir)$(Platform)\$(Configuration)\tests\</OutDir>
+    <IntDir>$(ProjectDir)obj\$(Platform)\$(Configuration)\Tests\</IntDir>
+    <TargetName>widget_regression</TargetName>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(Configuration)|$(Platform)' == 'Debug|x64'">
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(Configuration)|$(Platform)' == 'Release|x64'">
+  </PropertyGroup>
+  <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)' == 'Debug|x64'" Label="Configuration">
+    <ClCompile>
+      <MultiProcessorCompilation>true</MultiProcessorCompilation>
+      <WarningLevel>Level3</WarningLevel>
+      <SDLCheck>true</SDLCheck>
+      <ConformanceMode>true</ConformanceMode>
+      <LanguageStandard>stdcpp17</LanguageStandard>
+      <AdditionalOptions>/utf-8 %(AdditionalOptions)</AdditionalOptions>
+      <AdditionalIncludeDirectories>$(ProjectDir)src;$(ProjectDir)third_party\WebView2\include;$(QtInstallDir)\include\QtNetwork;$(QtInstallDir)\include\QtOpenGLWidgets;$(QtInstallDir)\include\QtOpenGL;$(QtInstallDir)\include\QtQuick;$(QtInstallDir)\include\QtQml;$(QtInstallDir)\include\QtQmlIntegration;$(QtInstallDir)\include\QtQuickControls2;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <PreprocessorDefinitions>NOMINMAX;QT_NETWORK_LIB;QT_OPENGL_LIB;QT_OPENGLWIDGETS_LIB;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+    </ClCompile>
+    <Link>
+      <SubSystem>Console</SubSystem>
+      <GenerateDebugInformation>true</GenerateDebugInformation>
+      <AdditionalDependencies>$(QtInstallDir)\lib\Qt6Networkd.lib;$(QtInstallDir)\lib\Qt6OpenGLWidgetsd.lib;$(QtInstallDir)\lib\Qt6OpenGLd.lib;$(QtInstallDir)\lib\Qt6Quickd.lib;$(QtInstallDir)\lib\Qt6Qmld.lib;$(QtInstallDir)\lib\Qt6QuickControls2d.lib;Bthprops.lib;Ole32.lib;OleAut32.lib;Propsys.lib;windowsapp.lib;shell32.lib;shlwapi.lib;uuid.lib;dwmapi.lib;%(AdditionalDependencies)</AdditionalDependencies>
+    </Link>
+    <PostBuildEvent>
+      <Command>copy /Y "$(ProjectDir)third_party\WebView2\bin\WebView2Loader.dll" "$(OutDir)WebView2Loader.dll"
+if exist "$(ProjectDir)docs\desktop" xcopy /E /I /Y "$(ProjectDir)docs\desktop" "$(OutDir)docs\desktop"
+if exist "$(QtToolsPath)\windeployqt.exe" "$(QtToolsPath)\windeployqt.exe" --qmldir "$(ProjectDir)src\finder" --no-translations --compiler-runtime "$(TargetPath)"</Command>
+    </PostBuildEvent>
+  </ItemDefinitionGroup>
+  <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)' == 'Release|x64'" Label="Configuration">
+    <ClCompile>
+      <MultiProcessorCompilation>true</MultiProcessorCompilation>
+      <WarningLevel>Level3</WarningLevel>
+      <SDLCheck>true</SDLCheck>
+      <ConformanceMode>true</ConformanceMode>
+      <LanguageStandard>stdcpp17</LanguageStandard>
+      <AdditionalOptions>/utf-8 %(AdditionalOptions)</AdditionalOptions>
+      <FunctionLevelLinking>true</FunctionLevelLinking>
+      <IntrinsicFunctions>true</IntrinsicFunctions>
+      <DebugInformationFormat>ProgramDatabase</DebugInformationFormat>
+      <AdditionalIncludeDirectories>$(ProjectDir)src;$(ProjectDir)third_party\WebView2\include;$(QtInstallDir)\include\QtNetwork;$(QtInstallDir)\include\QtOpenGLWidgets;$(QtInstallDir)\include\QtOpenGL;$(QtInstallDir)\include\QtQuick;$(QtInstallDir)\include\QtQml;$(QtInstallDir)\include\QtQmlIntegration;$(QtInstallDir)\include\QtQuickControls2;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <PreprocessorDefinitions>NOMINMAX;QT_NETWORK_LIB;QT_OPENGL_LIB;QT_OPENGLWIDGETS_LIB;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+    </ClCompile>
+    <Link>
+      <SubSystem>Console</SubSystem>
+      <GenerateDebugInformation>true</GenerateDebugInformation>
+      <EnableCOMDATFolding>true</EnableCOMDATFolding>
+      <OptimizeReferences>true</OptimizeReferences>
+      <AdditionalDependencies>$(QtInstallDir)\lib\Qt6Network.lib;$(QtInstallDir)\lib\Qt6OpenGLWidgets.lib;$(QtInstallDir)\lib\Qt6OpenGL.lib;$(QtInstallDir)\lib\Qt6Quick.lib;$(QtInstallDir)\lib\Qt6Qml.lib;$(QtInstallDir)\lib\Qt6QuickControls2.lib;Bthprops.lib;Ole32.lib;OleAut32.lib;Propsys.lib;windowsapp.lib;shell32.lib;shlwapi.lib;uuid.lib;dwmapi.lib;%(AdditionalDependencies)</AdditionalDependencies>
+    </Link>
+    <PostBuildEvent>
+      <Command>copy /Y "$(ProjectDir)third_party\WebView2\bin\WebView2Loader.dll" "$(OutDir)WebView2Loader.dll"
+if exist "$(ProjectDir)docs\desktop" xcopy /E /I /Y "$(ProjectDir)docs\desktop" "$(OutDir)docs\desktop"
+if exist "$(QtToolsPath)\windeployqt.exe" "$(QtToolsPath)\windeployqt.exe" --qmldir "$(ProjectDir)src\finder" --no-translations --compiler-runtime "$(TargetPath)"</Command>
+    </PostBuildEvent>
+  </ItemDefinitionGroup>
+  <ItemGroup>
+    <ClCompile Include="src/widgets/customwidget.cpp" />
+    <ClCompile Include="src/widgets/desktopwidget_custom.cpp" />
+    <ClCompile Include="src/ui/htmlwidgetview.cpp" />
+    <ClCompile Include="src/ui/widgeteditordialog.cpp" />
+    <ClInclude Include="src/widgets/customwidget.h" />
+    <ClInclude Include="src/ui/htmlwidgetview.h" />
+    <ClInclude Include="src/ui/widgeteditordialog.h" />
+  </ItemGroup>
+  <ItemGroup>
+    <ClCompile Include="src/widgets/desktopwidget_interaction.cpp" />
+    <ClCompile Include="src/widgets/desktopwidget_preview.cpp" />
+    <ClCompile Include="src/widgets/desktopwidget_storage.cpp" />
+    <ClCompile Include="src/widgets/desktopwidget_placement.cpp" />
+    <ClCompile Include="src/widgets/desktopwidget_tray.cpp" />
+    <ClInclude Include="src/widgets/widgetgeometry.h" />
+    <ClCompile Include="src/widgets/widgetgeometry.cpp" />
+    <ClInclude Include="src/ui/gridplacementoverlay.h" />
+    <ClCompile Include="src/ui/gridplacementoverlay.cpp" />
+    <ClInclude Include="src/rendering/glpixeltransfer.h" />
+    <ClInclude Include="src/rendering/liquidglassstyle.h" />
+    <ClCompile Include="src/network/updatechecker.cpp" />
+    <ClCompile Include="src/ui/settingsdialog.cpp" />
+    <ClInclude Include="src/ui/settingsdialog.h" />
+    <ClCompile Include="src/network/cardrequest.cpp" />
+    <ClInclude Include="src/network/cardrequest.h" />
+    <ClCompile Include="src/widgets/data/dictionarydata.cpp" />
+    <ClCompile Include="src/widgets/data/weatherdata.cpp" />
+    <ClCompile Include="src/ui/weathercitydialog.cpp" />
+    <ClInclude Include="src/ui/weathercitydialog.h" />
+    <ClCompile Include="src/platform/powerdevices.cpp" />
+    <ClInclude Include="src/platform/powerdevices.h" />
+    <ClCompile Include="src/widgets/desktopwidget_power.cpp" />
+    <ClCompile Include="src/app/fontsettings.cpp" />
+    <ClCompile Include="src/app/appsettings.cpp" />
+    <ClInclude Include="src/app/fontsettings.h" />
+    <ClCompile Include="src/widgets/cards/dictionarycard.cpp" />
+    <ClCompile Include="src/widgets/cards/clockcard.cpp" />
+    <ClCompile Include="src/widgets/cards/weathercard.cpp" />
+    <ClCompile Include="src/widgets/cards/batterycard.cpp" />
+    <ClCompile Include="src/ui/scaleselector.cpp" />
+    <ClCompile Include="src/media/systemmediasession.cpp" />
+    <ClCompile Include="src/widgets/musiccard.cpp" />
+    <ClCompile Include="src/widgets/countdowncard.cpp" />
+    <ClCompile Include="src/widgets/countdowneditor.cpp" />
+    <ClCompile Include="src/rendering/cleartypetext.cpp" />
+    <ClCompile Include="src/rendering/textpaintdevice.cpp" />
+    <ClCompile Include="src/widgets/desktopwidget_paint.cpp" />
+    <ClCompile Include="src/widgets/desktopwidget_settings.cpp" />
+    <ClCompile Include="tests/desktopcompositionprobe.cpp" />
+    <ClInclude Include="tests/desktopcompositionprobe.h" />
+    <ClInclude Include="tests/desktopnativefixture.h" />
+    <QtMoc Include="tests/widget_regression.cpp"><QtMocFileName>widget_regression.moc</QtMocFileName><DynamicSource>input</DynamicSource></QtMoc>
+    <ClCompile Include="src/ui/firstrunwizard.cpp" />
+    <ClCompile Include="src/widgets/desktopwidget.cpp" />
+    <ClCompile Include="src/ui/widgetlibrarydialog.cpp" />
+    <ClCompile Include="src/ui/liquidglassmenu.cpp" />
+    <ClCompile Include="src/ui/macdialog.cpp" />
+    <ClCompile Include="src/ui/macfiledialog.cpp" />
+    <ClCompile Include="src/ui/maccolordialog.cpp" />
+    <ClCompile Include="src/ui/windowtransitions.cpp" />
+    <ClCompile Include="src/rendering/liquidglasswidget.cpp" />
+    <ClCompile Include="src/rendering/nativewindows.cpp" />
+    <ClCompile Include="src/rendering/renderdiagnostics.cpp" />
+    <ClCompile Include="src/rendering/desktopcapture.cpp" />
+    <ClCompile Include="src\rendering\qtglassflowscene.cpp" />
+  </ItemGroup>
+  <ItemGroup>
+    <ClInclude Include="src/ui/scaleselector.h" />
+    <ClInclude Include="src/widgets/musiccard.h" />
+    <ClInclude Include="src/widgets/countdowncard.h" />
+    <ClInclude Include="src/rendering/cleartypetext.h" />
+    <ClInclude Include="src/rendering/textpaintdevice.h" />
+    <ClInclude Include="src/ui/textcontrols.h" />
+    <ClInclude Include="src/rendering/graphicsquality.h" />
+    <ClInclude Include="src/widgets/cardmetrics.h" />
+    <ClInclude Include="src/widgets/weatherformat.h" />
+    <ClInclude Include="src/config.h" />
+    <ClInclude Include="src/app/appsettings.h" />
+    <ClInclude Include="src/widgets/desktopwidget.h" />
+    <ClInclude Include="src/ui/firstrunwizard.h" />
+    <ClInclude Include="src/ui/liquidglassmenu.h" />
+    <ClInclude Include="src/ui/macdialog.h" />
+    <ClInclude Include="src/ui/titlebaractions.h" />
+    <ClInclude Include="src/ui/macfiledialog.h" />
+    <ClInclude Include="src/ui/maccolordialog.h" />
+    <ClInclude Include="src/ui/windowtransitions.h" />
+    <ClInclude Include="src/rendering/liquidglasswidget.h" />
+    <ClInclude Include="src/rendering/nativewindows.h" />
+    <ClInclude Include="src/rendering/renderdiagnostics.h" />
+    <ClInclude Include="src/rendering/desktopcapture.h" />
+    <ClInclude Include="src/rendering/responsivelayout.h" />
+  </ItemGroup>
+  <ItemGroup>
+    <QtRcc Include="src\rendering\shaders.qrc" />
+    <QtRcc Include="resources.qrc" />
+  </ItemGroup>
+  <ItemGroup>
+    <QtMoc Include="src\rendering\qtglassflowscene.h" />
+    <QtMoc Include="src/network/updatechecker.h" />
+    <QtMoc Include="src/media/systemmediasession.h" />
+    <QtMoc Include="src/ui/widgetlibrarydialog.h" />
+  </ItemGroup>
+  <ItemGroup>
+    <None Include="README.md" />
+    <None Include="assets/fonts/pingfang0.ttf" />
+    <None Include="src\rendering\shaders\scene_vertex.glsl" />
+    <None Include="src\rendering\shaders\scene_fragment.glsl" />
+    <None Include="src\rendering\shaders\blur_vertex.glsl" />
+    <None Include="src\rendering\shaders\blur_fragment.glsl" />
+  </ItemGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
+  <ImportGroup Condition="Exists('$(QtMsBuild)\qt.targets')">
+    <Import Project="$(QtMsBuild)\qt.targets" />
+  </ImportGroup>
+  <ImportGroup Label="ExtensionTargets">
+  </ImportGroup>
+  <ItemGroup>
+    <ClCompile Include="src/shell/applicationcatalog.cpp" />
+    <QtMoc Include="src/shell/applicationcatalog.h" />
+    <ClCompile Include="src/shell/desktopbranding.cpp" />
+    <ClInclude Include="src/shell/desktopbranding.h" />
+    <ClCompile Include="src/shell/shellpreferences.cpp" />
+    <QtMoc Include="src/shell/shellpreferences.h" />
+    <ClCompile Include="src/shell/systemcontrols.cpp" />
+    <QtMoc Include="src/shell/systemcontrols.h" />
+    <ClCompile Include="src/shell/windowmodel.cpp" />
+    <QtMoc Include="src/shell/windowmodel.h" />
+  </ItemGroup>
+  <ItemGroup>
+    <ClCompile Include="src/shell/controlcenter.cpp" />
+    <ClInclude Include="src/shell/controlcenter.h" />
+    <ClCompile Include="src/shell/dockfolderstack.cpp" />
+    <ClInclude Include="src/shell/dockfolderstack.h" />
+    <ClCompile Include="src/shell/shellfileoperations.cpp" />
+    <ClInclude Include="src/shell/shellfileoperations.h" />
+    <ClCompile Include="src/shell/dockwindow.cpp" />
+    <ClInclude Include="src/shell/dockwindow.h" />
+    <ClCompile Include="src/shell/menubarwindow.cpp" />
+    <ClCompile Include="src/shell/notificationarea.cpp" />
+    <ClInclude Include="src/shell/notificationarea.h" />
+    <QtMoc Include="src/shell/menubarwindow.h" />
+    <ClCompile Include="src/shell/searchpanel.cpp" />
+    <ClInclude Include="src/shell/searchpanel.h" />
+    <ClCompile Include="src/shell/shellsurface.cpp" />
+    <ClInclude Include="src/shell/shellsurface.h" />
+    <ClInclude Include="src/shell/shellappearance.h" />
+    <ClInclude Include="src/shell/shellmotion.h" />
+  </ItemGroup>
+  <ItemGroup>
+    <ClCompile Include="src/shell/desktopcontroller.cpp" />
+    <QtMoc Include="src/shell/desktopcontroller.h" />
+    <ClCompile Include="src/shell/desktopinput.cpp" />
+    <ClInclude Include="src/shell/desktopinput.h" />
+    <ClCompile Include="src/shell/notificationpanel.cpp" />
+    <ClInclude Include="src/shell/notificationpanel.h" />
+    <ClCompile Include="src/shell/notificationstore.cpp" />
+    <QtMoc Include="src/shell/notificationstore.h" />
+    <ClCompile Include="src/shell/shellsettings.cpp" />
+    <ClInclude Include="src/shell/shellsettings.h" />
+    <ClCompile Include="src/shell/windowoverview.cpp" />
+    <ClInclude Include="src/shell/windowoverview.h" />
+  </ItemGroup>
+  <ItemGroup>
+    <ClCompile Include="src/shell/shellicons.cpp" />
+    <ClInclude Include="src/shell/shellicons.h" />
+  </ItemGroup>
+  <ItemGroup>
+    <ClCompile Include="src/shell/scrollpolicy.cpp" />
+    <ClInclude Include="src/shell/scrollpolicy.h" />
+  </ItemGroup>
+  <ItemGroup>
+    <ClCompile Include="src\shell\windowmotion.cpp" />
+    <ClInclude Include="src\shell\windowmotion.h" />
+  </ItemGroup>
+  <ItemGroup>
+    <ResourceCompile Include="src\shell\desktop.rc" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ClCompile Include="src/finder/FileFilterModel.cpp" />
+    <ClCompile Include="src/finder/FileIconProvider.cpp" />
+    <ClCompile Include="src/finder/FileLocations.cpp" />
+    <ClCompile Include="src/finder/FinderHost.cpp" />
+    <ClCompile Include="src/finder/FinderDocumentPreview.cpp" />
+    <ClCompile Include="src/finder/FinderActivation.cpp" />
+    <ClInclude Include="src/finder/FinderActivation.h" />
+    <ClCompile Include="src/finder/NativeShell.cpp" />
+    <ClCompile Include="src/finder/WidgetGlass.cpp" />
+    <ClCompile Include="src/finder/WindowManager.cpp" />
+    <ClCompile Include="src/finder/WindowsIntegration.cpp" />
+    <QtMoc Include="src/finder/FileFilterModel.h" />
+    <ClInclude Include="src/finder/FileIconProvider.h" />
+    <QtMoc Include="src/finder/FileLocations.h" />
+    <QtMoc Include="src/finder/FinderHost.h" />
+    <QtMoc Include="src/finder/NativeShell.h" />
+    <ClInclude Include="src/finder/WidgetGlass.h" />
+    <QtMoc Include="src/finder/WindowManager.h" />
+    <QtMoc Include="src/finder/WindowsIntegration.h" />
+    <QtRcc Include="src/finder/finder.qrc" />
+  </ItemGroup>
+  <Import Project="src\shell\dockminimizehook.targets" />
+</Project>
+
+
+
+

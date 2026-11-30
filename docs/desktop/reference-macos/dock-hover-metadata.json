@@ -1,0 +1,16 @@
+{
+  "region": [
+    0,
+    852,
+    1710,
+    260
+  ],
+  "enteredAfterLaunchSeconds": 0.4598507918417454,
+  "leftAfterLaunchSeconds": 1.311265124939382,
+  "note": "Input timestamps are relative to recorder process launch, not synchronized video PTS; no click or preference change. The exported exit-wave PNG is post-exit, not settled hover.",
+  "files": {
+    "dock-hover.mp4": 179239,
+    "dock-hover-timeline.png": 637828,
+    "dock-hover-exit-wave.png": 166285
+  }
+}

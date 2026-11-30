@@ -31,10 +31,13 @@ inline qreal em(const QWidget* window)
 }
 inline int px(const QWidget* window, const char* name)
 {
-    return qRound(em(window) * number(window, name));
+    const qreal sidebar = qstrcmp(name,"navigationIcon")==0 && qApp->property("desktopSidebarScale").isValid() ? qApp->property("desktopSidebarScale").toReal() : 1.;
+    return qRound(em(window) * number(window, name) * sidebar);
 }
 inline QColor color(const QWidget* window, const char* name)
 {
+    const QColor userAccent=qApp->property("desktopAccent").value<QColor>();
+    if(userAccent.isValid() && (qstrcmp(name,"accent")==0 || qstrcmp(name,"accentHover")==0)) return qstrcmp(name,"accentHover")==0 ? userAccent.lighter(115) : userAccent;
     const auto palette = window->property(window->property("settingsDark").toBool()
         ? "settingsDarkColors" : "settingsLightColors").toHash();
     return palette.value(QString::fromLatin1(name)).value<QColor>();

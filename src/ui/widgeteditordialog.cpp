@@ -10,9 +10,9 @@
 #include <QApplication>
 #include <QCheckBox>
 #include <QCloseEvent>
-#include <QColorDialog>
+#include "ui/maccolordialog.h"
 #include <QComboBox>
-#include <QFileDialog>
+#include "ui/macfiledialog.h"
 #include <QFormLayout>
 #include <QHBoxLayout>
 #include <QJsonDocument>
@@ -20,8 +20,7 @@
 #include <QLabel>
 #include <QLineEdit>
 #include <QListWidget>
-#include <QMenu>
-#include <QMessageBox>
+#include "ui/liquidglassmenu.h"
 #include <QPlainTextEdit>
 #include <QPushButton>
 #include <QRegularExpression>
@@ -57,35 +56,21 @@ QByteArray snapshot(const CustomWidgets::Definition& definition) {
 }
 }
 
-WidgetEditorDialog::WidgetEditorDialog(QWidget* parent) : QDialog(parent) {
+WidgetEditorDialog::WidgetEditorDialog(QWidget* parent) : MacDialog(parent, Qt::Window) {
     setObjectName("widgetEditor");
     setWindowTitle(QStringLiteral("小组件工作室"));
-    setWindowFlags(Qt::Window | Qt::WindowCloseButtonHint | Qt::WindowMinMaxButtonsHint);
+    setResizable(true);
     setAttribute(Qt::WA_DeleteOnClose);
     setMinimumSize(720, 540);
     const QRect area = QApplication::primaryScreen()->availableGeometry();
     resize(qMin(1080, area.width() - 48), qMin(780, area.height() - 48));
-    setStyleSheet(QStringLiteral(
-        "QDialog#widgetEditor{background:#101827;color:#eaf0fb}"
-        "QLabel,QCheckBox{color:#dce6f8}"
-        "QLineEdit,QPlainTextEdit,QListWidget,QComboBox,QSpinBox{background:#1b273c;color:#eaf0fb;border:1px solid #374861;border-radius:6px;padding:5px;selection-background-color:#3b64a4}"
-        "QListWidget::item{padding:6px}QListWidget::item:selected{background:#345b99;border-radius:5px}"
-        "QPushButton,QToolButton{background:#253753;color:#eff5ff;border:1px solid #3a5276;border-radius:7px;padding:7px 10px}"
-        "QPushButton:hover,QToolButton:hover{background:#34517b}"
-        "QPushButton#addCustomWidgetDesktop{background:#78aaff;color:#10203a;border:0;font-weight:bold}"
-        "QPushButton:disabled{color:#6d809c}QScrollArea{border:0;background:transparent}"
-        "QTabWidget::pane{border:1px solid #31415b}QTabBar::tab{background:#1b273c;color:#dce6f8;padding:7px 12px}"
-        "QTabBar::tab:selected{background:#34517b}QSplitter::handle{background:#101827;width:8px}"
-        "QMenu{background:#1b273c;color:#eaf0fb;border:1px solid #374861;padding:5px}"
-        "QMenu::item{padding:7px 20px}QMenu::item:selected{background:#34517b}"
-        "QMenu::item:disabled{color:#6d809c}"));
-    auto* root = new QVBoxLayout(this);
+    auto* root = new QVBoxLayout(body());
     root->setContentsMargins(16, 14, 16, 14);
     root->setSpacing(10);
 
     auto* library = new QHBoxLayout;
     library->addWidget(new AppText::Label(QStringLiteral("我的组件")));
-    m_catalog = new QComboBox;
+    m_catalog = new MacComboBox;
     m_catalog->setObjectName("customCatalog");
     m_catalog->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
     m_catalog->setMinimumContentsLength(12);
@@ -94,7 +79,7 @@ WidgetEditorDialog::WidgetEditorDialog(QWidget* parent) : QDialog(parent) {
     create->setText(QStringLiteral("新建"));
     create->setPopupMode(QToolButton::InstantPopup);
     create->setCursor(Qt::PointingHandCursor);
-    auto* templates = new QMenu(create);
+    auto* templates = new LiquidGlassMenu(font(), create);
     const QStringList templateNames{QStringLiteral("便签"), QStringLiteral("时钟与日期"), QStringLiteral("目标进度"), QStringLiteral("HTML 计数器")};
     for (int i = 0; i < templateNames.size(); ++i) {
         auto* action = templates->addAction(templateNames[i]);
@@ -108,7 +93,7 @@ WidgetEditorDialog::WidgetEditorDialog(QWidget* parent) : QDialog(parent) {
     more->setText(QStringLiteral("更多"));
     more->setPopupMode(QToolButton::InstantPopup);
     more->setCursor(Qt::PointingHandCursor);
-    auto* moreMenu = new QMenu(more);
+    auto* moreMenu = new LiquidGlassMenu(font(), more);
     auto* exportAction = moreMenu->addAction(QStringLiteral("导出 JSON…"));
     auto* cloneAction = moreMenu->addAction(QStringLiteral("创建副本"));
     moreMenu->addSeparator();
@@ -124,7 +109,7 @@ WidgetEditorDialog::WidgetEditorDialog(QWidget* parent) : QDialog(parent) {
     scroll->setWidgetResizable(true);
     scroll->setMinimumWidth(350);
     auto* edit = new QWidget;
-    edit->setStyleSheet("background:#101827");
+    edit->setStyleSheet("background:transparent");
     auto* editLayout = new QVBoxLayout(edit);
     editLayout->setContentsMargins(0, 0, 8, 0);
     editLayout->setSpacing(10);
@@ -142,10 +127,10 @@ WidgetEditorDialog::WidgetEditorDialog(QWidget* parent) : QDialog(parent) {
     m_name->setMaxLength(80);
     m_name->setObjectName("customName");
     m_name->setPlaceholderText(QStringLiteral("组件名称"));
-    m_mode = new QComboBox;
+    m_mode = new MacComboBox;
     m_mode->addItems({QStringLiteral("低代码"), QStringLiteral("HTML")});
     m_mode->setObjectName("customMode");
-    m_size = new QComboBox;
+    m_size = new MacComboBox;
     m_size->addItems({QStringLiteral("小 · 1×1"), QStringLiteral("中 · 2×1"), QStringLiteral("大 · 2×2")});
     m_size->setObjectName("customSize");
     basicField(QStringLiteral("名称"), m_name, 1);
@@ -168,7 +153,7 @@ WidgetEditorDialog::WidgetEditorDialog(QWidget* parent) : QDialog(parent) {
     m_blocks->setToolTip(QStringLiteral("选择内容块编辑，拖动可调整顺序"));
     visualLayout->addWidget(m_blocks);
     auto* addRow = new QHBoxLayout;
-    m_blockType = new QComboBox;
+    m_blockType = new MacComboBox;
     const QStringList types{"text", "metric", "clock", "date", "progress", "divider"};
     const QStringList names{QStringLiteral("文本"), QStringLiteral("大数字"), QStringLiteral("时钟"), QStringLiteral("日期"), QStringLiteral("进度条"), QStringLiteral("分隔线")};
     for (int i = 0; i < types.size(); ++i) m_blockType->addItem(names[i], types[i]);
@@ -184,7 +169,7 @@ WidgetEditorDialog::WidgetEditorDialog(QWidget* parent) : QDialog(parent) {
     visualLayout->addLayout(order);
     m_blockHint = new AppText::Label;
     m_blockHint->setWordWrap(true);
-    m_blockHint->setStyleSheet("color:#91a5c4");
+    m_blockHint->setProperty("secondary", true);
     visualLayout->addWidget(m_blockHint);
     m_blockForm = new QFormLayout;
     m_blockForm->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
@@ -195,7 +180,7 @@ WidgetEditorDialog::WidgetEditorDialog(QWidget* parent) : QDialog(parent) {
     m_fontSize = new AppText::SpinBox;
     m_fontSize->setRange(10, 96);
     m_fontSize->setSuffix(" px");
-    m_align = new QComboBox;
+    m_align = new MacComboBox;
     m_align->addItems({QStringLiteral("左对齐"), QStringLiteral("居中"), QStringLiteral("右对齐")});
     m_bold = new QCheckBox(QStringLiteral("加粗"));
     m_progress = new AppText::SpinBox;
@@ -227,8 +212,8 @@ WidgetEditorDialog::WidgetEditorDialog(QWidget* parent) : QDialog(parent) {
         layout->addWidget(field, 1);
         auto* choose = button(QStringLiteral("选色"), layout);
         connect(choose, &QPushButton::clicked, this, [this, field]() {
-            const auto selected = QColorDialog::getColor(QColor(field->text()), this, QStringLiteral("选择颜色"));
-            if (selected.isValid()) field->setText(selected.name());
+            const auto selected = MacColorDialog::getColor(QColor(field->text()), this, QStringLiteral("选择颜色"));
+            if (selected.isValid()) field->setText(selected.name(selected.alpha() < 255 ? QColor::HexArgb : QColor::HexRgb));
         });
         connect(field, &QLineEdit::textChanged, this, [this]() { changed(); });
         style->addRow(label, row);
@@ -256,7 +241,7 @@ WidgetEditorDialog::WidgetEditorDialog(QWidget* parent) : QDialog(parent) {
     codeLayout->setSpacing(8);
     auto* help = new AppText::Label(QStringLiteral("粘贴 HTML 内容，可在 CSS 和 JavaScript 标签中补充样式与交互。"));
     help->setWordWrap(true);
-    help->setStyleSheet("color:#91a5c4");
+    help->setProperty("secondary", true);
     codeLayout->addWidget(help);
     auto* tabs = new QTabWidget;
     codeLayout->addWidget(tabs, 1);
@@ -296,7 +281,7 @@ WidgetEditorDialog::WidgetEditorDialog(QWidget* parent) : QDialog(parent) {
     previewLayout->addLayout(previewHeader);
     m_previewSize = new AppText::Label;
     m_previewSize->setWordWrap(true);
-    m_previewSize->setStyleSheet("color:#91a5c4");
+    m_previewSize->setProperty("secondary", true);
     previewLayout->addWidget(m_previewSize);
     m_previewArea = new QScrollArea;
     m_previewArea->setWidgetResizable(true);
@@ -304,7 +289,7 @@ WidgetEditorDialog::WidgetEditorDialog(QWidget* parent) : QDialog(parent) {
     m_previewArea->setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
     m_previewArea->viewport()->installEventFilter(this);
     auto* previewHost = new QWidget;
-    previewHost->setStyleSheet("background:#202e45;border-radius:12px");
+    previewHost->setObjectName(QStringLiteral("macPreviewHost"));
     auto* hostLayout = new QVBoxLayout(previewHost);
     hostLayout->setContentsMargins(12, 12, 12, 12);
     hostLayout->setAlignment(Qt::AlignCenter);
@@ -321,7 +306,7 @@ WidgetEditorDialog::WidgetEditorDialog(QWidget* parent) : QDialog(parent) {
     m_status = new AppText::Label;
     m_status->setWordWrap(true);
     m_status->setObjectName("customStatus");
-    m_status->setStyleSheet("color:#a8b9d3");
+    m_status->setProperty("secondary", true);
     root->addWidget(m_status);
     auto* footer = new QHBoxLayout;
     footer->setSpacing(6);
@@ -680,13 +665,12 @@ bool WidgetEditorDialog::saveDraft() {
 
 bool WidgetEditorDialog::confirmDiscard() {
     if (!dirty()) return true;
-    QMessageBox box(QMessageBox::Question, QStringLiteral("保存修改"), QStringLiteral("当前组件有未保存的修改。"), QMessageBox::NoButton, this);
-    auto* save = box.addButton(QStringLiteral("保存"), QMessageBox::AcceptRole);
-    auto* discard = box.addButton(QStringLiteral("放弃修改"), QMessageBox::DestructiveRole);
-    box.addButton(QStringLiteral("取消"), QMessageBox::RejectRole);
-    box.exec();
-    if (box.clickedButton() == save) return saveDraft();
-    return box.clickedButton() == discard;
+    MacMessageDialog box(this, QStringLiteral("保存修改"),
+        QStringLiteral("当前组件有未保存的修改。"), QStringLiteral("保存"), false,
+        QStringLiteral("放弃修改"));
+    const int result = box.exec();
+    if (result == MacMessageDialog::Accept) return saveDraft();
+    return result == MacMessageDialog::Discard;
 }
 
 bool WidgetEditorDialog::selectDefinition(const CustomWidgets::Definition& definition) {
@@ -729,12 +713,12 @@ bool WidgetEditorDialog::importFromFile(const QString& path) {
 }
 
 void WidgetEditorDialog::importDraft() {
-    const QString path = QFileDialog::getOpenFileName(this, QStringLiteral("导入组件"), {}, QStringLiteral("组件文件 (*.json *.html *.htm)"));
+    const QString path = MacFileDialog::getOpenFileName(this, QStringLiteral("导入组件"), {}, QStringLiteral("组件文件 (*.json *.html *.htm)"));
     if (!path.isEmpty()) importFromFile(path);
 }
 
 void WidgetEditorDialog::exportDraft() {
-    const QString path = QFileDialog::getSaveFileName(this, QStringLiteral("导出组件"),
+    const QString path = MacFileDialog::getSaveFileName(this, QStringLiteral("导出组件"),
         m_name->text().trimmed().replace(QRegularExpression("[\\\\/:*?\"<>|]"), "_") + ".json", QStringLiteral("组件文件 (*.json)"));
     if (path.isEmpty()) return;
     QString error;
@@ -745,12 +729,9 @@ void WidgetEditorDialog::deleteDefinition() {
     bool exists = false;
     for (const auto& definition : m_definitions) if (definition.id == m_draft.id) exists = true;
     if (!exists) { m_status->setText(QStringLiteral("当前组件尚未保存到组件库。")); return; }
-    QMessageBox box(QMessageBox::Question, QStringLiteral("删除组件"),
-        QStringLiteral("从组件库删除“%1”？桌面现有实例保留，当前未保存的修改将被放弃。").arg(m_draft.name), QMessageBox::NoButton, this);
-    auto* remove = box.addButton(QStringLiteral("删除"), QMessageBox::DestructiveRole);
-    box.addButton(QStringLiteral("取消"), QMessageBox::RejectRole);
-    box.exec();
-    if (box.clickedButton() != remove) return;
+    if (!MacMessageDialog::confirm(this, QStringLiteral("删除组件"),
+        QStringLiteral("从组件库删除“%1”？桌面现有实例保留，当前未保存的修改将被放弃。").arg(m_draft.name),
+        QStringLiteral("删除"), true)) return;
     QString error;
     if (!CustomWidgets::remove(m_draft.id, &error)) { m_status->setText(error); return; }
     WidgetLibraryDialog::refreshCustomWidgets();
@@ -776,5 +757,5 @@ bool WidgetEditorDialog::eventFilter(QObject* watched, QEvent* event) {
         if (key->matches(QKeySequence::Undo)) { undoEdit(); return true; }
         if (key->matches(QKeySequence::Redo)) { redoEdit(); return true; }
     }
-    return QDialog::eventFilter(watched, event);
+    return MacDialog::eventFilter(watched, event);
 }

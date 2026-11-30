@@ -267,11 +267,11 @@ void DesktopWidget::handleWeatherReply(QNetworkReply* reply)
     update();
 }
 
-void DesktopWidget::searchWeatherCity()
+void DesktopWidget::searchWeatherCity(QWidget* parent)
 {
     const QString currentLocation = AppSettings().value(
-        QStringLiteral("weather/location"), m_weatherLocation).toString();
-    const auto selection = WeatherCityDialog::choose(this, m_weatherNetwork, currentLocation);
+        QStringLiteral("weather/location"), QStringLiteral("北京")).toString();
+    const auto selection = WeatherCityDialog::choose(parent, nullptr, currentLocation);
     if (selection.cityId.isEmpty())
         return;
     AppSettings settings;

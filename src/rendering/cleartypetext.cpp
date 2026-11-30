@@ -14,8 +14,10 @@
 #include <QRawFont>
 #include <QRegion>
 #include <QTextLayout>
+#include <QTextCharFormat>
 #include <QVector2D>
 #include <QVector4D>
+#include <QtMath>
 #include <algorithm>
 #include <cmath>
 
@@ -35,10 +37,61 @@ const QImage& metricDevice()
     return device;
 }
 
-QPainterPath textOutline(const QFont& font, const QString& text)
+// Resolve only the bundled font's three known missing IPA glyphs. Explicit
+// character formats avoid Windows' first automatic fallback scan. Other text
+// retains Qt's normal fallback policy, including unsupported writing systems.
+bool applyPhoneticFaces(QTextLayout& layout, const QFont& font, const QString& text)
+{
+#ifdef Q_OS_WIN
+    if (font.family() != AppFonts::family()) return false;
+    // Keep the fast path to a single Latin/IPA word. Mixed scripts, spacing,
+    // bidi controls and combining marks retain Qt's original itemized metrics.
+    // Tight bounds round each script item's local edges before accumulating them.
+    // Reconstructing those bounds from globally positioned runs changes fitting.
+    QRawFont primary = QRawFont::fromFont(font);
+    if (!primary.isValid()) return false;
+    for (const QChar ch : text) {
+        const auto script = ch.script();
+        if (ch.isSpace() || ch.isMark() || ch.category() == QChar::Other_Format
+            || ch.isSurrogate() || (script != QChar::Script_Latin && script != QChar::Script_Common))
+            return false;
+        const ushort value = ch.unicode();
+        if (value != 0x02cc && value != 0x02c8 && value != 0x026a
+            && !primary.supportsCharacter(ch))
+            return false;
+    }
+    QList<QTextLayout::FormatRange> formats;
+    QRawFont fallback;
+    QTextCharFormat format;
+    format.setFontFamilies({QStringLiteral("Tahoma")});
+    for (qsizetype i = 0; i < text.size(); ++i) {
+        const ushort value = text[i].unicode();
+        if (value != 0x02cc && value != 0x02c8 && value != 0x026a) continue;
+        if (primary.supportsCharacter(text[i])) continue;
+        if (!fallback.isValid()) {
+            QFont face(font);
+            face.setFamily(QStringLiteral("Tahoma"));
+            fallback = QRawFont::fromFont(face);
+        }
+        if (fallback.familyName().compare(QStringLiteral("Tahoma"), Qt::CaseInsensitive) == 0
+            && fallback.supportsCharacter(text[i]))
+            formats.append({int(i), 1, format});
+    }
+    if (!formats.isEmpty()) {
+        layout.setFormats(formats);
+        return true;
+    }
+#else
+    Q_UNUSED(layout); Q_UNUSED(font); Q_UNUSED(text);
+#endif
+    return false;
+}
+
+QPainterPath textOutline(const QFont& font, const QString& text, bool phonetic = false)
 {
     // Qt 只负责字体选择、字距与复杂文字整形；轮廓覆盖率由下方扫描器计算。
     QTextLayout layout(text, font, const_cast<QImage*>(&metricDevice()));
+    if (phonetic) applyPhoneticFaces(layout, font, text);
     layout.beginLayout();
     const QTextLine line = layout.createLine();
     layout.endLayout();
@@ -95,7 +148,8 @@ QPainterPath textOutline(const QFont& font, const QString& text)
 
 QImage rasterizeOutline(const QPainterPath& outline, const QRect& bounds, bool aliased)
 {
-    constexpr int verticalSamples = 16;
+    const int quality = AppFonts::smoothing();
+    const int verticalSamples = aliased ? 1 : quality >= 5 ? 32 : quality >= 3 ? 16 : quality == 2 ? 8 : 4;
     struct Edge { qreal x, y, endY, slope; int winding; };
     struct Crossing { qreal x; int winding; };
     QVector<Edge> edges;
@@ -144,7 +198,7 @@ QImage rasterizeOutline(const QPainterPath& outline, const QRect& bounds, bool a
                     const qreal left = qMax<qreal>(0, start);
                     const qreal right = qMin<qreal>(width, crossing.x);
                     for (int x = qFloor(left); x < qCeil(right); ++x) {
-                        // 横向精确积分像素交集，纵向八次采样，保留细笔画的面积。
+                        // 横向精确积分像素交集，纵向按质量采样，保留细笔画的面积。
                         row[x] += float(qMax<qreal>(0, qMin(right, qreal(x + 1))
                             - qMax(left, qreal(x)))) / verticalSamples;
                     }
@@ -194,7 +248,7 @@ QImage tinted(const QImage& mask, const QColor& ink)
     return pixels;
 }
 
-bool paintTransformed(QPainter& painter, const QPointF& baseline, const QString& text)
+bool paintTransformed(QPainter& painter, const QPointF& baseline, const QString& text, bool phonetic)
 {
     const QTransform transform = painter.deviceTransform();
     if (!transform.isInvertible()) return true;
@@ -203,7 +257,7 @@ bool paintTransformed(QPainter& painter, const QPointF& baseline, const QString&
     const qreal pixels = font.pixelSize() > 0 ? font.pixelSize()
         : font.pointSizeF() * painter.device()->logicalDpiY() / 72;
     font.setPointSizeF(qMax(qreal(.1), pixels) * 72 / 96);
-    const QPainterPath outline = transform.map(textOutline(font, text).translated(baseline));
+    const QPainterPath outline = transform.map(textOutline(font, text, phonetic).translated(baseline));
     QRect bounds = outline.boundingRect().toAlignedRect().adjusted(-2, -2, 2, 2);
     // Bound long editor lines and transformed glyphs to the visible device.
     bounds &= transform.mapRect(QRectF(painter.window())).toAlignedRect();
@@ -240,22 +294,48 @@ bool paintTransformed(QPainter& painter, const QPointF& baseline, const QString&
     return true;
 }
 
-bool paintRaster(QPainter& painter, const QPointF& baseline, const QString& text)
+// 保留原生像素内的位置，避免小字号在缩放时吸附到整像素而造成字距跳动。
+struct GlyphPosition {
+    static constexpr int phases = 4;
+    QPoint origin;
+    QPoint phase;
+
+    explicit GlyphPosition(const QPointF& nativeBaseline)
+    {
+        const qreal x = qRound64(nativeBaseline.x() * phases) / qreal(phases);
+        const qreal y = qRound64(nativeBaseline.y() * phases) / qreal(phases);
+        origin = QPoint(qFloor(x), qFloor(y));
+        phase = QPoint(qRound((x - origin.x()) * phases), qRound((y - origin.y()) * phases));
+    }
+
+    QString key() const
+    {
+        return QString(QChar(QLatin1Char('A').unicode() + phase.y() * phases + phase.x()));
+    }
+
+    QPointF offset() const { return QPointF(phase) / phases; }
+};
+
+QImage positionedCoverage(const QFont& font, const QString& text, const GlyphPosition& position,
+                          QPoint* offset, bool phonetic);
+
+bool paintRaster(QPainter& painter, const QPointF& baseline, const QString& text, bool phonetic)
 {
     const auto transform = painter.deviceTransform();
     if (transform.type() > QTransform::TxScale || transform.m11() <= 0
         || !qFuzzyCompare(transform.m11(), transform.m22())
         || painter.pen().brush().style() != Qt::SolidPattern)
-        return paintTransformed(painter, baseline, text);
-    QFont font = nativeFont(painter);
+        return paintTransformed(painter, baseline, text, phonetic);
+    const QFont font = nativeFont(painter);
+    const GlyphPosition position(transform.map(baseline));
     QPoint offset;
-    const QImage mask = coverage(font, text, &offset);
+    const QImage mask = positionedCoverage(font, text, position, &offset, phonetic);
     if (mask.isNull())
-        return paintTransformed(painter, baseline, text);
-    const QPointF deviceBaseline = transform.map(baseline);
-    const QPoint origin(qRound(deviceBaseline.x()) + offset.x(), qRound(deviceBaseline.y()) + offset.y());
+        return paintTransformed(painter, baseline, text, phonetic);
+    const QPoint origin = position.origin + offset;
     const QColor ink = painter.pen().color();
-    const QString key = font.key() + QChar('|') + QString::number(ink.rgba(), 16) + QChar('|') + text;
+    const QString key = (phonetic ? QStringLiteral("ipa|") : QString()) + font.key() + QString::number(AppFonts::smoothing()) + position.key() + QChar('|')
+        + QString::number(ink.rgba(), 16) + QChar('|') + text;
     static thread_local QCache<QString, QImage> colored(4 * 1024);
     QImage* image = colored.object(key);
     std::unique_ptr<QImage> oversized;
@@ -272,24 +352,21 @@ bool paintRaster(QPainter& painter, const QPointF& baseline, const QString& text
     ++s_rasterDraws;
     return true;
 }
-}
 
-void setEnabled(bool enabled) { s_enabled = enabled; }
-bool enabled() { return s_enabled; }
-
-QImage coverage(const QFont& font, const QString& text, QPoint* offset)
+QImage positionedCoverage(const QFont& font, const QString& text, const GlyphPosition& position,
+                          QPoint* offset, bool phonetic)
 {
     struct Glyph { QImage mask; QPoint offset; };
     static thread_local QCache<QString, Glyph> cache(8 * 1024);
     QFont unified(font);
     unified.setFamily(AppFonts::family());
     unified.setHintingPreference(QFont::PreferNoHinting);
-    const QString key = unified.key() + QChar('|') + text;
+    const QString key = (phonetic ? QStringLiteral("ipa|") : QString()) + unified.key() + QString::number(AppFonts::smoothing()) + position.key() + QChar('|') + text;
     if (const auto* glyph = cache.object(key)) {
         if (offset) *offset = glyph->offset;
         return glyph->mask;
     }
-    const QPainterPath outline = textOutline(unified, text);
+    const QPainterPath outline = textOutline(unified, text, phonetic).translated(position.offset());
     const QRect bounds = outline.boundingRect().toAlignedRect().adjusted(-2,-2,2,2);
     if (offset)
         *offset = bounds.topLeft();
@@ -301,15 +378,58 @@ QImage coverage(const QFont& font, const QString& text, QPoint* offset)
         cache.insert(key, new Glyph{result, bounds.topLeft()}, cost);
     return result;
 }
+}
 
-bool draw(QPainter& painter, const QPointF& baseline, const QString& text)
+void setEnabled(bool enabled) { s_enabled = enabled; }
+bool enabled() { return s_enabled; }
+
+QImage coverage(const QFont& font, const QString& text, QPoint* offset, bool phonetic)
+{
+    return positionedCoverage(font, text, GlyphPosition(QPointF()), offset, phonetic);
+}
+
+QRectF phoneticBounds(const QFont& font, const QString& text)
+{
+    static thread_local QCache<QString, QRectF> cache(128);
+    const QString key = font.key() + QChar('|') + text;
+    if (const auto* value = cache.object(key)) return *value;
+    QTextLayout layout(text, font, const_cast<QImage*>(&metricDevice()));
+    if (!applyPhoneticFaces(layout, font, text)) return QFontMetricsF(font).tightBoundingRect(text);
+    layout.beginLayout();
+    const QTextLine line = layout.createLine();
+    layout.endLayout();
+    qreal left = 0, top = 0, right = 0, bottom = 0;
+    if (line.isValid()) {
+        for (const auto& run : layout.glyphRuns()) {
+            const auto indexes = run.glyphIndexes();
+            const auto positions = run.positions();
+            const auto advances = run.rawFont().advancesForGlyphIndexes(indexes);
+            for (qsizetype i = 0; i < indexes.size(); ++i) {
+                if (advances[i].x() == 0) continue;
+                const QRectF glyph = run.rawFont().boundingRect(indexes[i]);
+                const QPointF origin = positions[i] - QPointF(0, line.ascent());
+                left = qMin(left, origin.x() + glyph.x());
+                top = qMin(top, origin.y() + glyph.y());
+                // Match Qt's tight metric edge rounding; coverage itself remains fractional.
+                right = qMax(right, qCeil(origin.x() + glyph.x()) + glyph.width());
+                bottom = qMax(bottom, qCeil(origin.y() + glyph.y()) + glyph.height());
+            }
+        }
+    }
+    const QRectF bounds(left, top, right-left, bottom-top);
+    const int cost = qMax(1, int((sizeof(QRectF) + key.size()*sizeof(QChar) + 1023)/1024));
+    if (cost <= cache.maxCost()) cache.insert(key, new QRectF(bounds), cost);
+    return bounds;
+}
+
+bool draw(QPainter& painter, const QPointF& baseline, const QString& text, bool phonetic)
 {
     if (text.isEmpty() || painter.pen().style() == Qt::NoPen) return true;
     if (auto* device = AppText::PaintDevice::forPainter(painter))
-        return device->drawText(painter, baseline, text);
-    if (enabled() && s_activeRenderer && s_activeRenderer->paint(painter, baseline, text))
+        return device->drawText(painter, baseline, text, phonetic);
+    if (enabled() && s_activeRenderer && s_activeRenderer->paint(painter, baseline, text, phonetic))
         return true;
-    return paintRaster(painter, baseline, text);
+    return paintRaster(painter, baseline, text, phonetic);
 }
 
 quint64 rasterDrawCount() { return s_rasterDraws; }
@@ -355,7 +475,7 @@ void Renderer::clear()
     m_shader.reset();
 }
 
-bool Renderer::paint(QPainter& painter, const QPointF& baseline, const QString& text)
+bool Renderer::paint(QPainter& painter, const QPointF& baseline, const QString& text, bool phonetic)
 {
     if (painter.device() != m_device || !QOpenGLContext::currentContext()
         || painter.pen().brush().style() != Qt::SolidPattern
@@ -366,14 +486,14 @@ bool Renderer::paint(QPainter& painter, const QPointF& baseline, const QString& 
     if (transform.type() > QTransform::TxScale || transform.m11() <= 0
         || !qFuzzyCompare(transform.m11(), transform.m22()))
         return false;
-    const QFont font = painter.font();
     const QFont rasterFont = nativeFont(painter);
-    const QString key = rasterFont.key() + QChar('|') + text;
+    const GlyphPosition position(transform.map(baseline));
+    const QString key = (phonetic ? QStringLiteral("ipa|") : QString()) + rasterFont.key() + QString::number(AppFonts::smoothing()) + position.key() + QChar('|') + text;
     Mask* mask = m_masks.object(key);
     auto* gl = QOpenGLContext::currentContext()->extraFunctions();
     if (!mask) {
         auto created = std::make_unique<Mask>();
-        created->pixels = coverage(rasterFont, text, &created->offset);
+        created->pixels = positionedCoverage(rasterFont, text, position, &created->offset, phonetic);
         if (created->pixels.isNull())
             return false;
         created->size = created->pixels.size();
@@ -388,9 +508,7 @@ bool Renderer::paint(QPainter& painter, const QPointF& baseline, const QString& 
         mask = created.release();
         m_masks.insert(key, mask, cost);
     }
-    const QPointF deviceBaseline = transform.map(baseline);
-    const QPoint origin(qRound(deviceBaseline.x()) + mask->offset.x(),
-                        qRound(deviceBaseline.y()) + mask->offset.y());
+    const QPoint origin = position.origin + mask->offset;
     const QRect destination(origin, mask->size);
     QRect clip(QPoint(), m_nativeSize);
     if (painter.hasClipping())
@@ -427,8 +545,8 @@ bool Renderer::paint(QPainter& painter, const QPointF& baseline, const QString& 
             }
         )";
         m_shader->bindAttributeLocation("position", 0);
-        if (!m_shader->addShaderFromSourceCode(QOpenGLShader::Vertex, vertex)
-            || !m_shader->addShaderFromSourceCode(QOpenGLShader::Fragment, fragment)
+        if (!m_shader->addCacheableShaderFromSourceCode(QOpenGLShader::Vertex, vertex)
+            || !m_shader->addCacheableShaderFromSourceCode(QOpenGLShader::Fragment, fragment)
             || !m_shader->link()) {
             RenderDiagnostics::write("text.grayscale.failed", m_shader->log(), 10000);
             m_shader.reset();

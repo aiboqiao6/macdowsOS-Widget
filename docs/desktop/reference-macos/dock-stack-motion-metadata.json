@@ -1,0 +1,74 @@
+{
+  "region": [
+    650,
+    0,
+    1060,
+    1112
+  ],
+  "fps": 60,
+  "durationSeconds": 7,
+  "inputEvents": [
+    {
+      "action": "grid open",
+      "secondsAfterEncoderProgress": 0.2526328330859542
+    },
+    {
+      "action": "grid close Escape",
+      "secondsAfterEncoderProgress": 1.2090480830520391
+    },
+    {
+      "action": "choose fan",
+      "secondsAfterEncoderProgress": 2.037669291952625
+    },
+    {
+      "action": "fan open",
+      "secondsAfterEncoderProgress": 2.44969050004147
+    },
+    {
+      "action": "fan close Escape",
+      "secondsAfterEncoderProgress": 3.4178889580070972
+    },
+    {
+      "action": "restore grid",
+      "secondsAfterEncoderProgress": 4.133540082955733
+    }
+  ],
+  "before": {
+    "pointer": [
+      893.328125,
+      375.1484375
+    ],
+    "front": "com.apple.finder",
+    "tiles": [
+      {
+        "label": "下载",
+        "showAs": 2,
+        "displayAs": 0,
+        "arrangement": 2
+      },
+      {
+        "label": "应用程序",
+        "showAs": 0,
+        "displayAs": 1,
+        "arrangement": 1
+      }
+    ]
+  },
+  "afterTiles": [
+    {
+      "label": "下载",
+      "showAs": 2,
+      "displayAs": 0,
+      "arrangement": 2
+    },
+    {
+      "label": "应用程序",
+      "showAs": 0,
+      "displayAs": 1,
+      "arrangement": 1
+    }
+  ],
+  "encoderExit": 0,
+  "bytes": 1661382,
+  "note": "Input timestamps relative to first positive encoder progress, not video PTS; temporary fan choice followed by grid restoration."
+}

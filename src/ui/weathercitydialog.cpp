@@ -1,7 +1,7 @@
 #include "ui/textcontrols.h"
 #include "ui/weathercitydialog.h"
 #include "network/cardrequest.h"
-#include <QDialog>
+#include "ui/macdialog.h"
 #include <QDialogButtonBox>
 #include <QLabel>
 #include <QLineEdit>
@@ -23,11 +23,13 @@
 WeatherCityDialog::Selection WeatherCityDialog::choose(QWidget* parent, QNetworkAccessManager* network,
                                                        const QString& currentLocation)
 {
-    QDialog dialog(parent);
+    MacDialog dialog(parent);
+    dialog.setObjectName(QStringLiteral("weatherCityDialog"));
+    dialog.setResizable(true);
     dialog.setWindowTitle(QStringLiteral("搜索城市或区县"));
     dialog.setModal(true);
     dialog.resize(520, 440);
-    auto* layout = new QVBoxLayout(&dialog);
+    auto* layout = new QVBoxLayout(dialog.body());
     layout->setContentsMargins(20, 18, 20, 18);
     layout->setSpacing(10);
     auto* title = new AppText::Label(QStringLiteral("搜索城市、区或县"), &dialog);
@@ -36,7 +38,7 @@ WeatherCityDialog::Selection WeatherCityDialog::choose(QWidget* parent, QNetwork
     auto* hint = new AppText::Label(QStringLiteral("输入简体中文名称，可精确选择区县；例如“海淀”“天心”“浦东新区”。"),
                             &dialog);
     hint->setWordWrap(true);
-    hint->setStyleSheet(QStringLiteral("color:#9da8bd;"));
+    hint->setProperty("secondary", true);
     layout->addWidget(hint);
     auto* searchRow = new QWidget(&dialog);
     auto* searchLayout = new QHBoxLayout(searchRow);
@@ -50,7 +52,7 @@ WeatherCityDialog::Selection WeatherCityDialog::choose(QWidget* parent, QNetwork
     searchLayout->addWidget(searchButton);
     layout->addWidget(searchRow);
     auto* resultLabel = new AppText::Label(QStringLiteral("输入名称后点击搜索"), &dialog);
-    resultLabel->setStyleSheet(QStringLiteral("color:#aeb9cb;"));
+    resultLabel->setProperty("secondary", true);
     layout->addWidget(resultLabel);
     auto* results = new QListWidget(&dialog);
     results->setAlternatingRowColors(false);

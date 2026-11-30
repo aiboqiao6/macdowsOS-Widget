@@ -21,7 +21,7 @@ public:
     }
     bool end() override { m_painter.restore(); return true; }
     Type type() const override { return User; }
-    bool drawCustomText(QPainter& source, const QPointF& baseline, const QString& text)
+    bool drawCustomText(QPainter& source, const QPointF& baseline, const QString& text, bool phonetic = false)
     {
         // A QPainter save() can leave engine.state pointing at an earlier state
         // until the next native operation. Read the current public painter state
@@ -41,7 +41,7 @@ public:
             m_painter.setWorldTransform(current);
         }
         if (source.hasClipping()) m_painter.setClipPath(source.clipPath(), Qt::IntersectClip);
-        const bool result = ClearTypeText::draw(m_painter, baseline, text);
+        const bool result = ClearTypeText::draw(m_painter, baseline, text, phonetic);
         m_painter.restore();
         return result;
     }
@@ -134,9 +134,9 @@ PaintDevice* PaintDevice::forPainter(const QPainter& painter)
     return engine ? static_cast<PaintDevice*>(engine->paintDevice()) : nullptr;
 }
 
-bool PaintDevice::drawText(QPainter& source, const QPointF& baseline, const QString& text)
+bool PaintDevice::drawText(QPainter& source, const QPointF& baseline, const QString& text, bool phonetic)
 {
-    return m_engine->drawCustomText(source, baseline, text);
+    return m_engine->drawCustomText(source, baseline, text, phonetic);
 }
 
 int PaintDevice::metric(PaintDeviceMetric metric) const

@@ -1,83 +1,120 @@
 #include "widgets/desktopwidget.h"
 #include "widgets/cardink.h"
 #include "widgets/cardmetrics.h"
+#include "widgets/widgetgeometry.h"
 #include "app/fontsettings.h"
 #include "rendering/responsivelayout.h"
 #include <QPainter>
-#include <QFontMetrics>
+#include <QFontMetricsF>
+#include <QTextLayout>
+#include <QElapsedTimer>
+#include <QDebug>
 
-using namespace CardMetrics;
-using AppFonts::displayFont;
+namespace {
+void drawDefinition(QPainter& painter, const QRectF& area, const QString& text, int minimum, int step)
+{
+    if (area.isEmpty() || text.isEmpty())
+        return;
+    QFont fittedFont = painter.font();
+    QTextLayout layout(text, fittedFont, painter.device());
+    QTextOption option;
+    option.setWrapMode(QTextOption::WrapAtWordBoundaryOrAnywhere);
+    layout.setTextOption(option);
+    QVector<QTextLine> lines;
+    while (true) {
+        lines.clear();
+        layout.setFont(fittedFont);
+        layout.beginLayout();
+        qreal y = area.top();
+        while (true) {
+            QTextLine line = layout.createLine();
+            if (!line.isValid())
+                break;
+            line.setLineWidth(area.width());
+            if (y + line.height() > area.bottom())
+                break;
+            line.setPosition(QPointF(area.left(), y));
+            lines.append(line);
+            y += line.height();
+        }
+        layout.endLayout();
+        const bool complete = !lines.isEmpty()
+            && lines.last().textStart() + lines.last().textLength() >= text.size();
+        if (complete || fittedFont.pixelSize() <= minimum)
+            break;
+        fittedFont.setPixelSize(qMax(minimum, fittedFont.pixelSize() - step));
+    }
+    painter.save();
+    painter.setFont(fittedFont);
+    painter.setClipRect(area, Qt::IntersectClip);
+    for (int i = 0; i < lines.size(); ++i) {
+        const QTextLine& line = lines.at(i);
+        QString value = text.mid(line.textStart(), line.textLength()).trimmed();
+        if (i == lines.size() - 1 && line.textStart() + line.textLength() < text.size())
+            value = QFontMetricsF(painter.font()).elidedText(
+                text.mid(line.textStart()), Qt::ElideRight, area.width());
+        ResponsiveLayout::drawHighQualityText(painter,
+            line.position() + QPointF(0, line.ascent()), value);
+    }
+    painter.restore();
+}
+}
 
 void DesktopWidget::paintDictionaryCard(QPainter& painter, const QRectF& card) const
 {
+    QElapsedTimer timing;
+    if (qEnvironmentVariableIsSet("WIDGET_PROFILE_GALLERY")) timing.start();
+    const auto stage = [&](const char* name) {
+        if (timing.isValid()) qInfo() << "gallery_dictionary" << name << "elapsed_ms" << timing.nsecsElapsed()/1e6;
+    };
     painter.save();
-    const ResponsiveLayout::Metrics dictionaryMetrics(card);
-    if (m_cardVariant == 0 || m_cardVariant == 2) {
-        const QRectF content = card.adjusted(28, 26, -28, -24);
-        painter.setFont(displayFont(m_cardVariant == 0 ? 26 : 30, QFont::DemiBold));
-        painter.setPen(CardInk::chrome(QColor(247, 250, 255, 238)));
-        ResponsiveLayout::drawSingleLine(
-            painter, QRectF(content.left(), content.top(), content.width(), 42),
-            Qt::AlignLeft | Qt::AlignVCenter,
-            m_dictionaryWord.isEmpty() ? QStringLiteral("加载中…")
-                                       : m_dictionaryWord);
-        painter.setFont(displayFont(13, QFont::Normal));
-        painter.setPen(CardInk::chrome(QColor(191, 203, 224, 205)));
-        ResponsiveLayout::drawSingleLine(
-            painter, QRectF(content.left(), content.top() + 52, content.width(), 24),
-            Qt::AlignLeft | Qt::AlignVCenter,
-            m_dictionaryPhonetic.isEmpty() ? QStringLiteral("每日单词")
-                                           : m_dictionaryPhonetic);
-        painter.setFont(displayFont(11, QFont::Normal));
-        painter.setPen(CardInk::chrome(QColor(170, 184, 211, 185)));
-        ResponsiveLayout::drawSingleLine(
-            painter, QRectF(content.left(), content.bottom() - 30,
-                      content.width(), 20),
-            Qt::AlignLeft | Qt::AlignVCenter,
-            m_cardVariant == 0 ? QStringLiteral("点击刷新")
-                           : QStringLiteral("在线词典"));
-        painter.restore();
-        return;
-    }
-    const QRectF content = card.adjusted(32, 26, -30, -24);
-    painter.setFont(displayFont(34, QFont::DemiBold));
-    painter.setPen(CardInk::chrome(QColor(244, 247, 254, 232)));
-    ResponsiveLayout::drawSingleLine(
-        painter, QRectF(content.left(), content.top(), content.width(), 42),
-        Qt::AlignLeft | Qt::AlignVCenter,
+    const ResponsiveLayout::Metrics metrics(card);
+    const auto regions = WidgetGeometry::dictionaryLayout(card, m_cardVariant);
+    const auto metric = [](const char* name) {
+        return ShellAppearance::number((QByteArray("widget.dictionary.") + name).constData());
+    };
+    const auto font = [&](const char* size, const char* weight) {
+        QFont result(pingFangFontFamily());
+        result.setPixelSize(qMax(1, qRound(metrics.size(metric(size)))));
+        result.setWeight(QFont::Weight(qRound(metric(weight))));
+        applyFontSmoothing(result);
+        return result;
+    };
+    painter.setFont(font(m_cardVariant == 1 ? "wideTitleFont" : m_cardVariant == 2
+        ? "alternateTitleFont" : "compactTitleFont", "titleWeight"));
+    painter.setPen(CardInk::chrome("widget.dictionary.titleInk"));
+    ResponsiveLayout::drawSingleLine(painter, regions.title, Qt::AlignLeft | Qt::AlignVCenter,
         m_dictionaryWord.isEmpty() ? QStringLiteral("加载中…") : m_dictionaryWord);
-    painter.setFont(displayFont(18, QFont::Normal));
-    painter.setPen(CardInk::chrome(QColor(218, 226, 242, 220)));
-    const QString phonetic = m_dictionaryPhonetic.isEmpty()
-                                 ? QStringLiteral("词典数据") : m_dictionaryPhonetic;
-    ResponsiveLayout::drawSingleLine(
-        painter, QRectF(content.left(), content.top() + 46, content.width(), 28),
-        Qt::AlignLeft | Qt::AlignVCenter, phonetic);
-    painter.setFont(displayFont(16, QFont::Normal));
-    ResponsiveLayout::drawSingleLine(
-        painter, QRectF(content.left(), content.top() + 82, content.width(), 28),
-        Qt::AlignLeft | Qt::AlignVCenter,
-        m_dictionaryPartOfSpeech.isEmpty() ? QStringLiteral("在线词典")
-                                           : m_dictionaryPartOfSpeech);
-    ResponsiveLayout::drawSingleLine(
-        painter, QRectF(content.left(), content.top() + 118, content.width(), 42),
-        Qt::AlignLeft | Qt::AlignVCenter,
-        QFontMetrics(painter.font()).elidedText(m_dictionaryDefinition,
-                                          Qt::ElideRight, int(content.width())));
-    painter.setPen(Qt::NoPen);
-    painter.setBrush(CardInk::chrome(QColor(198, 210, 238, 105)));
-    const qreal barWidth = qMin<qreal>(content.width() - 110, 560.0);
-    for (int i = 0; i < 20; ++i)
-        painter.drawRoundedRect(QRectF(content.left() + i * (barWidth / 20.0),
-                                 content.top() + 164, barWidth / 20.0 - 4, 20), 4, 4);
-    painter.setPen(QPen(CardInk::chrome(QColor(215, 226, 250, 180)),
-                  dictionaryMetrics.stroke(painter, .003)));
-    painter.setBrush(Qt::NoBrush);
-    painter.drawRoundedRect(QRectF(content.left(), card.bottom() - 52, 82, 32), 6, 6);
-    painter.setFont(displayFont(14, QFont::Normal));
-    ResponsiveLayout::drawSingleLine(painter, QRectF(content.left(), card.bottom() - 52,
-                                         82, 32),
-                               Qt::AlignCenter, QStringLiteral("随机单词"));
+    stage("word");
+    painter.setFont(font("phoneticFont", "bodyWeight"));
+    painter.setPen(CardInk::chrome("widget.dictionary.phoneticInk"));
+    ResponsiveLayout::drawSingleLine(painter, regions.phonetic, Qt::AlignLeft | Qt::AlignVCenter,
+        m_dictionaryPhonetic.isEmpty() ? QStringLiteral("每日单词") : m_dictionaryPhonetic, true);
+    stage("phonetic");
+    if (!regions.partOfSpeech.isEmpty()) {
+        painter.setFont(font("partFont", "bodyWeight"));
+        ResponsiveLayout::drawSingleLine(painter, regions.partOfSpeech, Qt::AlignLeft | Qt::AlignVCenter,
+            m_dictionaryPartOfSpeech.isEmpty() ? QStringLiteral("在线词典") : m_dictionaryPartOfSpeech);
+    }
+    painter.setFont(font("definitionFont", "bodyWeight"));
+    painter.setPen(CardInk::chrome("widget.dictionary.definitionInk"));
+    drawDefinition(painter, regions.definition, m_dictionaryDefinition,
+        qMax(1, qRound(metrics.size(metric("definitionMinimumFont")))),
+        qMax(1, qRound(metric("fitStep"))));
+    stage("definition");
+    painter.setFont(font("footerFont", "footerWeight"));
+    painter.setPen(CardInk::chrome("widget.dictionary.footerInk"));
+    if (m_cardVariant == 1) {
+        painter.setPen(QPen(CardInk::chrome("widget.dictionary.buttonInk"),
+            metrics.stroke(painter, metric("buttonStroke"))));
+        painter.setBrush(Qt::NoBrush);
+        const qreal radius = metrics.size(metric("buttonRadius"));
+        painter.drawRoundedRect(regions.refresh, radius, radius);
+    }
+    ResponsiveLayout::drawSingleLine(painter, regions.refresh,
+        m_cardVariant == 1 ? Qt::AlignCenter : Qt::AlignLeft | Qt::AlignVCenter,
+        m_cardVariant == 1 ? QStringLiteral("随机单词")
+            : m_cardVariant == 0 ? QStringLiteral("点击刷新") : QStringLiteral("在线词典"));
+    stage("footer");
     painter.restore();
 }

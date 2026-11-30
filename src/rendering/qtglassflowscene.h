@@ -16,6 +16,8 @@
 #include <QString>
 #include <QElapsedTimer>
 #include <QImage>
+#include <QColor>
+#include <optional>
 #include "rendering/cleartypetext.h"
 #include "rendering/liquidglassstyle.h"
 
@@ -38,6 +40,15 @@ public:
         float noise = LiquidGlassStyle::kNoiseAmount;
     };
 
+    struct MaterialConfiguration {
+        LiquidGlassStyle::Style style;
+        float transparency;
+        MaterialParameters parameters;
+    };
+    static MaterialConfiguration savedMaterialConfiguration(bool darkMode);
+    static MaterialParameters normalizedMaterialParameters(const MaterialParameters& parameters);
+
+    enum class PointerSide { None = 0, Bottom = 1, Left = 2, Right = 3, Top = 4 };
     struct GlassObject {
         QPointF position;
         QSizeF size;
@@ -45,6 +56,9 @@ public:
         float cornerRadius;
         QPointF dragOffset;
         bool visible;
+        float rotation = 0;
+        PointerSide pointerSide = PointerSide::None;
+        float pointerOffset = 0, pointerWidth = 0, pointerDepth = 0, pointerOverlap = 0;
 
         GlassObject()
             : powerFactor(LiquidGlassStyle::kShapePower), cornerRadius(0.0f), visible(true) {}
@@ -65,6 +79,9 @@ public:
                                 const QSizeF &size);
     void setGlassObjectCornerRadius(int index, float radius);
     void setGlassObjectVisible(int index, bool visible);
+    void setGlassObjectRotation(int index, float degrees);
+    void setGlassObjectPointer(int index, PointerSide side, float offset = 0,
+                               float width = 0, float depth = 0, float overlap = 0);
     void setBackgroundImage(const QImage &image);
     // 图像已按 GL 纹理坐标翻转，避免实时裁剪再次复制。
     void setBackgroundImageFlipped(const QImage &image);
@@ -73,6 +90,10 @@ public:
     bool glassRenderingEnabled() const { return m_glassRenderingEnabled; }
     void setGlassOpacity(float opacity);
     float glassOpacity() const { return m_glassOpacity; }
+    float glassPresentationOpacity() const { return m_glassPresentationOpacity; }
+    void setGlassPresentationOpacity(float opacity);
+    void setLiquidGlassTransparency(float transparency);
+    float liquidGlassTransparency() const { return m_liquidGlassTransparency; }
     void setDarkModeEnabled(bool enabled);
     bool darkModeEnabled() const { return m_darkModeEnabled; }
     MaterialParameters materialParameters() const;
@@ -80,13 +101,17 @@ public:
     // 材质样式只切换表面光学模型；可调参数仍由 MaterialParameters 覆盖。
     void setMaterialStyle(LiquidGlassStyle::Style style);
     LiquidGlassStyle::Style materialStyle() const { return m_materialStyle; }
-    // 只有卡片使用亮色表面；面板保持深色表面，避免浅色文字失去对比。
+    // 允许宿主在亮色主题下使用亮色底板。
     void setLightSurface(bool light);
     bool lightSurface() const { return m_lightSurface; }
-    // 覆盖样式的描边强度：右键菜单这类面板不画外描边。
+    // 覆盖样式的描边强度。
     void setHairlineAmount(float amount);
     // 重新从设置读取材质样式与参数；菜单等每次弹出都会重建的表面在显示前调用。
     void reloadMaterialFromSettings();
+    void reloadMaterialFromSettings(bool darkMode, bool lightSurface);
+    void reloadShellAppearance();
+    void setUserTint(const QColor& color, float amount);
+    void setWallpaperTintEnabled(bool enabled);
     // 风格的默认值，供设置页填充控件和“恢复默认材质”使用。
     static MaterialParameters styleParameters(LiquidGlassStyle::Style style, bool darkMode);
     void setRefreshInterval(int intervalMs);
@@ -99,7 +124,7 @@ public:
     void setRenderingSuspended(bool suspended);
     quint64 frameRevision() const { return m_frameRevision; }
     // 读取最后完成帧，不触发额外重绘；每个视觉版本缓存一张预乘图像。
-    QImage surfaceSnapshot();
+    QImage surfaceSnapshot(bool nativeResolution = false);
     quint64 snapshotReadbacks() const { return m_snapshotReadbacks; }
 
     // 内部背景与 FBO 分辨率倍率；最终窗口仍按屏幕原生像素合成，1.0 表示原生画质。
@@ -117,15 +142,20 @@ public:
     void setAttractionDistance(float v);
 
 signals:
+    void darkModeChanged();
     void frameRendered();
 
 protected:
+    void setLiquidGlassSurface(LiquidGlassStyle::Surface surface);
+    void setBackgroundImage(const QImage &image, const QRect &sourceRect);
+    int backdropSamplingMargin() const;
     void initializeGL() override;
     void paintGL() override;
     void resizeGL(int w, int h) override;
     void showEvent(QShowEvent *event) override;
     void hideEvent(QHideEvent *event) override;
     virtual void paintOverlay(QPainter &painter);
+    void setGlassClipRect(const QRectF &rect);
     void mousePressEvent(QMouseEvent *event) override;
     void mouseMoveEvent(QMouseEvent *event) override;
     void mouseReleaseEvent(QMouseEvent *event) override;
@@ -134,7 +164,7 @@ private:
     friend class WidgetRegression;
     bool compileProgram(QOpenGLShaderProgram *prog,
                         const QString &vertPath,
-                        const QString &fragPath);
+                        const QString &fragPath, const QByteArray &fragmentDefine = {});
     void initQuad();
     void cleanupGL();
     void reportGlErrors(const char* stage);
@@ -142,16 +172,18 @@ private:
     void releaseFullscreenQuad(QOpenGLShaderProgram* program);
     void drawFullscreenQuad(QOpenGLShaderProgram *prog);
     QOpenGLShaderProgram* blurProgram(int sampleCount);
+    float backdropRenderScale() const;
+    QSize backdropPixelSize(const QSize &nativeSize) const;
     bool createFBOs(int w, int h);
     bool prepareAntialiasingTarget(const QSize& nativeSize);
     void destroyFBOs();
     void loadBackgroundTexture();
     void renderBackgroundToFbo();
-    void runBlurPass();
+    void runBlurPass(float backdropScale);
     void renderGlassObject(int index);
     void updateConnections();
     void syncTimerCadence();
-    void setBackgroundImageInternal(const QImage &image, bool alreadyFlipped);
+    void setBackgroundImageInternal(const QImage &image, bool alreadyFlipped, const QRect &sourceRect = {});
     bool hitTest(int objIndex, const QPointF &widgetPos) const;
 
     QPointF widgetToNdc(const QPointF &p) const;
@@ -182,15 +214,18 @@ private:
     int m_bgWidth;
     int m_bgHeight;
     QImage m_bgImage;
+    QRect m_backgroundSourceRect;
     bool m_bgImageAlreadyFlipped;
     bool m_bgDirty;
     bool m_glassRenderingEnabled;
     float m_glassOpacity;
+    float m_glassPresentationOpacity = 1.0f;
     bool m_darkModeEnabled = false;
     bool m_blurCacheDirty;
     float m_renderScale;
 
     QVector<GlassObject> m_objects;
+    std::optional<QRectF> m_glassClipRect;
     QVector<Connection> m_connections;
     bool m_connectionsDirty;
 
@@ -201,6 +236,12 @@ private:
     // 由材质样式决定、不对外暴露的表面参数。
     LiquidGlassStyle::Style m_materialStyle = LiquidGlassStyle::kDefaultStyle;
     bool m_lightSurface = false;
+    QColor m_userTint;
+    float m_userTintAmount = 0;
+    bool m_wallpaperTintEnabled = true;
+    int m_appliedIconStyle = -1;
+    LiquidGlassStyle::Surface m_liquidGlassSurface = LiquidGlassStyle::Surface::Standard;
+    float m_liquidGlassTransparency = LiquidGlassStyle::kDefaultTransparency;
     float m_frost = 0.0f;
     float m_saturation = 1.0f;
     float m_hairline = 0.0f;
@@ -223,6 +264,9 @@ private:
     bool m_animationEnabled;
     bool m_continuousRendering = false;
     bool m_renderingSuspended = false;
+    // Opt-in CPU stage measurements; disabled in normal rendering.
+    bool m_measureFrameStages = false;
+    qint64 m_lastFrameStagesNs[5] = {};
     QElapsedTimer m_diagnosticsClock;
     quint64 m_diagnosticsFrames = 0;
     int m_dragIndex;

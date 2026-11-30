@@ -186,7 +186,7 @@ void DesktopWidget::paintWeatherCard(QPainter& painter, const QRectF& card) cons
         const QRectF iconArea(content.left(), iconTop, iconSize, iconSize);
         drawWeatherIcon(painter, iconArea,
                         m_weatherNight, m_weatherCode);
-        painter.setFont(weatherFont(kWeatherCompactConditionFontRatio,
+        painter.setFont(weatherFont(weatherCompactConditionFontRatio(),
                               QFont::DemiBold));
         painter.setPen(CardInk::chrome(QColor(235, 239, 246, 220)));
         // 短天气描述居中于图标列，长描述从同一前沿展开。
@@ -225,11 +225,11 @@ void DesktopWidget::paintWeatherCard(QPainter& painter, const QRectF& card) cons
                                  iconSize, iconSize);
         const QRectF paintedSummaryIcon = drawWeatherIcon(
             painter, summaryIcon, m_weatherNight, m_weatherCode);
-        painter.setFont(weatherFont(kWeatherWideConditionFontRatio,
+        painter.setFont(weatherFont(weatherWideConditionFontRatio(),
                               QFont::DemiBold));
         painter.setPen(CardInk::chrome(QColor(232, 237, 245, 220)));
         const qreal conditionTextTop = paintedSummaryIcon.bottom()
-                                       + unit * kWeatherConditionGapRatio;
+                                       + unit * weatherConditionGapRatio();
         const QRectF conditionText(
             summaryLeft, conditionTextTop,
             summaryWidth,
@@ -242,10 +242,10 @@ void DesktopWidget::paintWeatherCard(QPainter& painter, const QRectF& card) cons
                     m_weatherHigh, m_weatherLow, .115);
         const qreal stripTop = content.top() + h * .535;
         const qreal stripHeight = h * .40;
-        const int hourCount = qMin(kWeatherHourlySlots, m_weatherHours.size());
+        const int hourCount = qMin(weatherHourlySlots(), m_weatherHours.size());
         if (hourCount > 0) {
             // 部分网络回复仍保留六列布局，后续数据到达时不改变已有位置。
-            const qreal cellW = w / kWeatherHourlySlots;
+            const qreal cellW = w / weatherHourlySlots();
             for (int i = 0; i < hourCount; ++i) {
                 const WeatherHour& hour = m_weatherHours.at(i);
                 const QRectF cell(content.left() + cellW * i, stripTop,
@@ -273,11 +273,11 @@ void DesktopWidget::paintWeatherCard(QPainter& painter, const QRectF& card) cons
         return;
     }
 
-    painter.setFont(weatherFont(kWeatherLargeLocationFontRatio, QFont::DemiBold));
+    painter.setFont(weatherFont(weatherLargeLocationFontRatio(), QFont::DemiBold));
     painter.setPen(CardInk::chrome(QColor(241, 245, 251, 232)));
     drawLocation(QRectF(content.left(), content.top(), w * .56, unit * .11),
                  m_weatherLocation);
-    painter.setFont(weatherFont(kWeatherLargeTemperatureFontRatio, QFont::Normal));
+    painter.setFont(weatherFont(weatherLargeTemperatureFontRatio(), QFont::Normal));
     painter.setPen(CardInk::chrome(QColor(249, 251, 254, 242)));
     ResponsiveLayout::drawSingleLine(painter, QRectF(content.left(), content.top() + unit * .155,
                            w * .45, unit * .25),
@@ -294,10 +294,10 @@ void DesktopWidget::paintWeatherCard(QPainter& painter, const QRectF& card) cons
                              iconSize, iconSize * .84);
     const QRectF paintedSummaryIcon = drawWeatherIcon(
         painter, summaryIcon, m_weatherNight, m_weatherCode);
-    painter.setFont(weatherFont(kWeatherLargeConditionFontRatio, QFont::Normal));
+    painter.setFont(weatherFont(weatherLargeConditionFontRatio(), QFont::Normal));
     painter.setPen(CardInk::chrome(QColor(202, 211, 226, 195)));
     const qreal conditionTextTop = paintedSummaryIcon.bottom()
-                                   + unit * kWeatherConditionGapRatio;
+                                   + unit * weatherConditionGapRatio();
     const QRectF conditionText(conditionColumn.left(), conditionTextTop,
                                conditionColumn.width(),
                                qMax<qreal>(0.0,
@@ -309,21 +309,21 @@ void DesktopWidget::paintWeatherCard(QPainter& painter, const QRectF& card) cons
     drawHighLow(QRectF(summaryLeft, content.top() + unit * .230,
                        summaryWidth, unit * .15),
                 m_weatherHigh, m_weatherLow,
-                kWeatherLargeRangeFontRatio);
+                weatherLargeRangeFontRatio());
     // 当前天气、六小时预报和五日列表分别使用固定比例分区。
     const qreal cardHeight = card.height();
     const qreal summaryDividerY = card.top()
-                                  + cardHeight * kWeatherSummaryDividerRatio;
+                                  + cardHeight * weatherSummaryDividerRatio();
     const qreal hourlyTop = card.top()
-                            + cardHeight * kWeatherHourlyTopRatio;
-    const int hourCount = qMin(kWeatherHourlySlots, m_weatherHours.size());
+                            + cardHeight * weatherHourlyTopRatio();
+    const int hourCount = qMin(weatherHourlySlots(), m_weatherHours.size());
     if (hourCount > 0) {
-        const qreal cellW = w / kWeatherHourlySlots;
+        const qreal cellW = w / weatherHourlySlots();
         for (int i = 0; i < hourCount; ++i) {
             const WeatherHour& hour = m_weatherHours.at(i);
             const QRectF cell(content.left() + cellW * i, hourlyTop,
                               cellW, cardHeight * .20);
-            painter.setFont(weatherFont(kWeatherLargeHourlyFontRatio, QFont::Normal));
+            painter.setFont(weatherFont(weatherLargeHourlyFontRatio(), QFont::Normal));
             painter.setPen(CardInk::chrome(QColor(196, 206, 222, 195)));
             ResponsiveLayout::drawSingleLine(painter, QRectF(cell.left(), cell.top(), cell.width(),
                                    cardHeight * .055),
@@ -331,14 +331,14 @@ void DesktopWidget::paintWeatherCard(QPainter& painter, const QRectF& card) cons
             const qreal icon = unit * .14;
             drawWeatherIcon(painter, QRectF(cell.center().x() - icon * .5,
                                       hourlyTop + cardHeight
-                                                  * kWeatherHourlyIconOffsetRatio,
+                                                  * weatherHourlyIconOffsetRatio(),
                                       icon, icon * .82),
                             hour.night, hour.code);
-            painter.setFont(weatherFont(kWeatherLargeHourlyFontRatio, QFont::DemiBold));
+            painter.setFont(weatherFont(weatherLargeHourlyFontRatio(), QFont::DemiBold));
             painter.setPen(CardInk::chrome(QColor(241, 245, 251, 225)));
             ResponsiveLayout::drawSingleLine(painter, QRectF(cell.left(),
                                    hourlyTop + cardHeight
-                                               * kWeatherHourlyTemperatureOffsetRatio,
+                                               * weatherHourlyTemperatureOffsetRatio(),
                                    cell.width(), cardHeight * .055),
                             Qt::AlignCenter,
                             weatherTemperatureLabel(hour.temperature));
@@ -350,7 +350,7 @@ void DesktopWidget::paintWeatherCard(QPainter& painter, const QRectF& card) cons
         QPointF(content.right(), summaryDividerY),
         CardInk::chrome(QColor(255, 255, 255, 105)), .003);
     const qreal dividerY = card.top()
-                           + cardHeight * kWeatherDailyDividerRatio;
+                           + cardHeight * weatherDailyDividerRatio();
     ResponsiveLayout::drawLine(
         painter, weatherMetrics, QPointF(content.left(), dividerY),
         QPointF(content.right(), dividerY),
@@ -358,12 +358,12 @@ void DesktopWidget::paintWeatherCard(QPainter& painter, const QRectF& card) cons
     const int dayStart = !m_weatherDays.isEmpty()
                          && m_weatherDays.first().label == QStringLiteral("今天")
                        ? 1 : 0;
-    const int dayCount = qMin(kWeatherDailySlots,
+    const int dayCount = qMin(weatherDailySlots(),
                               qMax(0, m_weatherDays.size() - dayStart));
     const qreal rowTop = card.top() + cardHeight * .56;
     // 部分预报仍保留五行布局，避免单日数据撑满整个区域。
     const qreal rowH = qMax<qreal>(
-        0.0, (content.bottom() - rowTop) / kWeatherDailySlots);
+        0.0, (content.bottom() - rowTop) / weatherDailySlots());
 
     // 所有日期共用温度数值范围，区间条的位置可直接比较。
     const auto numericTemperature = [](QString value, qreal* result) {
@@ -396,7 +396,7 @@ void DesktopWidget::paintWeatherCard(QPainter& painter, const QRectF& card) cons
     for (int i = 0; i < dayCount; ++i) {
         const WeatherDay& day = m_weatherDays.at(i + dayStart);
         const QRectF row(content.left(), rowTop + rowH * i, content.width(), rowH);
-        painter.setFont(weatherFont(kWeatherLargeDailyLabelFontRatio,
+        painter.setFont(weatherFont(weatherLargeDailyLabelFontRatio(),
                               QFont::DemiBold));
         painter.setPen(CardInk::chrome(QColor(226, 232, 242, 210)));
         ResponsiveLayout::drawSingleLine(painter, QRectF(row.left(), row.top(), w * .12, row.height()),
@@ -407,7 +407,7 @@ void DesktopWidget::paintWeatherCard(QPainter& painter, const QRectF& card) cons
                                   row.center().y() - icon * .5,
                                   icon, icon * .88),
                         day.night, day.code);
-        painter.setFont(weatherFont(kWeatherLargeDailyTemperatureFontRatio,
+        painter.setFont(weatherFont(weatherLargeDailyTemperatureFontRatio(),
                               QFont::DemiBold));
         painter.setPen(CardInk::chrome(QColor(219, 227, 239, 204)));
         ResponsiveLayout::drawSingleLine(painter, QRectF(row.left() + w * .30, row.top(),

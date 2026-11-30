@@ -1,3 +1,5 @@
+#include "ui/macdialog.h"
+#include "ui/titlebaractions.h"
 #include "ui/textcontrols.h"
 #include "settingsdialog.h"
 #include "settingsappearance.h"
@@ -8,6 +10,7 @@
 #include "app/fontsettings.h"
 #include "rendering/responsivelayout.h"
 #include "config.h"
+#include "shell/shellsettings.h"
 #include "network/updatechecker.h"
 #include "rendering/liquidglasswidget.h"
 #include "rendering/nativewindows.h"
@@ -70,11 +73,17 @@ public:
         if (isRunning()) return;
         ++m_epoch;
         m_pending = false;
+        m_idle = false;
         start();
     }
     void setInteracting(bool interacting)
     {
         if (m_interacting.exchange(interacting) != interacting) m_wake.wakeAll();
+    }
+    void setIdle(bool idle)
+    {
+        if (m_idle.exchange(idle) != idle)
+            m_wake.wakeAll();
     }
     void stopClock()
     {
@@ -96,7 +105,8 @@ protected:
         bool first = true;
         while (!isInterruptionRequested()) {
             const qint64 interval = m_intervalUs;
-            const qint64 budget = qMax(interval, m_interacting ? qint64(16667) : qint64(33333));
+            const qint64 targetInterval = m_interacting ? 16667 : m_idle ? 80000 : 33333;
+            const qint64 budget = qMax(interval, targetInterval);
             // Wait until one compositor interval before the next useful tick.
             // High-refresh monitors need no intervening DwmFlush calls.
             const qint64 remaining = budget - published.nsecsElapsed() / 1000 - interval;
@@ -115,8 +125,7 @@ protected:
             const qint64 elapsed = waited.nsecsElapsed() / 1000;
             if (elapsed < interval / 2) sleepFor(interval - elapsed);
             if (isInterruptionRequested()) break;
-            // Keep DWM pacing, but wake the UI at 30 Hz when stationary and at
-            // up to 60 Hz while dragging, regardless of widget frame preferences.
+            // Publish at most one request per capture interval.
             if (!first && published.nsecsElapsed() / 1000 + 1000 < budget) continue;
             if (!m_pending.exchange(true)) {
                 first = false;
@@ -143,19 +152,23 @@ private:
     std::atomic<quint64> m_epoch{0};
     std::atomic<bool> m_pending{false};
     std::atomic<bool> m_interacting{false};
+    std::atomic<bool> m_idle{false};
 };
 
 namespace {
 using namespace SettingsAppearance;
 constexpr qreal kSettingsScaleBoost = 1.3;
 const QStringList kTitles = {QStringLiteral("通用"), QStringLiteral("外观与显示"),
-    QStringLiteral("材质设置"), QStringLiteral("天气"), QStringLiteral("自定义小组件"), QStringLiteral("关于")};
+    QStringLiteral("材质设置"), QStringLiteral("天气"), QStringLiteral("自定义小组件"), QStringLiteral("关于"),
+    QStringLiteral("桌面与程序坞"), QStringLiteral("菜单栏"), QStringLiteral("窗口与调度"), QStringLiteral("通知与专注")};
 const QStringList kCaptions = {QStringLiteral("设置小组件的桌面交互与登录启动方式。"), QStringLiteral("选择小组件的外观、显示大小与渲染效果。"),
     QStringLiteral("选择材质样式，并调整透明度、折射与模糊。"), QStringLiteral("选择天气小组件显示的地区。"),
-    QStringLiteral("创建和管理自己的桌面小组件。"), QStringLiteral("查看应用信息、版本号与软件更新。")};
+    QStringLiteral("创建和管理自己的桌面小组件。"), QStringLiteral("查看应用信息、版本号与软件更新。"),
+    QStringLiteral("配置程序坞、桌面项目和台前调度。"), QStringLiteral("控制顶部菜单栏和系统状态项。"),
+    QStringLiteral("配置窗口平铺、调度中心、快捷键和触发角。"), QStringLiteral("通知权限、历史、隐私与免打扰。")};
 QIcon pageIcon(int index, const QWidget* theme)
 {
-    const char* roles[] = {"iconGeneral", "iconAppearance", "iconMaterial", "iconWeather", "iconWidgets", "iconAbout"};
+    const char* roles[] = {"iconGeneral", "iconAppearance", "iconMaterial", "iconWeather", "iconWidgets", "iconAbout", "iconMaterial", "iconAppearance", "iconGeneral", "iconWeather"};
     QPixmap pixmap(64, 64);
     pixmap.fill(Qt::transparent);
     QPainter p(&pixmap);
@@ -195,6 +208,10 @@ QIcon pageIcon(int index, const QWidget* theme)
         for (int y : {7, 18}) for (int x : {7, 18})
             p.drawRoundedRect(QRectF(x, y, 7, 7), 2, 2);
         break;
+    case SettingsDialog::Desktop:
+    case SettingsDialog::MenuBar:
+    case SettingsDialog::Windows:
+    case SettingsDialog::Notifications:
     case SettingsDialog::About:
         p.drawEllipse(QRectF(6, 6, 20, 20));
         p.drawPoint(QPointF(16, 11));
@@ -237,12 +254,16 @@ public:
         setAttribute(Qt::WA_NoSystemBackground);
         setFocusPolicy(Qt::NoFocus);
         hide();
-        m_fade.finished = [this] { hide(); };
+        m_fade.finished = [this] {
+            m_snapshot = {};
+            hide();
+        };
     }
 
-    void begin(const QPixmap& snapshot, int duration)
+    void begin(const QPixmap& snapshot, int duration, qreal radius)
     {
         m_snapshot = snapshot;
+        m_radius = radius;
         m_fade.snap(0);
         if (duration <= 0) {
             m_snapshot = {};
@@ -269,6 +290,12 @@ protected:
         const qreal progress = qBound(qreal(0), m_fade.value(), qreal(1));
         if (progress >= 1) return;
         QPainter painter(this);
+        painter.setRenderHint(QPainter::Antialiasing);
+        QRectF bounds(window()->rect());
+        bounds.translate(mapFrom(window(), QPoint()));
+        QPainterPath outline;
+        outline.addRoundedRect(bounds.adjusted(1, 1, -1, -1), m_radius, m_radius);
+        painter.setClipPath(outline);
         painter.setOpacity(1 - progress);
         painter.drawPixmap(0, 0, m_snapshot);
     }
@@ -276,14 +303,16 @@ protected:
 private:
     SettingsAppearance::Tween m_fade;
     QPixmap m_snapshot;
+    qreal m_radius = 0;
 };
 
 SettingsDialog::SettingsDialog(bool darkMode)
     : QDialog(nullptr, Qt::Window | Qt::FramelessWindowHint), m_blur(new SettingsBackdrop(this))
 {
     setObjectName(QStringLiteral("settingsDialog"));
-    setWindowTitle(QStringLiteral("macdowsOS Widget 设置"));
-    setModal(true);
+    setProperty("desktopApplicationWindow", true);
+    setWindowTitle(QStringLiteral("macdowsOS Desktop 设置"));
+    setModal(false);
     setAttribute(Qt::WA_TranslucentBackground);
     AppFonts::useInterfaceText(this);
     SettingsAppearance::load(this);
@@ -303,7 +332,7 @@ SettingsDialog::SettingsDialog(bool darkMode)
     };
 
     auto* root = new QHBoxLayout(this);
-    root->setContentsMargins(0, 0, 0, 0);
+    root->setContentsMargins(1, 1, 1, 1);
     root->setSpacing(0);
     m_sidebar = new QWidget(this);
     m_sidebar->setObjectName(QStringLiteral("settingsSidebar"));
@@ -357,6 +386,21 @@ SettingsDialog::SettingsDialog(bool darkMode)
     auto* navigationSpace = new QWidget(m_sidebar);
     SettingsAppearance::height(navigationSpace, "navigationTop");
     side->addWidget(navigationSpace);
+    auto* navigationScroll = new QScrollArea(m_sidebar);
+    navigationScroll->setObjectName(QStringLiteral("settingsNavigationScroll"));
+    navigationScroll->setWidgetResizable(true);
+    navigationScroll->setFrameShape(QFrame::NoFrame);
+    navigationScroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    navigationScroll->setVerticalScrollBarPolicy(Qt::ScrollBarAsNeeded);
+    navigationScroll->setStyleSheet(QStringLiteral("QScrollArea, QScrollArea>QWidget>QWidget { background: transparent; border: none; }"));
+    navigationScroll->viewport()->setAutoFillBackground(false);
+    auto* navigationBody = new QWidget(navigationScroll);
+    navigationBody->setAutoFillBackground(false);
+    auto* navigationLayout = new QVBoxLayout(navigationBody);
+    navigationLayout->setContentsMargins(0,0,0,0);
+    margins(navigationLayout, "", "", "", "", "navigationGap");
+    navigationScroll->setWidget(navigationBody);
+    side->addWidget(navigationScroll, 1);
 
     auto* content = new QWidget(this);
     content->setObjectName(QStringLiteral("settingsContent"));
@@ -414,13 +458,13 @@ SettingsDialog::SettingsDialog(bool darkMode)
     m_stack = new QStackedWidget(content);
     m_stack->setObjectName(QStringLiteral("settingsPages"));
     right->addWidget(m_stack, 1);
-    for (int i = General; i <= About; ++i) {
+    for (int i = General; i < PageCount; ++i) {
         if (i == Weather || i == About) {
             auto* gap = new QWidget(m_sidebar);
             gap->setObjectName(QStringLiteral("settingsNavigationSection"));
             gap->setProperty("settingsNavigationSectionStart", i);
             SettingsAppearance::height(gap, "navigationSectionGap");
-            side->addWidget(gap);
+            navigationLayout->addWidget(gap);
         }
         auto* button = new SettingsAppearance::PaintButton(this, m_sidebar);
         button->setIcon(pageIcon(i, this));
@@ -431,7 +475,7 @@ SettingsDialog::SettingsDialog(bool darkMode)
         button->setCheckable(true);
         button->setAutoDefault(false);
         SettingsAppearance::height(button, "navigationHeight");
-        side->addWidget(button);
+        navigationLayout->addWidget(button);
         m_navigation.append(button);
         connect(button, &QPushButton::clicked, this, [this, i] { selectPage(i); });
         connect(button, &QPushButton::toggled, this, [this, button](bool selected) {
@@ -457,7 +501,7 @@ SettingsDialog::SettingsDialog(bool darkMode)
     m_noResults->setContentsMargins(px(this, "navigationInset"), px(this, "controlInset"), 0, 0);
     m_noResults->hide();
     side->addWidget(m_noResults);
-    side->addStretch();
+    navigationLayout->addStretch();
     root->addWidget(m_sidebar);
     root->addWidget(content, 1);
     buildAboutPage();
@@ -482,6 +526,7 @@ SettingsDialog::SettingsDialog(bool darkMode)
 
 SettingsDialog::~SettingsDialog()
 {
+    DesktopSettings::flushPending(*this);
     m_frameClock->stopClock();
     NativeWindows::unregisterGlassWindow(m_registeredWindow);
 }
@@ -577,7 +622,7 @@ void SettingsDialog::addRow(QVBoxLayout* group, const QString& label, QWidget* c
             channels->state.snap(toggle->isChecked() ? 1 : 0);
             connect(toggle, &QCheckBox::toggled, this, [this, toggle](bool on) {
                 auto* knob = SettingsAppearance::motionFor(toggle);
-                const int duration = SettingsAppearance::motion(this, SettingsAppearance::Motion::state);
+                const int duration = SettingsAppearance::motion(this, SettingsAppearance::Motion::state());
                 if (!isVisible()) knob->state.snap(on ? 1 : 0);
                 else knob->state.to(on ? 1 : 0, duration, QEasingCurve::OutCubic);
             });
@@ -587,7 +632,9 @@ void SettingsDialog::addRow(QVBoxLayout* group, const QString& label, QWidget* c
                 ? QStringLiteral("selector") : QStringLiteral("toggle"));
             control->installEventFilter(this);
             if (auto* combo = qobject_cast<QComboBox*>(control)) {
-                auto* popup = new SettingsAppearance::SelectorPopup(this, combo);
+                if (!m_selectorGlass)
+                    m_selectorGlass = new SettingsAppearance::SelectorGlassSurface(this);
+                auto* popup = new SettingsAppearance::SelectorPopup(this, combo, m_selectorGlass);
                 control->setProperty("settingsSelectorPopup",
                     QVariant::fromValue<quintptr>(reinterpret_cast<quintptr>(popup)));
                 m_selectorPopups.append(popup);
@@ -703,7 +750,7 @@ void SettingsDialog::showPage(int index)
 void SettingsDialog::animateNavigation(QPushButton* button, bool selected)
 {
     auto* channels = SettingsAppearance::motionFor(button);
-    const int duration = SettingsAppearance::motion(this, SettingsAppearance::Motion::state);
+    const int duration = SettingsAppearance::motion(this, SettingsAppearance::Motion::state());
     // The first page is applied before the window appears; it must not fade in
     // from nothing on the frame the window is first painted.
     if (!m_pageMotionArmed || duration <= 0) channels->state.snap(selected ? 1 : 0);
@@ -716,6 +763,9 @@ void SettingsDialog::beginPageTransition()
     if (!m_stack->isVisible() || m_stack->size().isEmpty()) return;
     QWidget* outgoing = m_stack->currentWidget();
     if (!outgoing || outgoing->size().isEmpty()) return;
+    const int duration = SettingsAppearance::motion(this, SettingsAppearance::Motion::page());
+    if (duration <= 0)
+        return;
     const qreal dpr = devicePixelRatioF();
     QPixmap snapshot(QSize(qCeil(outgoing->width() * dpr), qCeil(outgoing->height() * dpr)));
     snapshot.setDevicePixelRatio(dpr);
@@ -724,7 +774,7 @@ void SettingsDialog::beginPageTransition()
     snapshot.fill(SettingsAppearance::color(this, "canvas"));
     outgoing->render(&snapshot);
     m_curtain->setGeometry(m_stack->geometry());
-    m_curtain->begin(snapshot, SettingsAppearance::motion(this, SettingsAppearance::Motion::page));
+    m_curtain->begin(snapshot, duration, px(this, "windowRadius"));
 }
 
 void SettingsDialog::finishPageTransition()
@@ -774,7 +824,7 @@ void SettingsDialog::filterPages(const QString& query)
 void SettingsDialog::buildAboutPage()
 {
     auto* version = addGroup(About, QStringLiteral("应用信息"));
-    addRow(version, QStringLiteral("名称"), new AppText::Label(QStringLiteral("macdowsOS Widget"), this));
+    addRow(version, QStringLiteral("名称"), new AppText::Label(QStringLiteral("macdowsOS Desktop"), this));
     auto* release = new AppText::Label(QString::fromLatin1(AppConfig::Version), this);
     release->setObjectName(QStringLiteral("aboutVersion"));
     addRow(version, QStringLiteral("版本"), release);
@@ -827,13 +877,13 @@ void SettingsDialog::buildUpdateSection()
 
 void SettingsDialog::showUpdateDialog(UpdateChecker* checker)
 {
-    auto* popup = new QDialog(this, Qt::Dialog | Qt::FramelessWindowHint);
+    auto* popup = new MacDialog(this);
     popup->setObjectName(QStringLiteral("updateAvailableDialog"));
     popup->setWindowTitle(QStringLiteral("有可用更新"));
     popup->setWindowModality(Qt::WindowModal);
     popup->setAttribute(Qt::WA_DeleteOnClose);
     popup->setAttribute(Qt::WA_TranslucentBackground);
-    auto* root = new QVBoxLayout(popup);
+    auto* root = new QVBoxLayout(popup->body());
     root->setContentsMargins(0, 0, 0, 0);
     auto* card = new QFrame(popup);
     card->setObjectName(QStringLiteral("updateCard"));
@@ -912,6 +962,11 @@ void SettingsDialog::showEvent(QShowEvent* event)
     NativeWindows::registerGlassWindow(m_registeredWindow);
     m_frameClock->setRefreshRate(screen()->refreshRate());
     m_frameClock->startClock();
+    const QRect sidebarArea(m_blur->mapToGlobal(QPoint()), m_blur->size());
+    const QImage fallback = LiquidGlassWidget::desktopWallpaper(sidebarArea,
+        devicePixelRatioF() * number(this, "sidebarRenderScale"));
+    if (!fallback.isNull()) static_cast<SettingsBackdrop*>(m_blur)->setBackdrop(
+        fallback, px(this, "sidebarBlurRadius"));
     refreshBackdrop();
 }
 
@@ -1032,6 +1087,7 @@ void SettingsDialog::changeEvent(QEvent* event)
 
 void SettingsDialog::hideEvent(QHideEvent* event)
 {
+    DesktopSettings::flushPending(*this);
     m_dragging = false;
     finishPageTransition();
     closeSelectorPopups();
@@ -1066,7 +1122,11 @@ void SettingsDialog::moveEvent(QMoveEvent* event)
 {
     QDialog::moveEvent(event);
     if (logicalDpiY() != m_layoutDpi || devicePixelRatioF() != m_layoutDpr) refreshLayout();
-    if (m_frameClock && screen()) m_frameClock->setRefreshRate(screen()->refreshRate());
+    if (m_frameClock && screen()) {
+        m_frameClock->setRefreshRate(screen()->refreshRate());
+        m_frameClock->setIdle(false);
+        m_unchangedBackdropSamples = 0;
+    }
     refreshBackdrop();
 }
 
@@ -1131,7 +1191,14 @@ void SettingsDialog::presentBackdrop(DesktopCapture::Frame frame)
         painter.drawImage(0, 0, sidebar);
     }
     LiquidGlassWidget::compositeDesktopGlass(backdrop, sidebarArea, m_registeredWindow);
-    if (backdrop != m_lastBackdrop) {
+    if (backdrop == m_lastBackdrop) {
+        if (++m_unchangedBackdropSamples >= 8) {
+            m_unchangedBackdropSamples = 8;
+            m_frameClock->setIdle(true);
+        }
+    } else {
+        m_unchangedBackdropSamples = 0;
+        m_frameClock->setIdle(false);
         m_lastBackdrop = backdrop;
         static_cast<SettingsBackdrop*>(m_blur)->setBackdrop(backdrop, px(this, "sidebarBlurRadius"));
     }
@@ -1145,6 +1212,11 @@ void SettingsDialog::paintEvent(QPaintEvent*)
     outline.addRoundedRect(QRectF(rect()),
         px(this, "windowRadius"), px(this, "windowRadius"));
     p.fillPath(outline, color(this, "canvas"));
+    const qreal inset = 0.5 / devicePixelRatioF();
+    const qreal radius = qMax(0.0, px(this, "windowRadius") - inset);
+    const bool dark = property("settingsDark").toBool();
+    p.setPen(QPen(dark ? QColor(133, 151, 168, 165) : QColor(64, 81, 101, 120), 2 * inset));
+    p.drawRoundedRect(QRectF(rect()).adjusted(inset, inset, -inset, -inset), radius, radius);
 }
 
 bool SettingsDialog::eventFilter(QObject* object, QEvent* event)
@@ -1215,8 +1287,13 @@ bool SettingsDialog::eventFilter(QObject* object, QEvent* event)
     } else if (event->type() == QEvent::UngrabMouse) {
         m_dragging = false;
         m_frameClock->setInteracting(false);
-    } else if (event->type() == QEvent::MouseButtonDblClick) {
-        isMaximized() ? showNormal() : showMaximized();
+    } else if (event->type() == QEvent::MouseButtonDblClick
+               && static_cast<QMouseEvent*>(event)->button() == Qt::LeftButton) {
+        m_dragging = false;
+        m_frameClock->setInteracting(false);
+        if (QWidget::mouseGrabber() == region)
+            region->releaseMouse();
+        MacUi::applyTitleDoubleClick(this, true, true);
         return true;
     }
     return QDialog::eventFilter(object, event);
@@ -1241,4 +1318,9 @@ bool SettingsDialog::nativeEvent(const QByteArray& eventType, void* message, qin
     }
 #endif
     return QDialog::nativeEvent(eventType, message, result);
+}
+
+void SettingsDialog::refreshShellPreferences()
+{
+    m_layoutDirty=true; refreshLayout(); update();
 }
