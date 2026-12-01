@@ -79,8 +79,7 @@ private:
         });
     }
     static bool motionDisabled() {
-        return qApp->property("windowMotionDisabled").toBool()
-            || qApp->property("desktopReduceMotion").toBool();
+        return qApp->property("windowMotionDisabled").toBool();
     }
     void settle(State& state) {
         state.waitingForPaint = false;
@@ -118,7 +117,7 @@ private:
         if (m_shuttingDown) return false;
         if (target == qApp && event->type() == QEvent::DynamicPropertyChange) {
             const auto name = static_cast<QDynamicPropertyChangeEvent*>(event)->propertyName();
-            if ((name == "windowMotionDisabled" || name == "desktopReduceMotion")
+            if (name == "windowMotionDisabled"
                 && motionDisabled()) settleAll();
             return false;
         }

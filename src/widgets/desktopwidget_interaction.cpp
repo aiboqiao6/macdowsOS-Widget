@@ -4,6 +4,7 @@
 #include "widgets/musiccard.h"
 #include "widgets/widgetgeometry.h"
 #include "shell/shellappearance.h"
+#include "shell/notificationpanel.h"
 #include "app/appsettings.h"
 
 WidgetLibraryDialog* DesktopWidget::m_library = nullptr;
@@ -21,7 +22,7 @@ WidgetLibraryDialog* DesktopWidget::m_library = nullptr;
 #include <functional>
 #include <QApplication>
 
-void DesktopWidget::showWidgetLibrary()
+WidgetLibraryDialog* DesktopWidget::widgetLibrary()
 {
     // Shared gallery belongs to the application, including an empty desktop.
     if (!m_library) {
@@ -61,7 +62,37 @@ void DesktopWidget::showWidgetLibrary()
     // 图库可能比设置窗口存活更久，每次打开时重新同步全局显示配置。
     m_library->setLiveBackdropEnabled(AppSettings().value("appearance/liveBackdrop", true).toBool());
     m_library->setRenderScale(AppSettings().value("performance/renderScale", .60).toFloat());
-    m_library->showGallery();
+    return m_library;
+}
+
+void DesktopWidget::showWidgetLibrary()
+{
+    auto* gallery = widgetLibrary();
+    gallery->setSidebarTarget(nullptr);
+    gallery->showGallery();
+}
+
+void DesktopWidget::openSidebarLibrary(NotificationPanel* panel)
+{
+    auto* gallery = widgetLibrary();
+    gallery->setSidebarTarget(panel, [target = QPointer<NotificationPanel>(panel)]
+        (int kind, const QString& definitionId, const QPoint& position) {
+            if (target)
+                target->addLibraryWidget(kind, definitionId, position);
+        });
+    gallery->showGallery();
+}
+
+bool DesktopWidget::sidebarLibraryContains(const NotificationPanel* panel, const QPoint& point)
+{
+    return m_library && m_library->isVisible() && m_library->sidebarTarget() == panel
+        && m_library->geometry().contains(point);
+}
+
+void DesktopWidget::closeSidebarLibrary(const NotificationPanel* panel)
+{
+    if (m_library && m_library->sidebarTarget() == panel)
+        m_library->hide();
 }
 
 void DesktopWidget::mouseDoubleClickEvent(QMouseEvent* event)

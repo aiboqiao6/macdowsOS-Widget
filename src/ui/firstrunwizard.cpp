@@ -292,13 +292,7 @@ bool FirstRunWizard::run()
     if (screen) {
         const QRect area = screen->availableGeometry();
         move(area.center() - QPoint(width() / 2, height() / 2));
-        // 首次捕获不可用时，隐藏宿主仍可提供壁纸回退，避免初始玻璃缺少背景细节。
-        QImage backdrop = captureDesktopComposite(screen, geometry(), this, renderScale());
-        if (backdrop.isNull()) {
-            backdrop = QImage(size(), QImage::Format_RGB32);
-            backdrop.fill(QColor(46, 67, 87));
-        }
-        setBackgroundImage(backdrop);
+        setBackgroundImage(captureDesktopComposite(screen, geometry(), this, renderScale()));
     }
     QEventLoop loop;
     m_loop = &loop;

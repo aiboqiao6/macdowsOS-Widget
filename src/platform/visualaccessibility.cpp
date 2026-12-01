@@ -61,15 +61,8 @@ void VisualAccessibility::refresh() {
     HIGHCONTRASTW contrast{sizeof(contrast)};
     if (SystemParametersInfoW(SPI_GETHIGHCONTRAST,sizeof(contrast),&contrast,0))
         next.highContrastTheme=(contrast.dwFlags&HCF_HIGHCONTRASTON)!=0;
-    BOOL animate=TRUE;
-    if (SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION,0,&animate,0)) next.reduceMotion=!animate;
-    DWORD transparency = 1, size = sizeof(transparency);
-    if (RegGetValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
-                    L"EnableTransparency", RRF_RT_REG_DWORD, nullptr, &transparency, &size) == ERROR_SUCCESS)
-        next.reduceTransparency = transparency == 0;
     if (next.highContrastTheme) {
         next.increasedContrast=true;
-        next.reduceTransparency = true;
         const COLORREF surface = GetSysColor(COLOR_WINDOW);
         next.surface = QColor(GetRValue(surface), GetGValue(surface), GetBValue(surface));
         const COLORREF ink=GetSysColor(COLOR_WINDOWTEXT);

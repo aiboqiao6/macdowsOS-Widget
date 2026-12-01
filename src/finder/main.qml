@@ -841,7 +841,7 @@ Window {
         id: frame
         anchors.fill: parent
         radius: windowMask.radius
-        color: shell.backdropAvailable ? "transparent" : shellTheme.window
+        color: "transparent"
         layer.enabled: true
         layer.effect: MultiEffect { maskEnabled: true; maskSource: windowMask }
 
@@ -853,14 +853,14 @@ Window {
             enabled: window.sidebarShown
             clip: true
             height: parent.height
-            color: shell.backdropAvailable ? shellTheme.sidebarGlass : shellTheme.sidebar
+            color: shellTheme.sidebarGlass
             gradient: Gradient {
-                GradientStop { position: 0; color: shell.backdropAvailable && windowMask.radius === 0 ? shellTheme.sidebarGlass : shellTheme.sidebar }
-                GradientStop { position: windowMask.radius === 0 ? 0 : windowMask.radius / sidebarPanel.height; color: shell.backdropAvailable ? (windowMask.radius === 0 ? shellTheme.sidebarGlass : shellTheme.sidebar) : shellTheme.sidebar }
-                GradientStop { position: (windowMask.radius + FinderAppearance.metric("finder.sidebar.gradientExtent")) / sidebarPanel.height; color: shell.backdropAvailable ? shellTheme.sidebarGlass : shellTheme.sidebar }
-                GradientStop { position: 1 - (windowMask.radius + FinderAppearance.metric("finder.sidebar.gradientExtent")) / sidebarPanel.height; color: shell.backdropAvailable ? shellTheme.sidebarGlass : shellTheme.sidebar }
-                GradientStop { position: windowMask.radius === 0 ? 1 : 1 - windowMask.radius / sidebarPanel.height; color: shell.backdropAvailable ? (windowMask.radius === 0 ? shellTheme.sidebarGlass : shellTheme.sidebar) : shellTheme.sidebar }
-                GradientStop { position: 1; color: shell.backdropAvailable && windowMask.radius === 0 ? shellTheme.sidebarGlass : shellTheme.sidebar }
+                GradientStop { position: 0; color: windowMask.radius === 0 ? shellTheme.sidebarGlass : shellTheme.sidebar }
+                GradientStop { position: windowMask.radius === 0 ? 0 : windowMask.radius / sidebarPanel.height; color: windowMask.radius === 0 ? shellTheme.sidebarGlass : shellTheme.sidebar }
+                GradientStop { position: (windowMask.radius + FinderAppearance.metric("finder.sidebar.gradientExtent")) / sidebarPanel.height; color: shellTheme.sidebarGlass }
+                GradientStop { position: 1 - (windowMask.radius + FinderAppearance.metric("finder.sidebar.gradientExtent")) / sidebarPanel.height; color: shellTheme.sidebarGlass }
+                GradientStop { position: windowMask.radius === 0 ? 1 : 1 - windowMask.radius / sidebarPanel.height; color: windowMask.radius === 0 ? shellTheme.sidebarGlass : shellTheme.sidebar }
+                GradientStop { position: 1; color: windowMask.radius === 0 ? shellTheme.sidebarGlass : shellTheme.sidebar }
             }
             MouseArea { width: parent.width; height: shellTheme.toolbarHeight; onPressed: window.startSystemMove(); onDoubleClicked: window.visibility === Window.Maximized ? window.showNormal() : window.showMaximized() }
             SidebarList {

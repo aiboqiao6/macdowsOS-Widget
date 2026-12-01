@@ -92,7 +92,6 @@ private:
     qreal m_pointerOffset = 0;
     QTimer m_captureTimer;
     DesktopCapture::Cache m_cache;
-    QImage m_fallback;
     QImage m_lastBackdrop;
     WId m_registeredWindow = 0;
     quint64 m_generation = 0;

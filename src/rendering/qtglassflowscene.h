@@ -70,7 +70,7 @@ public:
         float rotation = 0;
         float opacity = 1.f;
         float notificationSubdued = 0.f;
-        bool notificationCard = false;
+        bool notificationCard = false, notificationCompact = false;
         PointerSide pointerSide = PointerSide::None;
         float pointerOffset = 0, pointerWidth = 0, pointerDepth = 0, pointerOverlap = 0;
 
@@ -166,13 +166,12 @@ protected:
     void setLiquidGlassSurface(LiquidGlassStyle::Surface surface);
     void setAppKitMenuCompositionEnabled(bool enabled);
     void setNotificationCompositionEnabled(bool enabled);
-    void setNotificationObjectMaterial(int index, float subdued, bool card);
+    void setNotificationObjectMaterial(int index, float subdued, bool card, bool compact);
     void setControlCenterCompositionEnabled(bool enabled);
     bool controlCenterCompositionEnabled() const { return m_controlCenterCompositionEnabled; }
     bool centerCompositionEnabled() const {
         return m_controlCenterCompositionEnabled || m_notificationCompositionEnabled;
     }
-    bool centerUsesOpaqueMaterial() const;
     void setTopmostGlassObject(int index);
     void setGlassObjectContinuousCorners(int index, bool enabled);
     void setGlassObjectFill(int index, const QColor& top, const QColor& bottom,
@@ -229,8 +228,7 @@ private:
     QOpenGLFramebufferObject *m_blurPingFbo;
     QVector<QOpenGLFramebufferObject *> m_controlBlurFbos;
     QOpenGLShaderProgram *m_controlDownsampleShader = nullptr;
-    bool m_controlMipsReady = false, m_controlMipsUnavailable = false;
-    bool m_controlFloatUnavailable = false;
+    bool m_controlMipsReady = false;
     QOpenGLShaderProgram *m_blitShader;
     QOpenGLShaderProgram *m_blurShader;
     // 按采样数缓存最多四个程序，必须在所属上下文中清空。
@@ -241,6 +239,7 @@ private:
     bool m_quadInitialized;
     bool m_gpuReady = false;
     bool m_fboRetryQueued = false;
+    bool m_frameComplete = false;
     quint64 m_frameRevision = 0;
     QImage m_surfaceSnapshot;
     quint64 m_snapshotRevision = 0;
@@ -248,7 +247,6 @@ private:
     QOpenGLFramebufferObject* m_snapshotFbo = nullptr;
     QOpenGLFramebufferObject* m_antialiasingFbo = nullptr;
     bool m_imageAntialiasingEnabled = true;
-    bool m_antialiasingUnavailable = false;
 
     GLuint m_bgTexture;
     int m_bgWidth;

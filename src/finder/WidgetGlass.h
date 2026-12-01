@@ -18,7 +18,6 @@ protected:
     void hideEvent(QHideEvent *event) override;
 private:
     void refresh();
-    QImage fallback(const QRect &area, qreal scale);
     QTimer m_timer;
     DesktopCapture::Cache m_cache;
     WId m_target = 0;

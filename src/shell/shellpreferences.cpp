@@ -259,7 +259,7 @@ void ShellPreferences::reload() {
               QString("shell/controls/energyModeVisible"), QString("shell/controls/sizes"),
               QString("shell/controls/positions"), QString("shell/controls/added"),
               QString("shell/search/categories"), QString("shell/search/clearedClipboardIds"),
-              QString("shell/sidebar/customized"),
+              QString("shell/sidebar/customized"), QString("shell/sidebar/instances"),
               QString("shell/notifications/systemConnected"), QString("shell/notifications/grouping"),
               QString(NotificationStore::muteUntilSetting)}) {
             auto value = s.value(key);

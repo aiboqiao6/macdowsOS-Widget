@@ -2,6 +2,7 @@
 
 #include "settingsappearance.h"
 #include "shell/shellappearance.h"
+#include "shell/shellpreferences.h"
 
 #include <QAbstractScrollArea>
 #include <QApplication>
@@ -38,7 +39,7 @@ inline qreal scrollPerPixel() { return ShellAppearance::number("motion.settingsS
 
 inline qreal motionSpeed(const QWidget* window)
 {
-    if (qApp->property("desktopReduceMotion").toBool()) return 0;
+    if (!ShellPreferences::instance()->motion()) return 0;
     const qreal value = values(window).value(QStringLiteral("motionSpeed"), 1).toDouble();
     return std::isfinite(value) ? qBound(qreal(0), value, qreal(4)) : 1;
 }
@@ -46,7 +47,6 @@ inline qreal motionSpeed(const QWidget* window)
 // One duration knob for the whole window. Zero disables animation outright.
 inline int motion(const QWidget* window, int milliseconds)
 {
-    if (qApp->property("desktopReduceMotion").toBool()) return 0;
     const qreal speed = motionSpeed(window);
     return speed <= 0 ? 0 : qMax(1, qRound(milliseconds * speed));
 }

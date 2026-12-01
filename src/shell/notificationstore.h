@@ -59,13 +59,16 @@ class NotificationStore final : public QObject {
     void load();
     void startRead(QStringList remove = {});
     void setSessionUnlocked(bool unlocked);
+    void updateEventSubscription();
     std::unique_ptr<QWindow> m_sessionWindow;
     bool m_sessionUnlocked = false;
     QVector<DesktopNotification> m_local, m_system;
     QFutureWatcher<Read> m_reader;
     std::function<Read(QStringList)> m_readBackend;
     std::shared_ptr<std::atomic_bool> m_readAlive = std::make_shared<std::atomic_bool>(true);
-    QTimer m_poll;
+    QTimer m_poll, m_systemChanges;
+    std::function<void()> m_unsubscribeSystemChanges;
+    bool m_visible = false, m_readAgain = false, m_subscriptionAttempted = false;
     QString m_status;
     bool m_connected = false;
     bool m_readPending = false;

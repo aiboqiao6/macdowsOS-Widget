@@ -9,6 +9,8 @@
 #include <QRect>
 #include <QTimer>
 #include <QElapsedTimer>
+#include <QPointer>
+#include <functional>
 
 class QPropertyAnimation;
 class QFrame;
@@ -37,6 +39,10 @@ public:
     void reloadCustomWidgets();
     void updateScreenLayout();
     void showGallery();
+    void setSidebarTarget(QWidget* target,
+                          std::function<void(int, const QString&, const QPoint&)> add = {});
+    QWidget* sidebarTarget() const { return m_sidebarTarget; }
+    bool addToSidebar(int kind, const QString& definitionId, const QPoint& position = {});
 
     // 图库隐藏时捕获完整桌面，再由共享玻璃管线处理模糊和折射。
     void prepareBackdrop();
@@ -70,6 +76,8 @@ private:
     void finishGalleryAnimation();
     void stopGalleryAnimation();
     void prepareBackdropCanvas(QScreen* screen);
+    QScreen* galleryScreen() const;
+    QRect galleryArea(QScreen* screen) const;
     void updateBackdropFrame();
     void selectCategory(int category);
     void applyTileFilter();
@@ -78,6 +86,8 @@ private:
     static qreal fittedScaleForArea(const QRect& area, qreal scale);
     int tileColumnCount() const;
     void resetRecommendations();
+    QPointer<QWidget> m_sidebarTarget;
+    std::function<void(int, const QString&, const QPoint&)> m_addToSidebar;
     QList<QFrame*> m_tiles;
     QList<QPushButton*> m_navButtons;
     QList<QLabel*> m_categoryTitles;

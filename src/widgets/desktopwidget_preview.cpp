@@ -113,6 +113,29 @@ QList<DesktopWidget*> DesktopWidget::desktopInstances()
     for (auto* widget : s_instances) if (widget && !widget->m_previewOnly) result.append(widget);
     return result;
 }
+DesktopWidget* DesktopWidget::createSidebarWidget(QWidget* owner, CardKind kind,
+    const QString& id, int variant, const QString& definitionId)
+{
+    CustomWidgets::Definition custom;
+    if (kind == CardKind::Custom) {
+        const auto definitions = CustomWidgets::load();
+        for (const auto& definition : definitions)
+            if (definition.id == definitionId) {
+                custom = definition;
+                break;
+            }
+        if (custom.id.isEmpty())
+            return nullptr;
+    }
+    auto* widget = new DesktopWidget(owner, kind, false, id, variant, false, true);
+    if (kind == CardKind::Custom) {
+        custom.variant = widget->cardVariant();
+        widget->m_custom = custom;
+        widget->applyCustomContent();
+    }
+    return widget;
+}
+
 QImage DesktopWidget::renderSidebar(int targetWidth, qreal dpr)
 {
     if (width() <= 0 || height() <= 0) return {};

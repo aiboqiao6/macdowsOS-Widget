@@ -869,21 +869,9 @@ QPoint LiquidGlassMenu::preparePopup(const QPoint& position, const QRect& anchor
                 .arg(origin.x()).arg(origin.y())
                 .arg(available.x()).arg(available.y())
                 .arg(available.width()).arg(available.height()));
-        // 弹出路径上不做同步抓屏：它要抓取整个菜单区域并合成下层玻璃快照，
-        // 会把菜单的出现推迟 100 ms 以上。先用壁纸切片立即出图，
-        // 真实捕获在弹出后的第一帧由 refreshBackdrop 补上，期间正处在淡入过程中。
-        const auto material = LiquidGlassStyle::styleFromIndex(settings.value(
-            QStringLiteral("material/style"), LiquidGlassStyle::styleIndex(LiquidGlassStyle::kDefaultStyle)).toInt());
-        const qreal scale = output->devicePixelRatio()
-            * LiquidGlassStyle::menuBackdropScale(material, qMin(1.0f, m_renderScale));
-        const QImage backdrop = LiquidGlassWidget::desktopWallpaper(captureArea, scale);
-        // 保留未合成的壁纸层，避免将下层玻璃的结果写回捕获缓存。
-        m_fallback = backdrop;
-        m_lastBackdrop = backdrop;
         const double beforeSurfaceMs = preparationClock.nsecsElapsed() / 1e6;
         createSurface();
         surfaceMs = preparationClock.nsecsElapsed() / 1e6 - beforeSurfaceMs;
-        m_surface->setBackgroundImage(backdrop);
     }
     RenderDiagnostics::write("menu.prepare.timing", QString("polished_ms=%1 layout_ms=%2 create_surface_ms=%3 total_ms=%4").arg(polishedMs).arg(layoutMs - polishedMs).arg(surfaceMs).arg(preparationClock.nsecsElapsed() / 1e6));
     return origin;
@@ -903,7 +891,6 @@ void LiquidGlassMenu::releaseBackdrop()
     NativeWindows::unregisterGlassWindow(m_registeredWindow);
     m_registeredWindow = 0;
     m_cache.clear();
-    m_fallback = {};
     m_lastBackdrop = {};
 }
 
@@ -992,7 +979,7 @@ void LiquidGlassMenu::refreshBackdrop()
                 refreshBackdrop();
                 return;
             }
-            QImage backdrop = m_cache.merge(std::move(frame), [this]() { return m_fallback; });
+            QImage backdrop = m_cache.merge(std::move(frame));
             if (backdrop.isNull())
                 return;
             LiquidGlassWidget::compositeDesktopGlass(backdrop, area, m_registeredWindow);

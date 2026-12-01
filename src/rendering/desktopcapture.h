@@ -52,7 +52,7 @@ void observeTimingsForTest(QObject* lifetime,
 // 只缓存验证过的外部像素；玻璃合成结果不得写回此缓存，以免产生反馈。
 class Cache {
 public:
-    QImage merge(Frame frame, const std::function<QImage()>& fallback);
+    QImage merge(Frame frame);
     bool current() const;
     void clear();
 private:

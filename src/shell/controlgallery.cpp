@@ -41,7 +41,6 @@ ControlGallery::ControlGallery(QWidget *owner, std::function<void(const QString 
         if (m_closing) hide();
     });
     m_intro->setCacheMode(QMovie::CacheAll);
-    connect(VisualAccessibility::instance(), &VisualAccessibility::changed, this, &ControlGallery::synchronizeMotion);
     connect(m_intro, &QMovie::frameChanged, this, [this] { if (isVisible() && m_category.isEmpty() && m_search->text().isEmpty()) update(); });
     setProperty("windowTransitionsExcluded", true);
     setAccessibleName(QStringLiteral("控制图库"));

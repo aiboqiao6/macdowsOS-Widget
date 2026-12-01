@@ -51,14 +51,18 @@ struct NotificationGlassOptics {
 };
 
 inline constexpr NotificationGlassOptics notificationGlassOptics(float power, bool dark,
-                                                                  float subdued, bool reduceMotion = false) {
+                                                                  float subdued,
+                                                                  float compactDepth = 0.f) {
     const float obscured = std::clamp(subdued, 0.f, 1.f);
-    return {10.f + 10.f * obscured, 8.f, .675f,
+    // Close buttons use the unforced size and were sampled at 20 and 24 points.
+    const float blur = compactDepth > 0 ? 5.f : 10.f;
+    return {blur * (1.f + obscured), 8.f, .675f,
             dark ? .05f * (1.f - obscured) : .2f,
             dark ? .8f : .95f - .07f * obscured,
             dark ? .05f : .1f,
-            reduceMotion ? 0.f : 20.f,
-            -60.f * (power / kRefractionPower), .6f - .18f * obscured};
+            compactDepth > 0 ? .25f * compactDepth : 20.f,
+            (compactDepth > 0 ? -.5f * compactDepth : -60.f) * (power / kRefractionPower),
+            .6f - .18f * obscured};
 }
 
 // 26B131 ControlCenterRecipe.IdiomModifier -> mac (0x195f0ad5c).
@@ -71,9 +75,9 @@ inline constexpr std::array<float, 4> kControlCenterBlurOpacities{1.f, 1.f, 1.f,
 inline constexpr std::array<float, 4> kControlCenterBlurDistances{0.f, 0.f, 0.f, 0.f};
 inline constexpr int kControlCenterMaxBlurLevels = 7;
 inline constexpr float kControlCenterBlurKernelExtent = 3.9206759929656982f;
-inline float controlCenterBlurRadiusTexels(float radius, float deviceScale, bool reduceMotion = false) {
+inline float controlCenterBlurRadiusTexels(float radius, float deviceScale) {
     return std::max(0.f, radius) * kControlCenterBlurRadius / kBlurRadius
-        * std::max(.001f, deviceScale) * kControlCenterBackdropScale * (reduceMotion ? 4.f : 1.f);
+        * std::max(.001f, deviceScale) * kControlCenterBackdropScale;
 }
 inline float controlCenterBlurLod(float radiusTexels) {
     const float radius = std::max(0.f, radiusTexels);
@@ -100,15 +104,13 @@ inline constexpr ControlCenterOptics controlCenterOptics(float innerDepth, float
 }
 
 // ControlCenter MacICExtra: -0.2 on light black, +0.55 on dark white (26B131 0x195f0a3f4).
-// ApplyReducedMotion at 0x195ef6d34 zeros the normalized inner height; no edge lens remains.
 inline ControlCenterOptics controlCenterAccessibleOptics(float innerDepth, float outerDepth, float power,
-                                                        bool dark, bool increasedContrast, bool reduceMotion) {
+                                                        bool dark, bool increasedContrast) {
     auto result = controlCenterOptics(innerDepth, outerDepth, power);
     if (increasedContrast) {
         if (dark) result.white += .55f;
         else result.black -= .2f;
     }
-    if (reduceMotion) result.innerHeight = 0.f;
     return result;
 }
 

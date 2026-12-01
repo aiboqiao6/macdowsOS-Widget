@@ -47,18 +47,9 @@ void WidgetGlass::fit(const QRect &bounds, qreal radius, WId target)
     }
     if (geometry() != bounds) setGeometry(bounds);
     m_target = target;
-    if (targetChanged || !isVisible()) {
-        const QRect area(mapToGlobal(QPoint()), size());
-        setBackgroundImage(fallback(area, devicePixelRatioF() * renderScale()));
-    }
     setGlassObjectGeometry(m_object, {}, QSizeF(bounds.size()));
     setGlassObjectCornerRadius(m_object, float(radius), true);
     if (isVisible()) refresh();
-}
-
-QImage WidgetGlass::fallback(const QRect &area, qreal scale)
-{
-    return LiquidGlassWidget::desktopWallpaper(area, scale);
 }
 
 void WidgetGlass::refresh()
@@ -67,7 +58,8 @@ void WidgetGlass::refresh()
     const QRect bounds(mapToGlobal(QPoint()), size());
     // Keep enough surrounding pixels to present a completed frame while Finder moves.
     constexpr int movePadding = 32;
-    const QRect area = bounds.adjusted(-movePadding, -movePadding, movePadding, movePadding);
+    const QRect area = bounds.adjusted(-movePadding, -movePadding, movePadding, movePadding)
+        .intersected(screen()->geometry());
     const qreal scale = devicePixelRatioF() * renderScale();
     const quint64 generation = m_generation;
     m_pending = true;
@@ -77,7 +69,7 @@ void WidgetGlass::refresh()
             m_pending = false;
             const QRect current(mapToGlobal(QPoint()), size());
             if (!isVisible() || !area.contains(current) || scale != devicePixelRatioF() * renderScale()) return;
-            QImage image = m_cache.merge(std::move(frame), [this, area, scale] { return fallback(area, scale); });
+            QImage image = m_cache.merge(std::move(frame));
             if (image.isNull()) return;
             // The helper sits directly below Finder. Use its own handle here
             // so compositing lower glass never reads this surface back into itself.

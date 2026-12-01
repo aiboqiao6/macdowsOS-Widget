@@ -287,16 +287,14 @@ QImage LiquidGlassWidget::captureDesktopComposite(QScreen* screen, const QRect& 
     const bool targetVisible = excluded && excluded->isVisible();
     const qreal scale = screen->devicePixelRatio() * renderScale;
     const QRect captureArea = targetVisible
-        ? area.adjusted(-48, -48, 48, 48) : area;
+        ? area.adjusted(-48, -48, 48, 48).intersected(screen->geometry()) : area;
     const WId target = excluded && excluded->isVisible() ? excluded->winId() : 0;
     auto frame = DesktopCapture::grab(captureArea, scale, target);
     // 同步捕获期间窗口层级可能变化，失败后重试一次，避免向调用者交付不完整画面。
     if (frame.image.isNull())
         frame = DesktopCapture::grab(captureArea, scale, target);
     DesktopCapture::Cache temporary;
-    QImage image = (excluded ? excluded->m_backdropCache : temporary).merge(std::move(frame), [=]() {
-        return excluded ? excluded->wallpaperBackdrop(captureArea, scale) : QImage();
-    });
+    QImage image = (excluded ? excluded->m_backdropCache : temporary).merge(std::move(frame));
     compositeGlassWindows(image, captureArea, excluded);
     if (!targetVisible || captureArea == area)
         return image;
@@ -324,11 +322,9 @@ void LiquidGlassWidget::requestDesktopComposite(const QRect& area,
     // Only sample real screen pixels within the requested backdrop canvas.
     const QRect captureArea = area.intersected(screen->geometry());
     DesktopCapture::request(captureArea, scale, winId(), this,
-        [this, area, captureArea, scale,
+        [this, area, captureArea,
          completed = std::move(completed)](DesktopCapture::Frame frame) {
-            QImage image = m_backdropCache.merge(
-                std::move(frame),
-                [=]() { return wallpaperBackdrop(captureArea, scale); });
+            QImage image = m_backdropCache.merge(std::move(frame));
             compositeGlassWindows(image, captureArea, this);
             if (!image.isNull() && captureArea != area) {
                 const qreal sx = image.width() / qreal(captureArea.width());
@@ -556,7 +552,7 @@ void LiquidGlassWidget::updateRefreshRate()
     observeFrames = isVisible() && !isMinimized() && m_desktopCaptureEnabled && m_liveBackdropEnabled
                     && !lowPower && !wallpaperOnlyWhenIdle() && !desktopDrag
                     && !m_dragging && !m_systemCaptureActive && !occluded
-                    && m_frameNotificationsEnabled && !centerUsesOpaqueMaterial();
+                    && m_frameNotificationsEnabled;
 #endif
     if (m_frameListenerActive != observeFrames) {
         m_frameListenerActive = observeFrames;
@@ -827,7 +823,7 @@ QRect LiquidGlassWidget::backdropCaptureArea() const
         return frame;
     // The output stays inside the host. Outside the display there is no backdrop to capture.
     const QRect expanded = frame.adjusted(-margin, -margin, margin, margin);
-    return expanded.intersected(display->geometry()).united(frame);
+    return expanded.intersected(display->geometry());
 }
 
 void LiquidGlassWidget::setCompositedBackdrop(const QImage& image, const QRect& area)
@@ -864,7 +860,8 @@ bool LiquidGlassWidget::captureCompositedBackdrop(QScreen* screen)
         return true;
     // 捕获区域预留少量移动余量，并限制为两个在途请求，兼顾拖动响应与像素传输量。
     const int padding = live && !m_dragging ? 0 : (m_dragging ? 96 : 56);
-    const QRect area = backdropCaptureArea().adjusted(-padding, -padding, padding, padding);
+    const QRect area = backdropCaptureArea().adjusted(-padding, -padding, padding, padding)
+        .intersected(screen->geometry());
     const quint64 generation = m_captureGeneration;
     m_frameAvailable = false;
     ++m_capturesInFlight;
@@ -874,7 +871,7 @@ bool LiquidGlassWidget::captureCompositedBackdrop(QScreen* screen)
     const float captureRenderScale = backdropRenderScale();
     const qreal scale = screen->devicePixelRatio() * captureRenderScale;
     DesktopCapture::request(area, scale, winId(), this,
-        [this, area, scale, captureRenderScale, generation](DesktopCapture::Frame frame) {
+        [this, area, captureRenderScale, generation](DesktopCapture::Frame frame) {
         --m_capturesInFlight;
         if (generation != m_captureGeneration || !isVisible() || isMinimized() || !m_desktopCaptureEnabled
             || m_systemCaptureActive || fullyOccluded())
@@ -884,7 +881,7 @@ bool LiquidGlassWidget::captureCompositedBackdrop(QScreen* screen)
             QTimer::singleShot(0, this, &LiquidGlassWidget::captureDesktopBackdrop);
             return;
         }
-        QImage image = m_backdropCache.merge(std::move(frame), [=]() { return wallpaperBackdrop(area, scale); });
+        QImage image = m_backdropCache.merge(std::move(frame));
         if (!image.isNull()) {
             if (m_compositeArea != area || m_compositeCanvas != image) {
                 m_compositeCanvas = std::move(image);
@@ -979,8 +976,7 @@ void LiquidGlassWidget::updateCompositeCrop()
 
 void LiquidGlassWidget::captureDesktopBackdrop()
 {
-    if (!m_desktopCaptureEnabled || !isVisible() || isMinimized() || m_systemCaptureActive
-        || centerUsesOpaqueMaterial())
+    if (!m_desktopCaptureEnabled || !isVisible() || isMinimized() || m_systemCaptureActive)
         return;
     // 换壁纸不会产生窗口层级事件，先确认下方壁纸是否还是同一张。
     const quint64 epoch = wallpaperEpoch();
@@ -1025,12 +1021,7 @@ void LiquidGlassWidget::captureDesktopBackdrop()
     if (!m_frameListenerActive && m_frameNotificationsEnabled && m_liveBackdropEnabled)
         updateRefreshRate();
 
-    if (captureCompositedBackdrop(screen))
-        return;
-
-    QImage sample = wallpaperBackdrop(sampleArea, screen->devicePixelRatio() * backdropRenderScale());
-    compositeGlassWindows(sample, sampleArea, this);
-    setCompositedBackdrop(sample, sampleArea);
+    captureCompositedBackdrop(screen);
 }
 
 QImage LiquidGlassWidget::wallpaperBackdrop(const QRect& area, qreal scale)
@@ -1059,8 +1050,7 @@ void LiquidGlassWidget::showEvent(QShowEvent* event)
         QtGlassFlowScene::showEvent(event);
         return;
     }
-    // 首帧不能依赖异步捕获或遮挡判断；每个窗口先准备当前档位的壁纸背景。
-    if (m_desktopCaptureEnabled) {
+    if (m_desktopCaptureEnabled && wallpaperOnlyWhenIdle()) {
         const QRect sampleArea = backdropCaptureArea();
         setCompositedBackdrop(wallpaperBackdrop(sampleArea, devicePixelRatioF() * backdropRenderScale()), sampleArea);
     }
@@ -1155,11 +1145,6 @@ void LiquidGlassWidget::finishWindowDrag()
     // 立即丢弃拖动或临时置顶期间的旧捕获结果，包括尚未完成的请求。
     m_backdropCache.clear();
     m_compositeCanvas = {};
-    const QRect sampleArea = backdropCaptureArea();
-    QImage fallback = wallpaperBackdrop(sampleArea, devicePixelRatioF() * backdropRenderScale());
-    if (!wallpaperOnlyWhenIdle())
-        compositeGlassWindows(fallback, sampleArea, this);
-    setCompositedBackdrop(fallback, sampleArea);
     updateRefreshRate();
     captureDesktopBackdrop();
     QTimer::singleShot(0, this, &LiquidGlassWidget::refreshBackdropTopology);

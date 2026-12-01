@@ -24,6 +24,7 @@
 #include <QOpenGLExtraFunctions>
 #include <QOpenGLPaintDevice>
 #include <QSurfaceFormat>
+#include <algorithm>
 #include <cmath>
 
 namespace {
@@ -126,7 +127,6 @@ void QtGlassFlowScene::cleanupGL()
     m_snapshotFbo = nullptr;
     delete m_antialiasingFbo;
     m_antialiasingFbo = nullptr;
-    m_antialiasingUnavailable = false;
     m_surfaceSnapshot = {};
     m_frameRevision = 0;
     m_snapshotRevision = 0;
@@ -141,7 +141,6 @@ void QtGlassFlowScene::cleanupGL()
     delete m_blurShader;
     delete m_controlDownsampleShader;
     m_controlDownsampleShader = nullptr;
-    m_controlFloatUnavailable = m_controlMipsUnavailable = false;
     delete m_glassShader;
     m_blitShader = nullptr;
     m_blurShader = nullptr;
@@ -299,8 +298,6 @@ void QtGlassFlowScene::setBackgroundImageFlipped(const QImage &image)
 void QtGlassFlowScene::setBackgroundImageInternal(const QImage &image,
                                                    bool alreadyFlipped, const QRect &sourceRect)
 {
-    if (image.isNull())
-        return;
     const bool pixelsChanged = m_bgImage.cacheKey() != image.cacheKey()
                             || m_bgImageAlreadyFlipped != alreadyFlipped;
     if (!pixelsChanged && m_backgroundSourceRect == sourceRect)
@@ -374,13 +371,15 @@ void QtGlassFlowScene::setControlCenterCompositionEnabled(bool enabled)
     update();
 }
 
-void QtGlassFlowScene::setNotificationObjectMaterial(int index, float subdued, bool card)
+void QtGlassFlowScene::setNotificationObjectMaterial(int index, float subdued, bool card, bool compact)
 {
     auto& object = m_objects[index];
-    if (object.notificationSubdued == subdued && object.notificationCard == card)
+    if (object.notificationSubdued == subdued && object.notificationCard == card
+        && object.notificationCompact == compact)
         return;
     object.notificationSubdued = subdued;
     object.notificationCard = card;
+    object.notificationCompact = compact;
     update();
 }
 
@@ -893,18 +892,8 @@ float QtGlassFlowScene::galleryBlurRadius() const
         + (1.0f - m_liquidGlassTransparency) * float(ShellAppearance::number("widget.galleryFrostBlur"));
 }
 
-bool QtGlassFlowScene::centerUsesOpaqueMaterial() const
-{
-    if (!centerCompositionEnabled() || m_materialStyle != LiquidGlassStyle::Style::LiquidGlass)
-        return false;
-    const QVariant override = qApp->property("desktopReduceTransparency");
-    return override.isValid() ? override.toBool() : VisualAccessibility::instance()->state().reduceTransparency;
-}
-
 int QtGlassFlowScene::backdropSamplingMargin() const
 {
-    if (centerUsesOpaqueMaterial())
-        return 0;
     const bool control = m_controlCenterCompositionEnabled && m_liquidGlassSurface == LiquidGlassStyle::Surface::ContextMenu;
     const bool notification = m_notificationCompositionEnabled && m_liquidGlassSurface == LiquidGlassStyle::Surface::ContextMenu;
     const bool gallery = m_liquidGlassSurface == LiquidGlassStyle::Surface::Gallery;
@@ -919,7 +908,7 @@ int QtGlassFlowScene::backdropSamplingMargin() const
         // Reserve the resolved range even before the notice rows are laid out.
         const float texelsPerPoint = float(devicePixelRatioF()) * scale;
         const auto optics = LiquidGlassStyle::notificationGlassOptics(m_fPower, m_darkModeEnabled,
-            1.f, VisualAccessibility::instance()->state().reduceMotion);
+            1.f);
         const qreal blur = LiquidGlassStyle::controlCenterBlurSupport(
             optics.blurRadius * texelsPerPoint) / texelsPerPoint;
         return qCeil(blur + (optics.refractionHeight > 0 ? qAbs(optics.refractionAmount) : 0));
@@ -940,7 +929,7 @@ int QtGlassFlowScene::backdropSamplingMargin() const
     }
     qreal blurExtent = (radius * m_blurIterations + 1) / (devicePixelRatioF() * scale);
     if (control && m_blurIterations > 0) {
-        const float nativeRadius = LiquidGlassStyle::controlCenterBlurRadiusTexels(m_blurRadius, float(devicePixelRatioF()), VisualAccessibility::instance()->state().reduceMotion);
+        const float nativeRadius = LiquidGlassStyle::controlCenterBlurRadiusTexels(m_blurRadius, float(devicePixelRatioF()));
         const qreal nativeSupport = LiquidGlassStyle::controlCenterBlurSupport(nativeRadius);
         // Keep enough source pixels for the native blur pyramid.
         blurExtent = qMax(blurExtent, (nativeSupport + 1) / (devicePixelRatioF() * scale));
@@ -1008,9 +997,7 @@ bool QtGlassFlowScene::createFBOs(int w, int h)
     const bool nativeControl = m_controlCenterCompositionEnabled
         && m_liquidGlassSurface == LiquidGlassStyle::Surface::ContextMenu
         && m_materialStyle == LiquidGlassStyle::Style::LiquidGlass;
-    const bool floatTexture = context()->format().majorVersion() >= 3
-        || context()->hasExtension(QByteArrayLiteral("GL_ARB_texture_float"));
-    const GLenum storage = nativeControl && floatTexture && !m_controlFloatUnavailable ? GL_RGBA16F : GL_RGBA8;
+    const GLenum storage = nativeControl ? GL_RGBA16F : GL_RGBA8;
     if (m_sceneFbo && m_blurPingFbo && m_sceneFbo->isValid() && m_blurPingFbo->isValid()
         && m_sceneFbo->size() == size && m_blurPingFbo->size() == size
         && m_sceneFbo->format().internalTextureFormat() == storage)
@@ -1026,11 +1013,6 @@ bool QtGlassFlowScene::createFBOs(int w, int h)
         .arg(m_blurPingFbo->handle())
         .arg(m_sceneFbo->isValid()).arg(m_blurPingFbo->isValid()));
     if (!m_sceneFbo->isValid() || !m_blurPingFbo->isValid()) {
-        if (storage == GL_RGBA16F) {
-            m_controlFloatUnavailable = true;
-            reportGlErrors("control-float-fallback");
-            return createFBOs(w, h);
-        }
         destroyFBOs();
         m_blurCacheDirty = true;
         // 瞬时分配失败后自动重试，合并后备定时器，避免静态组件永久停留在纯色帧。
@@ -1061,7 +1043,7 @@ bool QtGlassFlowScene::createFBOs(int w, int h)
 void QtGlassFlowScene::destroyFBOs()
 {
     qDeleteAll(m_controlBlurFbos); m_controlBlurFbos.clear();
-    m_controlMipsReady = m_controlMipsUnavailable = false;
+    m_controlMipsReady = false;
     delete m_sceneFbo; m_sceneFbo = nullptr;
     delete m_blurPingFbo; m_blurPingFbo = nullptr;
 }
@@ -1132,48 +1114,40 @@ void QtGlassFlowScene::loadBackgroundTexture()
 
 void QtGlassFlowScene::renderBackgroundToFbo()
 {
-    if (!m_sceneFbo)
+    if (!m_sceneFbo || !m_bgTexture)
         return;
     m_sceneFbo->bind();
     glViewport(0, 0, m_sceneFbo->width(), m_sceneFbo->height());
-    if (m_bgTexture) {
-        glDisable(GL_BLEND);
-        m_blitShader->bind();
-        glActiveTexture(GL_TEXTURE0);
-        glBindTexture(GL_TEXTURE_2D, m_bgTexture);
-        m_blitShader->setUniformValue("u_texture", 0);
-        m_blitShader->setUniformValue("u_flipY", !m_bgImageAlreadyFlipped);
-        drawFullscreenQuad(m_blitShader);
-        glBindTexture(GL_TEXTURE_2D, 0);
-        m_blitShader->release();
-    } else {
-        glClearColor(0, 0, 0, 1);
-        glClear(GL_COLOR_BUFFER_BIT);
-    }
+    glDisable(GL_BLEND);
+    m_blitShader->bind();
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, m_bgTexture);
+    m_blitShader->setUniformValue("u_texture", 0);
+    m_blitShader->setUniformValue("u_flipY", !m_bgImageAlreadyFlipped);
+    drawFullscreenQuad(m_blitShader);
+    glBindTexture(GL_TEXTURE_2D, 0);
+    m_blitShader->release();
     m_sceneFbo->release();
 }
 
 bool QtGlassFlowScene::runGlassBlurPyramid(float radiusTexels)
 {
     m_controlMipsReady = false;
-    if (m_controlMipsUnavailable || !m_sceneFbo)
+    if (!m_sceneFbo)
         return false;
     GLint textureUnits = 0;
     glGetIntegerv(GL_MAX_TEXTURE_IMAGE_UNITS, &textureUnits);
     if (textureUnits < LiquidGlassStyle::kControlCenterMaxBlurLevels + 2) {
-        m_controlMipsUnavailable = true;
         return false;
     }
     if (!m_controlDownsampleShader) {
         m_controlDownsampleShader = new QOpenGLShaderProgram(this);
         if (!compileProgram(m_controlDownsampleShader, QStringLiteral(":/qtglassflow/shaders/blur_vertex.glsl"),
                             QStringLiteral(":/qtglassflow/shaders/control_downsample_fragment.glsl"))) {
-            m_controlMipsUnavailable = true;
             return false;
         }
     }
     if (!m_controlDownsampleShader->isLinked()) {
-        m_controlMipsUnavailable = true;
         return false;
     }
     const int requested = LiquidGlassStyle::controlCenterBlurLevels(radiusTexels);
@@ -1193,7 +1167,6 @@ bool QtGlassFlowScene::runGlassBlurPyramid(float radiusTexels)
         if (!fbo->isValid()) {
             delete fbo;
             qDeleteAll(m_controlBlurFbos); m_controlBlurFbos.clear();
-            m_controlMipsUnavailable = true;
             return false;
         }
         m_controlBlurFbos.append(fbo);
@@ -1443,14 +1416,6 @@ void QtGlassFlowScene::renderGlassObject(int index)
         const bool menuComposition = m_appKitMenuCompositionEnabled
             && m_materialStyle == LiquidGlassStyle::Style::LiquidGlass;
         m_glassShader->setUniformValue("u_appKitMenuComposition", menuComposition);
-        const bool opaque = centerUsesOpaqueMaterial();
-        m_glassShader->setUniformValue("u_centerOpaque", opaque);
-        if (opaque) {
-            const auto &access = VisualAccessibility::instance()->state();
-            const QColor color = access.highContrastTheme ? access.surface
-                : (m_darkModeEnabled ? QColor(45, 45, 45) : QColor(246, 246, 246));
-            m_glassShader->setUniformValue("u_centerOpaqueColor", color);
-        }
         const bool notificationComposition = m_notificationCompositionEnabled
             && m_materialStyle == LiquidGlassStyle::Style::LiquidGlass;
         m_glassShader->setUniformValue("u_notificationComposition", notificationComposition);
@@ -1465,7 +1430,8 @@ void QtGlassFlowScene::renderGlassObject(int index)
             const float subdued = float(ShellAppearance::number("notificationPanel.subduedStrength"));
             m_glassShader->setUniformValue("u_notificationSubdued", subdued * object.notificationSubdued);
             const auto optics = LiquidGlassStyle::notificationGlassOptics(m_fPower, m_darkModeEnabled,
-                object.notificationSubdued, VisualAccessibility::instance()->state().reduceMotion);
+                object.notificationSubdued,
+                object.notificationCompact ? float(qMin(object.size.width(), object.size.height())) : 0.f);
             const float texelsPerPoint = dpr * backdropRenderScale();
             m_glassShader->setUniformValue("u_notificationCard", object.notificationCard);
             m_glassShader->setUniformValue("u_notificationFace", QVector4D(optics.black, optics.white,
@@ -1495,7 +1461,7 @@ void QtGlassFlowScene::renderGlassObject(int index)
             }
             const auto &access = VisualAccessibility::instance()->state();
             const auto optics = LiquidGlassStyle::controlCenterAccessibleOptics(float(qMin(object.size.width(), object.size.height())),
-                outerDepth, m_fPower, m_darkModeEnabled, access.increasedContrast, access.reduceMotion);
+                outerDepth, m_fPower, m_darkModeEnabled, access.increasedContrast);
             m_glassShader->setUniformValue("u_controlContrastInk", QVector4D(access.ink.redF(), access.ink.greenF(), access.ink.blueF(), 1));
             m_glassShader->setUniformValue("u_controlContrastWidth", access.increasedContrast ? 1.f : 0.f);
             m_glassShader->setUniformValue("u_controlRefraction", QVector4D(optics.innerHeight * dpr, optics.outerHeight * dpr,
@@ -1508,7 +1474,7 @@ void QtGlassFlowScene::renderGlassObject(int index)
             m_glassShader->setUniformValue("u_controlSpecularBias", specular.colorBias);
             m_glassShader->setUniformValue("u_controlOriginalTex", 1);
             m_glassShader->setUniformValue("u_controlOriginalFlipY", !m_bgImageAlreadyFlipped);
-            const float radius = m_blurIterations > 0 ? LiquidGlassStyle::controlCenterBlurRadiusTexels(m_blurRadius, dpr, access.reduceMotion) : 0.f;
+            const float radius = m_blurIterations > 0 ? LiquidGlassStyle::controlCenterBlurRadiusTexels(m_blurRadius, dpr) : 0.f;
             m_glassShader->setUniformValue("u_controlBlurRadius", radius);
             const auto &alpha = LiquidGlassStyle::kControlCenterBlurOpacities;
             m_glassShader->setUniformValue("u_controlBlurAlpha", QVector4D(alpha[0], alpha[0]-alpha[1], alpha[1]-alpha[2], alpha[2]-alpha[3]));
@@ -1516,7 +1482,6 @@ void QtGlassFlowScene::renderGlassObject(int index)
             m_glassShader->setUniformValue("u_controlBlurDistances", QVector4D(distance[0]*dpr, distance[1]*dpr, distance[2]*dpr, distance[3]*dpr));
         }
         if (controlComposition || notificationComposition) {
-            m_glassShader->setUniformValue("u_controlMipsEnabled", m_controlMipsReady);
             m_glassShader->setUniformValue("u_controlMaxLod", float(m_controlBlurFbos.size()));
             GLint units[LiquidGlassStyle::kControlCenterMaxBlurLevels];
             for (int i = 0; i < LiquidGlassStyle::kControlCenterMaxBlurLevels; ++i)
@@ -1731,36 +1696,33 @@ bool QtGlassFlowScene::prepareAntialiasingTarget(const QSize& nativeSize)
         m_antialiasingFbo = nullptr;
         return false;
     }
-    if (m_antialiasingUnavailable)
-        return false;
     if (m_antialiasingFbo && m_antialiasingFbo->size() == nativeSize)
         return true;
     delete m_antialiasingFbo;
     m_antialiasingFbo = nullptr;
     if (QOpenGLFramebufferObject::hasOpenGLFramebufferBlit()) {
+        QOpenGLFramebufferObjectFormat format;
+        format.setAttachment(QOpenGLFramebufferObject::CombinedDepthStencil);
+        format.setInternalTextureFormat(GL_RGBA8);
         GLint maximum = 0;
         glGetIntegerv(GL_MAX_SAMPLES, &maximum);
-        for (int samples = qMin(8, maximum); samples >= 2; samples /= 2) {
-            QOpenGLFramebufferObjectFormat format;
-            format.setAttachment(QOpenGLFramebufferObject::CombinedDepthStencil);
-            format.setInternalTextureFormat(GL_RGBA8);
-            format.setSamples(samples);
-            auto* target = new QOpenGLFramebufferObject(nativeSize, format);
-            if (target->isValid() && target->format().samples() >= 2) {
-                m_antialiasingFbo = target;
-                return true;
-            }
-            delete target;
+        if (maximum < 2)
+            return false;
+        format.setSamples(qMin(8, maximum));
+        auto* target = new QOpenGLFramebufferObject(nativeSize, format);
+        if (target->isValid() && target->format().samples() == format.samples()) {
+            m_antialiasingFbo = target;
+            return true;
         }
+        delete target;
     }
-    // 不支持多重采样的驱动保留原生绘制，后续帧不重复申请失败的目标。
-    m_antialiasingUnavailable = true;
-    RenderDiagnostics::write("render.image-aa.unavailable", QStringLiteral("MSAA unavailable"));
+    RenderDiagnostics::write("render.image-aa.unavailable", QStringLiteral("Requested MSAA target unavailable"));
     return false;
 }
 
 void QtGlassFlowScene::paintGL()
 {
+    m_frameComplete = false;
     QElapsedTimer frameCosts;
     const bool finishStages = m_measureFrameStages && qEnvironmentVariableIsSet("WIDGET_PROFILE_SYNC_GPU");
     if (m_measureFrameStages) frameCosts.start();
@@ -1784,13 +1746,13 @@ void QtGlassFlowScene::paintGL()
     const bool nativeNotification = m_notificationCompositionEnabled
         && m_liquidGlassSurface == LiquidGlassStyle::Surface::ContextMenu
         && m_materialStyle == LiquidGlassStyle::Style::LiquidGlass;
-    const bool requiresBackdrop = m_liquidGlassSurface == LiquidGlassStyle::Surface::Gallery ||
-        (m_liquidGlassSurface == LiquidGlassStyle::Surface::ContextMenu &&
-         (m_controlCenterCompositionEnabled || m_appKitMenuCompositionEnabled || nativeNotification));
-    const bool opaqueCenter = centerUsesOpaqueMaterial();
-    const bool targetsReady = m_gpuReady && (opaqueCenter || createFBOs(backdropSize.width(), backdropSize.height()));
+    const bool requiresBackdrop = m_glassRenderingEnabled && std::any_of(
+        m_objects.cbegin(), m_objects.cend(), [](const GlassObject& object) {
+            return object.visible && !object.size.isEmpty() && object.opacity > 0;
+        });
+    const bool targetsReady = m_gpuReady && createFBOs(backdropSize.width(), backdropSize.height());
 
-    if (m_glassRenderingEnabled && targetsReady && !opaqueCenter && (!requiresBackdrop || !m_bgImage.isNull())) {
+    if (m_glassRenderingEnabled && targetsReady && (!requiresBackdrop || !m_bgImage.isNull())) {
         if (m_bgDirty)
             loadBackgroundTexture();
         updateConnections();
@@ -1799,23 +1761,30 @@ void QtGlassFlowScene::paintGL()
         if (m_blurCacheDirty) {
             renderBackgroundToFbo();
             m_controlMipsReady = false;
+            m_blurCacheDirty = false;
             if (nativeControl) {
                 const float radius = m_blurIterations > 0
-                    ? LiquidGlassStyle::controlCenterBlurRadiusTexels(m_blurRadius, float(dpr),
-                        VisualAccessibility::instance()->state().reduceMotion) : 0.f;
-                runGlassBlurPyramid(radius);
+                    ? LiquidGlassStyle::controlCenterBlurRadiusTexels(m_blurRadius, float(dpr)) : 0.f;
+                m_blurCacheDirty = !runGlassBlurPyramid(radius);
             } else if (nativeNotification) {
                 const auto optics = LiquidGlassStyle::notificationGlassOptics(m_fPower, m_darkModeEnabled, 1.f);
-                runGlassBlurPyramid(optics.blurRadius * float(dpr) * backdropScale);
+                m_blurCacheDirty = !runGlassBlurPyramid(optics.blurRadius * float(dpr) * backdropScale);
             } else
                 runBlurPass(backdropScale);
-            m_blurCacheDirty = false;
         }
     }
 
     if (finishStages) glFinish();
     if (m_measureFrameStages) m_lastFrameStagesNs[1] = frameCosts.nsecsElapsed();
     const bool multisampled = prepareAntialiasingTarget(nativeSize);
+    if ((m_imageAntialiasingEnabled && !multisampled)
+        || (requiresBackdrop && (!targetsReady || m_bgImage.isNull() || !m_bgTexture
+             || ((nativeControl || nativeNotification) && !m_controlMipsReady)))) {
+        glBindFramebuffer(GL_FRAMEBUFFER, defaultFramebufferObject());
+        glClearColor(0, 0, 0, 0);
+        glClear(GL_COLOR_BUFFER_BIT);
+        return;
+    }
     glBindFramebuffer(GL_FRAMEBUFFER, multisampled ? m_antialiasingFbo->handle()
                                                  : defaultFramebufferObject());
     if (multisampled)
@@ -1825,9 +1794,8 @@ void QtGlassFlowScene::paintGL()
     glDisable(GL_SCISSOR_TEST);
     glClearColor(0, 0, 0, 0);
     glClear(GL_COLOR_BUFFER_BIT);
-    if (m_glassRenderingEnabled && targetsReady
-        && (opaqueCenter || ((!requiresBackdrop || m_bgTexture)
-                             && (!(nativeControl || nativeNotification) || m_controlMipsReady)))) {
+    if (m_glassRenderingEnabled && targetsReady && (!requiresBackdrop || m_bgTexture)
+        && (!(nativeControl || nativeNotification) || m_controlMipsReady)) {
         for (int i = 0; i < m_objects.size(); ++i)
             if (i != m_topmostGlassObject) renderGlassObject(i);
         renderGlassObject(m_topmostGlassObject);
@@ -1867,6 +1835,7 @@ void QtGlassFlowScene::paintGL()
     reportGlErrors("overlay-paint");
     if (finishStages) glFinish();
     if (m_measureFrameStages) m_lastFrameStagesNs[3] = frameCosts.nsecsElapsed();
+    m_frameComplete = true;
     ++m_frameRevision;
     if (RenderDiagnostics::enabled() && m_diagnosticsClock.elapsed() >= 5000) {
         const qint64 elapsed = m_diagnosticsClock.restart();
@@ -1884,7 +1853,7 @@ void QtGlassFlowScene::paintGL()
 
 QImage QtGlassFlowScene::surfaceSnapshot(bool nativeResolution)
 {
-    if (!isValid() || m_frameRevision == 0)
+    if (!isValid() || !m_frameComplete)
         return {};
     const QSize expectedNative(qRound(width() * devicePixelRatioF()), qRound(height() * devicePixelRatioF()));
     if (m_snapshotRevision == m_frameRevision && !m_surfaceSnapshot.isNull()
@@ -1900,7 +1869,7 @@ QImage QtGlassFlowScene::surfaceSnapshot(bool nativeResolution)
     {
         RenderDiagnostics::write("gl.make-current.failed", QString("surface=0x%1 contextValid=%2")
             .arg(quintptr(this), 0, 16).arg(context() && context()->isValid()), 1000);
-        return m_surfaceSnapshot;
+        return {};
     }
     const QSize native(qRound(width() * devicePixelRatioF()), qRound(height() * devicePixelRatioF()));
     // 快照不放大原生帧缓冲；超采样只用于玻璃与背景处理，避免重叠卡片重复缩放。
@@ -1913,7 +1882,7 @@ QImage QtGlassFlowScene::surfaceSnapshot(bool nativeResolution)
     if (canBlit)
         glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &drawFramebuffer);
     glBindFramebuffer(GL_FRAMEBUFFER, defaultFramebufferObject());
-    if (canBlit) {
+    if (canBlit && reduced != native) {
         if (!m_snapshotFbo || m_snapshotFbo->size() != reduced) {
             delete m_snapshotFbo;
             m_snapshotFbo = new QOpenGLFramebufferObject(reduced);
@@ -1928,10 +1897,12 @@ QImage QtGlassFlowScene::surfaceSnapshot(bool nativeResolution)
             readSize = reduced;
         }
     }
-    QImage pixels(readSize, QImage::Format_RGBA8888_Premultiplied);
-    {
+    QImage pixels;
+    if (readSize == reduced) {
+        pixels = QImage(readSize, QImage::Format_RGBA8888_Premultiplied);
         PixelTransferScope transfer(this, false);
-        glReadPixels(0, 0, readSize.width(), readSize.height(), GL_RGBA, GL_UNSIGNED_BYTE, pixels.bits());
+        if (!pixels.isNull())
+            glReadPixels(0, 0, readSize.width(), readSize.height(), GL_RGBA, GL_UNSIGNED_BYTE, pixels.bits());
         reportGlErrors("snapshot-read");
     }
     if (canBlit) {
@@ -1944,13 +1915,13 @@ QImage QtGlassFlowScene::surfaceSnapshot(bool nativeResolution)
     doneCurrent();
     if (previous && previousSurface)
         previous->makeCurrent(previousSurface);
+    if (pixels.isNull())
+        return {};
 #if QT_VERSION >= QT_VERSION_CHECK(6, 9, 0)
     pixels = pixels.flipped(Qt::Vertical);
 #else
     pixels = pixels.mirrored(false, true);
 #endif
-    if (pixels.size() != reduced)
-        pixels = pixels.scaled(reduced, Qt::IgnoreAspectRatio, Qt::FastTransformation);
     m_surfaceSnapshot = std::move(pixels);
     m_snapshotRevision = m_frameRevision;
     ++m_snapshotReadbacks;

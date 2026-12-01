@@ -21,13 +21,11 @@ struct FinderShellMenuSession;
 class NativeShell : public QObject, public QAbstractNativeEventFilter
 {
     Q_OBJECT
-    Q_PROPERTY(bool backdropAvailable READ backdropAvailable NOTIFY backdropAvailableChanged)
     Q_PROPERTY(QVariantMap transferProgress READ transferProgress NOTIFY transferProgressChanged)
     Q_PROPERTY(QVariantList transferPlaceholders READ transferPlaceholders NOTIFY transferPlaceholdersChanged)
 public:
     explicit NativeShell(QObject *parent = nullptr);
     ~NativeShell() override;
-    bool backdropAvailable() const { return m_backdropAvailable; }
     QVariantMap transferProgress() const;
     QVariantList transferPlaceholders() const;
     Q_INVOKABLE QString transferKey(const QString &url) const;
@@ -60,7 +58,6 @@ public:
     bool nativeEventFilter(const QByteArray &eventType, void *message, qintptr *result) override;
 signals:
     void filesChanged();
-    void backdropAvailableChanged();
     void transferProgressChanged();
     void transferPlaceholdersChanged();
     void renameRequested(const QString &path, const QString &name);
@@ -81,12 +78,11 @@ private:
     void notifyFilesChanged();
     void applyBackdrop();
     void updateShadow();
-    bool updateAcrylic();
+    void updateSidebarGlass();
     QPointer<QQuickWindow> m_window;
     QQuickWindow *m_shadowWindow = nullptr;
     WidgetGlass *m_glassWindow = nullptr;
     quintptr m_owner = 0;
-    bool m_backdropAvailable = false;
     QSize m_cornerSize;
     int m_cornerRadius = -1;
     bool m_comInitialized = false;

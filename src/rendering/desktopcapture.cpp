@@ -1,4 +1,6 @@
 #include "desktopcapture.h"
+#include <algorithm>
+#include <exception>
 #include "nativewindows.h"
 #include "renderdiagnostics.h"
 #include <QPainter>
@@ -58,11 +60,14 @@ qint64 threadCpuNsForTest() {
     return 0;
 }
 #endif
-void logCaptureFailure(const char *stage, quintptr target = 0) {
+void logCaptureFailure(const char *stage, quintptr target = 0, quint32 error = 0) {
     QString details = QString("target=0x%1").arg(target, 0, 16);
 #ifdef Q_OS_WIN
-    // 在异常处理块中记录捕获失败的 HRESULT，便于排查回退至壁纸的原因。
-    details += QString(" HRESULT=0x%1").arg(quint32(winrt::to_hresult()), 8, 16, QLatin1Char('0'));
+    // 记录捕获失败，便于定位无法交付完整桌面帧的原因。
+    if (!error && std::current_exception())
+        error = quint32(winrt::to_hresult());
+    if (error)
+        details += QString(" HRESULT=0x%1").arg(error, 8, 16, QLatin1Char('0'));
 #endif
     RenderDiagnostics::write(QString("capture.failure/%1").arg(stage), details, 1000);
 }
@@ -451,20 +456,25 @@ class WindowCaptureStream final {
         D3D_FEATURE_LEVEL featureLevel{};
         const D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0,
                                             D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_10_0};
-        winrt::check_hresult(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr,
+        const HRESULT createDevice = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr,
                                                D3D11_CREATE_DEVICE_BGRA_SUPPORT, levels,
                                                UINT(std::size(levels)), D3D11_SDK_VERSION,
-                                               &m_d3dDevice, &featureLevel, &m_d3dContext));
+                                               &m_d3dDevice, &featureLevel, &m_d3dContext);
+        if (FAILED(createDevice)) {
+            logCaptureFailure("d3d11-device", reinterpret_cast<quintptr>(m_window), quint32(createDevice));
+            return;
+        }
         ComPtr<IDXGIDevice> dxgiDevice;
-        winrt::check_hresult(m_d3dDevice.As(&dxgiDevice));
+        if (FAILED(m_d3dDevice.As(&dxgiDevice)))
+            return;
         if (SUCCEEDED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED,
                                         m_d2dFactory.GetAddressOf())) &&
             SUCCEEDED(m_d2dFactory->CreateDevice(dxgiDevice.Get(), &m_d2dDevice))) {
             m_d2dDevice->CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE, &m_d2dContext);
         }
         winrt::com_ptr<IInspectable> inspectable;
-        winrt::check_hresult(
-            CreateDirect3D11DeviceFromDXGIDevice(dxgiDevice.Get(), inspectable.put()));
+        if (FAILED(CreateDirect3D11DeviceFromDXGIDevice(dxgiDevice.Get(), inspectable.put())))
+            return;
         m_device = inspectable.as<wdx11::IDirect3DDevice>();
 
         auto interop =
@@ -589,7 +599,8 @@ class WindowCaptureStream final {
             frame.Surface()
                 .as<::Windows::Graphics::DirectX::Direct3D11::IDirect3DDxgiInterfaceAccess>();
         ComPtr<ID3D11Texture2D> texture;
-        winrt::check_hresult(access->GetInterface(__uuidof(ID3D11Texture2D), &texture));
+        if (FAILED(access->GetInterface(__uuidof(ID3D11Texture2D), &texture)))
+            return {};
         D3D11_TEXTURE2D_DESC description{};
         texture->GetDesc(&description);
         int effectiveWidth = qMin(int(description.Width), contentSize.Width);
@@ -677,6 +688,11 @@ class WindowCaptureStream final {
             readbackClock.start();
         }
 #endif
+        if (outputSize.isValid() && outputSize != QSize(int(cropWidth), int(cropHeight))
+            && !scaledOnGpu) {
+            logCaptureFailure("d2d-scale", reinterpret_cast<quintptr>(m_window));
+            return {};
+        }
         if (!m_staging || readWidth != m_stagingWidth || readHeight != m_stagingHeight) {
             D3D11_TEXTURE2D_DESC stagingDescription = description;
             stagingDescription.Width = readWidth;
@@ -688,8 +704,8 @@ class WindowCaptureStream final {
             stagingDescription.ArraySize = 1;
             stagingDescription.MipLevels = 1;
             m_staging.Reset();
-            winrt::check_hresult(
-                m_d3dDevice->CreateTexture2D(&stagingDescription, nullptr, &m_staging));
+            if (FAILED(m_d3dDevice->CreateTexture2D(&stagingDescription, nullptr, &m_staging)))
+                return {};
             m_stagingWidth = readWidth;
             m_stagingHeight = readHeight;
         }
@@ -701,16 +717,12 @@ class WindowCaptureStream final {
                                                 &sourceBox);
         }
         D3D11_MAPPED_SUBRESOURCE mapped{};
-        winrt::check_hresult(m_d3dContext->Map(m_staging.Get(), 0, D3D11_MAP_READ, 0, &mapped));
+        if (FAILED(m_d3dContext->Map(m_staging.Get(), 0, D3D11_MAP_READ, 0, &mapped)))
+            return {};
         const QImage mappedImage(static_cast<const uchar *>(mapped.pData), int(readWidth),
                                  int(readHeight), qsizetype(mapped.RowPitch),
                                  QImage::Format_ARGB32);
-        QImage result;
-        if (outputSize.isValid() && outputSize != mappedImage.size())
-            result =
-                mappedImage.scaled(outputSize, Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
-        else
-            result = mappedImage.copy();
+        QImage result = mappedImage.copy();
         m_d3dContext->Unmap(m_staging.Get(), 0);
 #ifdef QT_TESTLIB_LIB
         if (activeTestTiming) {
@@ -829,20 +841,15 @@ captureWindowGraphics(HWND window, const QRect &windowBounds, const QRect &reque
 
 TargetReconstruction
 reconstructTarget(QImage &image, const QVector<CapturePart> &parts, WId target,
-                  const NativeWindows::Stack &stack, bool fullArea = false,
+                  const NativeWindows::Stack &stack,
                   const std::shared_ptr<FrameNotifications> &notifications = {}) {
     TargetReconstruction result;
     const int targetIndex = target ? NativeWindows::indexOf(stack, target) : -1;
     if (targetIndex < 0 || image.isNull())
         return result;
-    QRect targetBounds = stack.at(targetIndex).bounds;
-    if (fullArea) {
-        // Moving settings windows crop at delivery time. Rebuild the entire requested
-        // desktop area from windows below the target, including the overscan margin.
-        targetBounds = {};
-        for (const auto &part : parts)
-            targetBounds |= part.source;
-    }
+    QRect targetBounds;
+    for (const auto &part : parts)
+        targetBounds |= part.source;
     for (const CapturePart &part : parts)
         result.target += projectToCapture(targetBounds, part);
 #ifdef Q_OS_WIN
@@ -878,7 +885,7 @@ reconstructTarget(QImage &image, const QVector<CapturePart> &parts, WId target,
                                   desktopCaptureBounds, captureOutputSize, notifications);
         // 纯黑和纯白都是有效画面，不能据此判定 WGC 失败并替换为旧帧。
         if (captured.pixels.isNull()) {
-            // 先尝试两个桌面宿主，均不能捕获时才回退至壁纸文件，以兼容动态壁纸。
+            // Keep looking for a capturable desktop host.
             if (!lower.desktop)
                 remaining -= paintRegion;
             continue;
@@ -922,31 +929,21 @@ Plan capturePlan(const QVector<CapturePart> &parts, const QSize &size, WId targe
     const auto hash = [&plan](quint64 value) {
         plan.scene = (plan.scene ^ value) * 1099511628211ull;
     };
-    for (int i = 0; i < stack.size(); ++i) {
+    for (int i = targetIndex + 1; i < stack.size(); ++i) {
         const auto &window = stack.at(i);
-        if (window.id == target)
-            continue;
-        // 先从 GDI 捕获图中剔除本进程的玻璃窗口，再单独合成下层玻璃，避免重复叠加产生反馈。
+        // Targeted captures reconstruct the lower scene independently of
+        // windows above it. Exclude those only in a screen capture.
         if (window.excluded) {
-            // The targeted path rebuilds from separate lower windows. Registered
-            // glass is layered back on the UI thread and creates no hole in that base.
             if (targetIndex < 0 || !NativeWindows::isGlassWindow(window.id))
                 for (const auto &part : parts)
                     plan.valid -= projectToCapture(window.bounds, part);
             continue;
         }
-        bool intersects = false;
-        for (const auto &part : parts) {
-            // 阴影和圆角可能超出窗口矩形，遮挡范围需保守扩展。
-            const QRect bounds = window.bounds.adjusted(-16, -16, 16, 16);
-            if (!bounds.intersects(part.source))
-                continue;
-            intersects = true;
-            // 透明桌面覆盖层不能按整块矩形视为不透明遮挡，否则会误删真正的下层窗口像素。
-            if (i < targetIndex && window.opaque)
-                plan.valid -= projectToCapture(bounds, part);
-        }
-        if (i > targetIndex && intersects) {
+        const QRect bounds = window.bounds.adjusted(-16, -16, 16, 16);
+        const bool intersects = std::any_of(parts.cbegin(), parts.cend(), [&](const CapturePart &part) {
+            return bounds.intersects(part.source);
+        });
+        if (intersects) {
             // 窗口移动只改变位置，不改变捕获源身份；只跟踪与当前裁剪区域相关的窗口。
             plan.topology = (plan.topology ^ quint64(window.id)) * 1099511628211ull;
             hash(window.id);
@@ -984,18 +981,12 @@ DesktopCapture::Frame grabFrame(const QVector<CapturePart> &parts, const QSize &
         (targetMayMove ? queued.targetBounds.size() != before.targetBounds.size()
                        : queued.targetBounds != before.targetBounds))
         return {};
-    if ((queued.valid & before.valid).isEmpty()) {
-        QImage blank(size, QImage::Format_RGB32);
-        blank.fill(Qt::black);
-        return {std::move(blank),    {},     area,
-                before.scene,        target, scale,
-                before.targetBounds, false,  target ? before.topology : 0,
-                targetMayMove};
-    }
+    if ((queued.valid & before.valid).isEmpty())
+        return {};
     const bool targeted = target && NativeWindows::indexOf(beforeStack, target) >= 0;
     QImage image;
     if (targeted) {
-        // 只重建目标矩形内可验证的下层窗口像素，剩余区域由稳定壁纸缓存补齐。
+        // Only pixels written by the capture are marked valid.
         image = QImage(size, QImage::Format_RGB32);
         image.fill(Qt::black);
     } else {
@@ -1005,7 +996,7 @@ DesktopCapture::Frame grabFrame(const QVector<CapturePart> &parts, const QSize &
     if (activeTestTiming) stageClock.restart();
 #endif
     const TargetReconstruction reconstructed =
-        reconstructTarget(image, parts, target, beforeStack, targetMayMove, notifications);
+        reconstructTarget(image, parts, target, beforeStack, notifications);
 #ifdef QT_TESTLIB_LIB
     if (activeTestTiming) activeTestTiming->reconstructionNs += stageClock.nsecsElapsed();
 #endif
@@ -1363,41 +1354,16 @@ bool DesktopCapture::Cache::current() const {
     return current.scene && (topology ? topology == current.topology : scene == current.scene);
 }
 
-QImage DesktopCapture::Cache::merge(Frame frame, const std::function<QImage()> &fallback) {
+QImage DesktopCapture::Cache::merge(Frame frame) {
     // 异步回调交付前已验证窗口层级，此处复用结果以减少每帧枚举开销。
     if (!frame.validated && !validate(frame))
         return {};
+    if (frame.image.isNull())
+        return {};
     if (area != frame.area || image.size() != frame.image.size() || scene != frame.scene) {
-        const QImage previous = image;
-        const QRect previousArea = area;
-        const bool sameScene = scene == frame.scene;
-        // 完整有效的新帧会覆盖全部像素，直接共享，省去随后立即被丢弃的壁纸分配与填充。
-        const bool complete = frame.valid == QRegion(frame.image.rect());
-        const QImage base = complete ? frame.image : fallback();
-        image = complete ? frame.image
-                         : (base.isNull() ? QImage()
-                                          : base.scaled(frame.image.size(), Qt::IgnoreAspectRatio,
-                                                        Qt::SmoothTransformation)
-                                                .convertToFormat(QImage::Format_RGB32));
-        if (image.isNull()) {
-            image = QImage(frame.image.size(), QImage::Format_RGB32);
-            image.fill(Qt::black);
-        }
-        if (!complete && sameScene && !previous.isNull() && previousArea.intersects(frame.area)) {
-            const QRect overlap = previousArea.intersected(frame.area);
-            const qreal oldX = previous.width() / qreal(previousArea.width());
-            const qreal oldY = previous.height() / qreal(previousArea.height());
-            const qreal newX = image.width() / qreal(frame.area.width());
-            const qreal newY = image.height() / qreal(frame.area.height());
-            QPainter painter(&image);
-            painter.drawImage(QRectF((overlap.x() - frame.area.x()) * newX,
-                                     (overlap.y() - frame.area.y()) * newY, overlap.width() * newX,
-                                     overlap.height() * newY),
-                              previous,
-                              QRectF((overlap.x() - previousArea.x()) * oldX,
-                                     (overlap.y() - previousArea.y()) * oldY,
-                                     overlap.width() * oldX, overlap.height() * oldY));
-        }
+        if (frame.valid != QRegion(frame.image.rect()))
+            return {};
+        image = frame.image;
         area = frame.area;
         scene = frame.scene;
         recentlyCovered = {};

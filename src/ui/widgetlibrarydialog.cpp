@@ -371,10 +371,15 @@ protected:
     void mouseReleaseEvent(QMouseEvent* event) override
     {
         if (event->button() == Qt::LeftButton) {
-            const bool dropped = m_dragging && m_press.x() >= 0;
+            const bool pressed = m_press.x() >= 0;
+            const bool dropped = m_dragging && pressed;
             const QPoint position = event->globalPosition().toPoint();
             cancelDrag();
-            if (dropped && !m_owner->geometry().contains(position)) {
+            const int kind = m_cardKind * 100 + m_cardVariant;
+            if (!dropped && pressed && rect().contains(event->pos()) && m_owner->sidebarTarget()) {
+                m_owner->addToSidebar(kind, m_custom.id);
+            } else if (dropped && !m_owner->geometry().contains(position)
+                       && !m_owner->addToSidebar(kind, m_custom.id, position)) {
                 if (m_custom.id.isEmpty())
                     m_owner->notifyWidgetDropped(m_cardKind * 100 + m_cardVariant, position);
                 else
@@ -399,7 +404,9 @@ protected:
             m_owner->notifyWidgetDragStarted(m_cardKind * 100 + m_cardVariant);
         }
         const QPoint position = event->globalPosition().toPoint();
-        m_owner->notifyWidgetDragPreview(m_cardKind * 100 + m_cardVariant, position, !m_owner->geometry().contains(position));
+        const auto* sidebar = m_owner->sidebarTarget();
+        m_owner->notifyWidgetDragPreview(m_cardKind * 100 + m_cardVariant, position,
+            !m_owner->geometry().contains(position) && (!sidebar || !sidebar->geometry().contains(position)));
         event->accept();
     }
 
@@ -882,13 +889,44 @@ int WidgetLibraryDialog::tileColumnCount() const
                      / (scaled(kPreviewCell) + scaled(kPreviewGap)), 8);
 }
 
+void WidgetLibraryDialog::setSidebarTarget(QWidget* target,
+    std::function<void(int, const QString&, const QPoint&)> add)
+{
+    if (m_sidebarTarget != target && isVisible())
+        hide();
+    m_sidebarTarget = target;
+    m_addToSidebar = std::move(add);
+}
+
+bool WidgetLibraryDialog::addToSidebar(int kind, const QString& definitionId, const QPoint& position)
+{
+    if (!m_sidebarTarget || !m_sidebarTarget->isVisible() || !m_addToSidebar ||
+        (!position.isNull() && !m_sidebarTarget->geometry().contains(position)))
+        return false;
+    m_addToSidebar(kind, definitionId, position);
+    return true;
+}
+
+QScreen* WidgetLibraryDialog::galleryScreen() const
+{
+    if (m_sidebarTarget)
+        return m_sidebarTarget->screen();
+    auto* screen = QGuiApplication::screenAt(isVisible() && m_desktopPrepared
+        ? geometry().center() : QCursor::pos());
+    return screen ? screen : QGuiApplication::primaryScreen();
+}
+
+QRect WidgetLibraryDialog::galleryArea(QScreen* screen) const
+{
+    QRect area = screen ? screen->availableGeometry() : QRect(0, 0, 1280, 800);
+    if (m_sidebarTarget && m_sidebarTarget->geometry().left() - area.left() >= 640)
+        area.setRight(m_sidebarTarget->geometry().left() - 1);
+    return area;
+}
+
 void WidgetLibraryDialog::updateScreenLayout() {
-    QScreen *screen = isVisible() && m_desktopPrepared
-                          ? QGuiApplication::screenAt(geometry().center())
-                          : QGuiApplication::screenAt(QCursor::pos());
-    if (!screen)
-        screen = QGuiApplication::primaryScreen();
-    const QRect area = screen ? screen->availableGeometry() : QRect(0, 0, 1280, 800);
+    QScreen* screen = galleryScreen();
+    const QRect area = galleryArea(screen);
     const qreal newScale = fittedScaleForArea(
         area, AppSettings().value(QStringLiteral("appearance/scale"), 1.0).toDouble());
     const QSize preferred(qMax(1, qRound(kGalleryWidth * newScale)),
@@ -1191,13 +1229,11 @@ void WidgetLibraryDialog::prepareBackdrop()
     selectCategory(0);
     preparePanelOpening();
     timing.stage("category-layer");
-    QScreen* screen = QGuiApplication::screenAt(QCursor::pos());
-    if (!screen)
-        screen = QGuiApplication::primaryScreen();
+    QScreen* screen = galleryScreen();
     if (!screen)
         return;
 
-    const QRect area = screen->availableGeometry();
+    const QRect area = galleryArea(screen);
     const int targetWidth = m_preferredSize.width();
     const int targetHeight = m_preferredSize.height();
     setMinimumSize(qMin(scaled(340), targetWidth), qMin(scaled(240), targetHeight));
@@ -1236,8 +1272,14 @@ void WidgetLibraryDialog::prepareBackdropCanvas(QScreen* screen)
     const int margin = backdropSamplingMargin();
     m_backdropCaptureRect = slideArea.adjusted(-margin, -margin, margin, margin).intersected(display);
     const qreal scale = screen->devicePixelRatio() * qMin(1.0f, renderScale());
-    m_backdropCanvas = desktopWallpaper(m_backdropCaptureRect, scale);
-    compositeDesktopGlass(m_backdropCanvas, m_backdropCaptureRect, internalWinId());
+    if (liveBackdropEnabled()) {
+        m_backdropCanvas = captureDesktopComposite(screen, m_backdropCaptureRect, nullptr, qMin(1.0f, renderScale()));
+    } else {
+        m_backdropCanvas = desktopWallpaper(m_backdropCaptureRect, scale);
+        compositeDesktopGlass(m_backdropCanvas, m_backdropCaptureRect, internalWinId());
+    }
+    if (m_backdropCanvas.isNull())
+        setBackgroundImage({});
     m_lastBackdropGeometry = {};
     updateBackdropFrame();
 }
@@ -1310,6 +1352,8 @@ void WidgetLibraryDialog::hideEvent(QHideEvent* event)
     m_hiddenApplicationWindows.clear();
     m_desktopPrepared = false;
     m_initialBackdropPending = false;
+    m_sidebarTarget.clear();
+    m_addToSidebar = {};
 }
 
 void WidgetLibraryDialog::showEvent(QShowEvent *event) {

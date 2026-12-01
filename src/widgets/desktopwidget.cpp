@@ -50,10 +50,11 @@ QList<DesktopWidget*> DesktopWidget::s_instances;
 QPointer<LiquidGlassMenu> DesktopWidget::s_contextMenu;
 
 DesktopWidget::DesktopWidget(QWidget* parent, CardKind kind, bool ownsTray,
-                             const QString& instanceId, int variant, bool previewOnly)
+                             const QString& instanceId, int variant, bool previewOnly, bool sidebarOnly)
     : LiquidGlassWidget(parent), m_cardKind(kind),
       m_cardVariant(normalizedVariant(kind, variant)),
       m_previewOnly(previewOnly),
+      m_sidebarOnly(sidebarOnly),
       m_instanceId(instanceId.isEmpty()
                         ? QUuid::createUuid().toString(QUuid::WithoutBraces)
                         : instanceId)
@@ -64,7 +65,7 @@ DesktopWidget::DesktopWidget(QWidget* parent, CardKind kind, bool ownsTray,
     if (m_hostDeviceName.isEmpty())
         m_hostDeviceName = QStringLiteral("本机");
     // Offline previews must never participate in live group updates or persistence.
-    if (!m_previewOnly)
+    if (!m_previewOnly && !m_sidebarOnly)
         s_instances.append(this);
     AppSettings settings;
     const qreal scalePreference = settings.value(QStringLiteral("appearance/scale"), 1.0).toDouble();
@@ -86,6 +87,10 @@ DesktopWidget::DesktopWidget(QWidget* parent, CardKind kind, bool ownsTray,
         setDesktopLayerEnabled(false);
         return;
     }
+    if (m_sidebarOnly) {
+        setDesktopCaptureEnabled(false);
+        setDesktopLayerEnabled(false);
+    }
     // 时钟保持低频连续动画以插值秒针；静态卡片由数据变化触发绘制。
     const bool digitalClock = m_cardKind == CardKind::Clock && (m_cardVariant == 2 || m_cardVariant == 8);
     setAnimationEnabled(m_cardKind == CardKind::Clock && !digitalClock);
@@ -103,7 +108,8 @@ DesktopWidget::DesktopWidget(QWidget* parent, CardKind kind, bool ownsTray,
     const qreal savedRenderQuality = qBound<qreal>(0.5,
         settings.value(QStringLiteral("performance/renderScale"), 0.60).toDouble(), 1.5);
     setRenderScale(float(savedRenderQuality));
-    setMouseThroughEnabled(savedMouseThrough);
+    if (!m_sidebarOnly)
+        setMouseThroughEnabled(savedMouseThrough);
     setLowPowerRefreshEnabled(savedLowPowerRefresh);
     setLiveBackdropEnabled(savedLiveBackdrop);
     setGlobalFontSmoothing(settings.value(QStringLiteral("appearance/fontSmoothing"), 4).toInt());
@@ -183,6 +189,8 @@ DesktopWidget::DesktopWidget(QWidget* parent, CardKind kind, bool ownsTray,
             m_weatherCityId = savedCityId;
             refreshWeather();
         }
+        if (m_sidebarOnly)
+            return;
         const qreal scale = qBound<qreal>(0.40, current.value(QStringLiteral("appearance/scale"), 1.0).toDouble(), 2.0);
         if (!qFuzzyCompare(desktopScale(scale), m_widgetScale))
             applyScale(scale);
@@ -208,9 +216,11 @@ DesktopWidget::DesktopWidget(QWidget* parent, CardKind kind, bool ownsTray,
     });
     m_settingsTimer.start();
 
-    if (!m_hasSavedPosition)
-        moveToGroupPosition();
-    captureDesktopBackdrop();
+    if (!m_sidebarOnly) {
+        if (!m_hasSavedPosition)
+            moveToGroupPosition();
+        captureDesktopBackdrop();
+    }
     if (m_cardKind == CardKind::Battery)
         refreshBattery();
 }
@@ -219,7 +229,7 @@ DesktopWidget::~DesktopWidget()
 {
     NativeWindows::restoreApplicationWindows(m_dragHiddenWindows);
     m_dragHiddenWindows.clear();
-    if (!m_previewOnly) {
+    if (!m_previewOnly && !m_sidebarOnly) {
         s_instances.removeAll(this);
         updateTrayVisibilityLabel();
         updateRearrangeLabel();

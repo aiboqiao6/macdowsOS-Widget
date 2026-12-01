@@ -489,7 +489,6 @@ class MacAlertSurface final : public QtGlassFlowScene {
         m_pending = false;
         m_cache.clear();
         m_last = {};
-        m_fallback = {};
     }
     void fit() {
         setGeometry(m_host->rect());
@@ -507,16 +506,6 @@ class MacAlertSurface final : public QtGlassFlowScene {
         m_unchanged = 0;
         m_frameAvailable = false;
         m_timer.setInterval(m_frameNotificationsActive ? 100 : 33);
-        const QRect area = captureArea();
-        const qreal scale = devicePixelRatioF() * renderScale();
-        m_fallback = LiquidGlassWidget::desktopWallpaper(area, scale);
-        if (m_fallback.isNull()) {
-            m_fallback = QImage(QSize(qMax(1, qRound(area.width() * scale)),
-                                      qMax(1, qRound(area.height() * scale))),
-                                QImage::Format_ARGB32_Premultiplied);
-            m_fallback.fill(QColor(80, 80, 80));
-        }
-        setBackgroundImage(m_fallback);
         QTimer::singleShot(0, this, [this] { refreshBackdrop(); });
     }
     void refreshBackdrop() {
@@ -539,7 +528,7 @@ class MacAlertSurface final : public QtGlassFlowScene {
                     resetBackdrop();
                     return;
                 }
-                QImage image = m_cache.merge(std::move(frame), [this] { return m_fallback; });
+                QImage image = m_cache.merge(std::move(frame));
                 if (image.isNull())
                     return;
                 LiquidGlassWidget::compositeDesktopGlass(image, area, id);
@@ -560,7 +549,7 @@ class MacAlertSurface final : public QtGlassFlowScene {
     MacDialog *m_host;
     QTimer m_timer;
     DesktopCapture::Cache m_cache;
-    QImage m_fallback, m_last;
+    QImage m_last;
     quint64 m_generation = 0;
     bool m_pending = false;
     bool m_frameNotificationsActive = false, m_frameAvailable = false;

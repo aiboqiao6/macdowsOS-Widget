@@ -1,3 +1,4 @@
+#include "platform/visualaccessibility.h"
 #include "controlcenter.h"
 #include "controlgallery.h"
 #include "controllayout.h"
@@ -32,6 +33,7 @@
 #include <QUrl>
 #include <QtMath>
 #include <QWheelEvent>
+#include <QCursor>
 #include <algorithm>
 #include <array>
 namespace {
@@ -428,7 +430,6 @@ ControlCenter::ControlCenter(SystemControls *system, std::function<void(const QS
                     synchronizeDetailHeight();
                 update();
             });
-    connect(VisualAccessibility::instance(), &VisualAccessibility::changed, this, &ControlCenter::settleDisabledMotion);
     m_heightAnimation.setEasingCurve(QEasingCurve::Linear);
     connect(&m_heightAnimation, &QVariantAnimation::valueChanged, this, [this](const QVariant& height) {
         const auto state = ControlMotion::sample(m_heightStart, m_heightInitialVelocity, m_heightTarget,
@@ -495,10 +496,9 @@ QStringList ControlCenter::availableControls() const {
     auto ids = defaultControls();
     const auto &state = m_system->snapshot();
     if (state.initialized) {
-        if (!state.wifiAvailable) ids.removeAll("wifi");
-        if (!state.bluetoothAvailable) ids.removeAll("bluetooth");
-        if (!state.audioAvailable) { ids.removeAll("sound"); ids.removeAll("mute"); }
-        if (!state.brightnessAvailable) ids.removeAll("display");
+        // Temporary device loss changes the controls' enabled state, not the grid.
+        // Battery and energy mode describe hardware-specific capabilities.
+        if (!state.audioAvailable) ids.removeAll("mute");
         if (!state.hasBattery) ids.removeAll("battery");
         if (!state.energySaverKnown) ids.removeAll("energyMode");
     }
@@ -1153,6 +1153,8 @@ void ControlCenter::paintOverlay(QPainter &p) {
     p.save();
     p.scale(m_scale, m_scale);
     p.setRenderHints(QPainter::Antialiasing | QPainter::SmoothPixmapTransform);
+    m_paintHoverId = m_hits.value(m_hover).id;
+    m_paintFocusId = m_hits.value(m_keyboard).id;
     m_hits.clear();
     if (m_detail.isEmpty()) {
         for (const auto &t : m_tiles) {
@@ -1222,10 +1224,23 @@ void ControlCenter::paintOverlay(QPainter &p) {
     }
     if (m_dismissing || (m_animation.state() != QAbstractAnimation::Stopped && (m_progress < .85 || m_springTarget == 0)))
         m_hits.clear();
+    if (!m_detail.isEmpty()) {
+        for (auto &hit : m_hits)
+            hit.rect = hit.rect.intersected(m_current);
+        m_hits.removeIf([](const auto &hit) { return hit.rect.isEmpty(); });
+    }
+    m_keyboard = -1;
+    for (int i = 0; i < m_hits.size(); ++i) {
+        if (!m_paintFocusId.isEmpty() && m_hits.at(i).id == m_paintFocusId) {
+            m_keyboard = i;
+            break;
+        }
+    }
     if (m_scale != 1)
         for (auto &hit : m_hits) {
             hit.rect = QRectF(hit.rect.topLeft() * m_scale, hit.rect.size() * m_scale);
         }
+    m_hover = underMouse() ? hitAt(mapFromGlobal(QCursor::pos())) : -1;
     p.restore();
 }
 void ControlCenter::requestToggle(const QString &id) {
@@ -1289,8 +1304,7 @@ qreal ControlCenter::layoutDetail(QPainter *p, const QString &id) {
         if (!hit.isEmpty()) addHit(hit, key, name, std::move(action), enabled);
     };
     const auto hovered = [&](const QString &key) {
-        return (m_hover >= 0 && m_hover < m_hits.size() && m_hits[m_hover].id == key)
-            || (m_keyboard >= 0 && m_keyboard < m_hits.size() && m_hits[m_keyboard].id == key);
+        return !key.isEmpty() && (m_paintHoverId == key || m_paintFocusId == key);
     };
     const auto hoverRow = [&](const QRectF &rect, const QString &key) {
         if (!p || !hovered(key)) return;
@@ -1359,7 +1373,9 @@ qreal ControlCenter::layoutDetail(QPainter *p, const QString &id) {
             label(*p, QRectF(left, rect.top(), width, rowHeight),
                   QFontMetricsF(face).elidedText(name, Qt::ElideRight, width), textSize, false, foreground);
         }
-        registerHit(rect, key, name, std::move(action), enabled);
+        const QString accessibleName = battery >= 0 && battery <= 100
+            ? QStringLiteral("%1 %2%").arg(name).arg(battery) : name;
+        registerHit(rect, key, accessibleName, std::move(action), enabled);
     };
     if (p) {
         // Expanded native modules use a quiet small header, without a visible back chevron.
@@ -1475,17 +1491,19 @@ qreal ControlCenter::layoutDetail(QPainter *p, const QString &id) {
         if (!state.audioError.isEmpty()) textRow(state.audioError, {}, {}, true);
     } else if (id == "display") {
         const qreal gap = 14 * u;
-        const QStringList names{QStringLiteral("深色模式")};
-        const qreal cellWidth = qMax(0., (body.width() + 10 * u - (names.size() - 1) * gap) / names.size());
-        const QStringList icons{QStringLiteral("dark"), QStringLiteral("night"), QStringLiteral("true-tone")};
+        const QStringList names{QStringLiteral("深色模式"), QStringLiteral("夜间模式")};
+        const QStringList icons{QStringLiteral("dark"), QStringLiteral("night")};
+        // Match the native columns for the two display actions available on Windows.
+        const qreal cellWidth = qMax(0., (body.width() + 10 * u - 2 * gap) / 3);
         const qreal diameter = 36 * u;
         const int captionSize = qRound(12 * u);
         const qreal captionHeight = qMax(14.5 * u, metrics.textHeight(QStringLiteral("打开"), captionSize, cellWidth));
         qreal cellHeight = diameter + 4 * u + captionHeight * 2;
-        for (int i = 0; i < names.size(); ++i)
-            cellHeight = qMax(cellHeight, diameter + 4 * u + qMax(captionHeight, metrics.textHeight(names[i], captionSize, cellWidth)) + captionHeight);
+        for (const auto &name : names)
+            cellHeight = qMax(cellHeight, diameter + 4 * u + qMax(captionHeight, metrics.textHeight(name, captionSize, cellWidth)) + captionHeight);
         for (int i = 0; i < names.size(); ++i) {
-            const bool active = i == 0 && ShellPreferences::instance()->dark();
+            const bool darkMode = i == 0;
+            const bool active = darkMode && ShellPreferences::instance()->dark();
             const QRectF cell(body.left() - 5 * u + i * (cellWidth + gap), y - m_detailScroll, cellWidth, cellHeight);
             if (p && cell.intersects(viewport)) {
                 const QRectF badge(cell.center().x() - diameter / 2, cell.top(), diameter, diameter);
@@ -1494,16 +1512,17 @@ qreal ControlCenter::layoutDetail(QPainter *p, const QString &id) {
                 glyph(*p, badge.adjusted(8 * u, 8 * u, -8 * u, -8 * u), icons[i], active ? QColor(18, 23, 28) : ink());
                 const qreal nameHeight = qMax(captionHeight, metrics.textHeight(names[i], captionSize, cellWidth));
                 label(*p, QRectF(cell.left(), badge.bottom() + 4 * u, cellWidth, nameHeight), names[i], captionSize, false,
-                      i == 2 ? mutedInk() : ink(), Qt::AlignCenter | Qt::TextWordWrap);
+                      ink(), Qt::AlignCenter | Qt::TextWordWrap);
                 label(*p, QRectF(cell.left(), badge.bottom() + 4 * u + nameHeight, cellWidth, captionHeight),
-                      i == 0 ? (active ? QStringLiteral("打开") : QStringLiteral("关闭"))
-                             : i == 1 ? QStringLiteral("设置…") : QStringLiteral("不支持"),
+                      darkMode ? (active ? QStringLiteral("打开") : QStringLiteral("关闭")) : QStringLiteral("设置…"),
                       captionSize, false, mutedInk(), Qt::AlignCenter);
             }
-            registerHit(cell, "displayOption:" + icons[i], names[i], [this, i] {
-                if (i == 0) requestToggle("dark");
-                else if (i == 1) SystemControls::openSettings("night");
-            }, i != 2);
+            registerHit(cell, "displayOption:" + icons[i], names[i], [this, darkMode] {
+                if (darkMode)
+                    requestToggle("dark");
+                else
+                    SystemControls::openSettings("night");
+            });
         }
         y += cellHeight;
         if (!state.brightnessAvailable && !state.displayError.isEmpty()) textRow(state.displayError, {}, {}, true);
@@ -1616,7 +1635,8 @@ void ControlCenter::activateControl(const QString &id) {
         auto *prefs = ShellPreferences::instance();
         prefs->setValue("shell/dock/autoHide", !prefs->value("shell/dock/autoHide").toBool());
     } else if (id == "dark") requestToggle(id);
-    else if (id == "mute") m_system->request(SystemControls::Command::Mute, !m_system->snapshot().muted);
+    else if (id == "mute" && m_system->snapshot().audioAvailable)
+        m_system->request(SystemControls::Command::Mute, !m_system->snapshot().muted);
     else if (id == "lock") SystemControls::lockScreen();
     else if (id == "settings") SystemControls::openSettings("windows");
     else if (id == "input") SystemControls::openSettings("input");

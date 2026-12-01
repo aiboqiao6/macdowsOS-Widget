@@ -1,4 +1,5 @@
 #include "notificationpanel.h"
+#include "app/appsettings.h"
 #include "menubarwindow.h"
 #include "shellappearance.h"
 #include "shellpreferences.h"
@@ -21,6 +22,7 @@
 #include <QScreen>
 #include <QScopedValueRollback>
 #include <QToolTip>
+#include <QUuid>
 #include <QWheelEvent>
 #include <algorithm>
 #include <cmath>
@@ -46,7 +48,7 @@ bool panelAnimationsEnabled() {
     return ShellPreferences::instance()->motion() && !qApp->property("windowMotionDisabled").toBool();
 }
 bool panelMotionEnabled() {
-    return panelAnimationsEnabled() && !ShellMotion::reduced();
+    return panelAnimationsEnabled();
 }
 
 NotificationGrouping groupingMode(const QVariantMap &preferences, const QString &appId) {
@@ -168,6 +170,15 @@ NotificationPanel::NotificationPanel(NotificationStore *store,
     m_buttonFade.setEasingCurve(hoverSpring);
     connect(&m_panelMotion, &QVariantAnimation::valueChanged, this, [this](const QVariant &value) {
         const qreal elapsed = value.toReal();
+        if (!m_gesturePresentation.isEmpty()) {
+            const int last = m_gesturePresentation.size() - 1;
+            const qreal frame = qBound(0., elapsed * 60., qreal(last));
+            const int i = qFloor(frame);
+            const qreal step = m_gesturePresentation.at(qMin(i + 1, last)) - m_gesturePresentation.at(i);
+            m_presentationVelocity = 60 * step;
+            applyPresentation(m_gesturePresentation.at(i) + (frame - i) * step);
+            return;
+        }
         const qreal slow = m_presentationSlow * std::exp(-groupSpringSlowRate * elapsed);
         const qreal fast = m_presentationFast * std::exp(-groupSpringFastRate * elapsed);
         m_presentationVelocity = -groupSpringSlowRate * slow - groupSpringFastRate * fast;
@@ -175,6 +186,7 @@ NotificationPanel::NotificationPanel(NotificationStore *store,
     });
     connect(&m_panelMotion, &QVariantAnimation::finished, this, [this] {
         m_presentationVelocity = 0;
+        m_gesturePresentation.clear();
         applyPresentation(m_presentationTarget);
         if (m_closing)
             hide();
@@ -210,6 +222,9 @@ NotificationPanel::NotificationPanel(NotificationStore *store,
         update();
     });
     connect(&m_removal, &QVariantAnimation::finished, this, &NotificationPanel::finishRemoval);
+    m_horizontalScrollEnd.setSingleShot(true);
+    m_horizontalScrollEnd.setInterval(120);
+    connect(&m_horizontalScrollEnd, &QTimer::timeout, this, [this] { finishHorizontalScroll(true); });
     m_noticeSwipeReturn.setStartValue(1.);
     m_noticeSwipeReturn.setEndValue(0.);
     connect(&m_noticeSwipeReturn, &QVariantAnimation::valueChanged, this, [this] {
@@ -220,10 +235,6 @@ NotificationPanel::NotificationPanel(NotificationStore *store,
         m_returningSwipe = {};
         updateHitsAndGlass();
         update();
-    });
-    connect(VisualAccessibility::instance(), &VisualAccessibility::changed, this, [this] {
-        if (!panelMotionEnabled())
-            settleMotion();
     });
     setGlassObjectVisible(0, false);
     setNotificationCompositionEnabled(true);
@@ -255,7 +266,8 @@ NotificationPanel::NotificationPanel(NotificationStore *store,
             });
 }
 bool NotificationPanel::isOutsidePressExempt(const QPoint &point) const {
-    return m_menuBar && m_menuBar->isItemAt("clock", point);
+    return (m_menuBar && m_menuBar->isItemAt("clock", point))
+        || DesktopWidget::sidebarLibraryContains(this, point);
 }
 
 void NotificationPanel::open(QScreen *target, const QRect &clockAnchor) {
@@ -275,6 +287,7 @@ void NotificationPanel::open(QScreen *target, const QRect &clockAnchor) {
         : clockAnchor.bottom() + 1;
     const int top = qBound(viewport.top(), barBottom + gap, viewport.bottom());
     const bool wasVisible = isVisible();
+    finishHorizontalScroll(false);
     m_panelMotion.stop();
     m_closing = false;
     if (!wasVisible) {
@@ -295,12 +308,16 @@ void NotificationPanel::open(QScreen *target, const QRect &clockAnchor) {
 void NotificationPanel::dismiss() {
     if (!isVisible() || m_closing)
         return;
+    m_horizontalScrollEnd.stop();
+    m_horizontalScroll = HorizontalScroll::None;
+    m_noticeSwipe = {};
     m_closing = true;
     animatePresentation(0);
 }
 
 void NotificationPanel::animatePresentation(qreal target) {
     m_panelMotion.stop();
+    m_gesturePresentation.clear();
     const qreal displacement = m_presentation - target;
     if (!panelMotionEnabled() || (qFuzzyIsNull(displacement) && qFuzzyIsNull(m_presentationVelocity))) {
         m_presentationVelocity = 0;
@@ -313,12 +330,39 @@ void NotificationPanel::animatePresentation(qreal target) {
     m_presentationSlow = (m_presentationVelocity + groupSpringFastRate * displacement)
         / (groupSpringFastRate - groupSpringSlowRate);
     m_presentationFast = displacement - m_presentationSlow;
-    const int duration = groupSpringDuration();
+    startPresentationClock(groupSpringDuration() / 1000.);
+}
+
+void NotificationPanel::animateGesturePresentation(qreal target) {
+    if (!panelMotionEnabled()) {
+        animatePresentation(target);
+        return;
+    }
+    m_panelMotion.stop();
+    m_presentationTarget = target;
+    m_gesturePresentation = {m_presentation};
+    const bool opening = target == 1;
+    qreal q = opening ? m_presentation : 1 - m_presentation;
+    qreal velocity = opening ? m_presentationVelocity : -m_presentationVelocity;
+    // NotificationCenter 26B131 FluidSpringAnimator release step (0x100211574).
+    for (int frame = 0; frame < 240; ++frame) {
+        const qreal nextVelocity = .695 * velocity + 2 * (1 - q);
+        q += nextVelocity / 60;
+        velocity = .85 * nextVelocity - .8 * (q - 1);
+        if (q >= 1 || (qAbs(velocity) < .01 && qAbs(1 - q) < .001))
+            break;
+        m_gesturePresentation.append(qBound(0., opening ? q : 1 - q, 1.));
+    }
+    m_gesturePresentation.append(target);
+    startPresentationClock((m_gesturePresentation.size() - 1) / 60.);
+}
+
+void NotificationPanel::startPresentationClock(qreal seconds) {
     {
         const QSignalBlocker configuring(&m_panelMotion);
-        m_panelMotion.setDuration(duration);
+        m_panelMotion.setDuration(qMax(1, qRound(seconds * 1000)));
         m_panelMotion.setStartValue(0.);
-        m_panelMotion.setEndValue(duration / 1000.);
+        m_panelMotion.setEndValue(seconds);
         m_panelMotion.setCurrentTime(0);
     }
     m_panelMotion.start();
@@ -380,17 +424,92 @@ void NotificationPanel::refreshCards() {
                 order.append(source->instanceId());
     m_cards.clear();
     const QStringList names = {"电池", "天气", "时钟", "词典", "音乐", "倒数日", "自定义组件"};
-    for (const QString &id : order)
-        for (auto *source : sources)
-            if (source->instanceId() == id) {
-                const int span = WidgetGeometry::gridColumnSpan(source->cardKind(), source->cardVariant());
-                m_cards.append({id, names.value(int(source->cardKind())),
-                                source->renderSidebar(cardWidth(span), devicePixelRatioF()), source, span});
-                break;
+    const auto instances = ShellPreferences::instance()->value("shell/sidebar/instances").toMap();
+    for (auto it = m_sidebarInstances.begin(); it != m_sidebarInstances.end();) {
+        const auto spec = instances.value(it.key()).toMap();
+        if (spec.isEmpty() || !order.contains(it.key())
+            || it.value()->cardVariant() != spec.value("variant").toInt()) {
+            it.value()->deleteLater();
+            it = m_sidebarInstances.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    for (const QString &id : order) {
+        DesktopWidget *source = nullptr;
+        if (instances.contains(id)) {
+            source = m_sidebarInstances.value(id);
+            if (!source) {
+                const auto spec = instances.value(id).toMap();
+                const int kind = spec.value("kind", -1).toInt();
+                if (kind < 0 || kind > int(DesktopWidget::CardKind::Custom))
+                    continue;
+                source = DesktopWidget::createSidebarWidget(this, DesktopWidget::CardKind(kind), id,
+                    spec.value("variant").toInt(), spec.value("definition").toString());
+                if (source)
+                    m_sidebarInstances.insert(id, source);
             }
+        } else {
+            for (auto *desktopWidget : sources)
+                if (desktopWidget->instanceId() == id) {
+                    source = desktopWidget;
+                    break;
+                }
+        }
+        if (!source)
+            continue;
+        const int span = WidgetGeometry::gridColumnSpan(source->cardKind(), source->cardVariant());
+        m_cards.append({id, names.value(int(source->cardKind())),
+                        source->renderSidebar(cardWidth(span), devicePixelRatioF()), source, span});
+    }
     setProperty("sidebarWidgetCount", m_cards.size());
     rebuild();
 }
+bool NotificationPanel::saveSidebarWidgets(const QStringList &order, const QVariantMap &instances) {
+    AppSettings settings;
+    settings.setValue("shell/sidebar/widgets", order);
+    settings.setValue("shell/sidebar/instances", instances);
+    settings.setValue("shell/sidebar/customized", true);
+    if (!settings.sync()) {
+        QToolTip::showText(QCursor::pos(), QStringLiteral("无法保存侧栏小组件"), this);
+        return false;
+    }
+    ShellPreferences::instance()->reload();
+    return true;
+}
+
+void NotificationPanel::addLibraryWidget(int encodedKind, const QString &definitionId, const QPoint &position) {
+    const int kind = encodedKind / 100;
+    if (kind < 0 || kind > int(DesktopWidget::CardKind::Custom))
+        return;
+    const auto cardKind = DesktopWidget::CardKind(kind);
+    const int variant = WidgetGeometry::normalizedVariant(cardKind, encodedKind % 100);
+    const QString id = QUuid::createUuid().toString(QUuid::WithoutBraces);
+    auto *source = DesktopWidget::createSidebarWidget(this, cardKind, id, variant, definitionId);
+    if (!source) {
+        QToolTip::showText(QCursor::pos(), QStringLiteral("此自定义组件已从组件库移除"), this);
+        return;
+    }
+    m_sidebarInstances.insert(id, source);
+    QStringList order;
+    for (const auto &card : std::as_const(m_cards))
+        order.append(card.id);
+    const auto point = mapFromGlobal(position);
+    const auto *row = position.isNull() ? nullptr : widgetRowAt(point, true);
+    order.insert(row ? row->index : order.size(), id);
+    auto instances = ShellPreferences::instance()->value("shell/sidebar/instances").toMap();
+    instances.insert(id, QVariantMap{{"kind", kind}, {"variant", variant}, {"definition", definitionId}});
+    const auto positions = widgetPositions(m_rows, true);
+    if (!saveSidebarWidgets(order, instances)) {
+        m_sidebarInstances.remove(id);
+        source->deleteLater();
+        return;
+    }
+    animateWidgetGrid(widgetOffsets(positions), {});
+    updateHitsAndGlass();
+    update();
+}
+
 void NotificationPanel::rebuild(bool animateIncoming) {
     if (!isVisible())
         return;
@@ -401,7 +520,6 @@ void NotificationPanel::rebuild(bool animateIncoming) {
         return;
     }
     if (panelAnimationsEnabled() && !m_closing) {
-        const bool fades = ShellMotion::reduced();
         QSet<QString> remaining;
         for (const auto &notice : notices)
             remaining.insert(notice.id);
@@ -411,14 +529,13 @@ void NotificationPanel::rebuild(bool animateIncoming) {
                 if (!remaining.contains(id) && !m_removing.contains(id)) {
                     const bool swipe = m_noticeSwipe.committing && m_noticeSwipe.ids.contains(id);
                     const qreal direction = swipe && layoutDirection() == Qt::RightToLeft ? -1 : 1;
-                    const CardTransition target = fades ? CardTransition{0, 0} : CardTransition{direction, 1};
+                    const CardTransition target{direction, 1};
                     m_removing.insert(id, {currentNoticeTransition(id), target});
                     m_insertions.remove(id);
                 }
             }
         }
         if (!m_removing.isEmpty()) {
-            m_removalFades = fades;
             m_removalRemaining = std::move(remaining);
         }
     }
@@ -462,10 +579,9 @@ void NotificationPanel::beginInsertions(const QVector<DesktopNotification> &noti
     }
 
     bool inserted = false;
-    const bool fades = ShellMotion::reduced();
     for (const auto &notice : notices) {
         if (!previous.contains(notice.id)) {
-            m_insertions.insert(notice.id, {now, fades});
+            m_insertions.insert(notice.id, {now});
             inserted = true;
         }
     }
@@ -483,7 +599,7 @@ NotificationPanel::CardTransition NotificationPanel::insertionTransition(const Q
         return {};
     const qreal elapsed = m_insertion.currentTime() - insertion->startTime;
     const qreal progress = listSpringProgress(elapsed / groupSpringDuration());
-    return insertion->fades ? CardTransition{0, progress} : CardTransition{1 - progress, 1};
+    return {1 - progress, 1};
 }
 
 void NotificationPanel::finishRemoval() {
@@ -497,7 +613,6 @@ void NotificationPanel::finishRemoval() {
         m_footerClear.reset();
     }
     m_clearingAll = false;
-    m_removalFades = false;
     const auto notices = m_store->notifications();
     beginInsertions(notices);
     m_notices = notices;
@@ -834,7 +949,7 @@ void NotificationPanel::updateRemovalLayout() {
 }
 
 qreal NotificationPanel::removalLayoutProgress() const {
-    return m_removing.isEmpty() || m_removalFades ? 0 : m_removal.currentValue().toReal();
+    return m_removing.isEmpty() ? 0 : m_removal.currentValue().toReal();
 }
 
 qreal NotificationPanel::widgetRemovalOffset() const {
@@ -960,17 +1075,20 @@ void NotificationPanel::updateHitsAndGlass() {
             if (m_draggingWidget && card.id == m_dragWidget)
                 break;
             addHit(hit, widgetGridKey(row), card.name, [source = card.source] {
-                if (source) {
+                if (source && !source->isSidebarOnly()) {
                     source->show();
                     source->raise();
                 }
             });
+            if (m_widgetRemoveTarget == card.id) {
+                addHit(dismissButton(r).intersected(viewport), "removeWidget:" + card.id,
+                       QStringLiteral("从侧栏移除"), [this, id = card.id] { removeSidebarWidget(id); });
+            }
             break;
         }
         case RowType::EditWidgets:
             addHit(hit, widgetGridKey(row), QStringLiteral("添加或编辑小组件"), [this] {
-                dismiss();
-                m_action("library");
+                DesktopWidget::openSidebarLibrary(this);
             });
             break;
         }
@@ -998,7 +1116,7 @@ void NotificationPanel::updateGlass() {
     const qreal widgetRadius = ShellAppearance::number("widget.cornerRadius");
     int shapeCount = 0;
     const auto shape = [&](const QRectF &r, const QRectF &viewport, float radius, bool continuous = false,
-                           float opacity = 1.f, float subdued = 0.f, bool card = false) {
+                           float opacity = 1.f, float subdued = 0.f, bool card = false, bool compact = false) {
         if (opacity <= 0 || !r.intersects(viewport))
             return;
         if (shapeCount == m_shapes.size())
@@ -1009,7 +1127,7 @@ void NotificationPanel::updateGlass() {
         setGlassObjectCornerRadius(index, radius);
         setGlassObjectContinuousCorners(index, continuous);
         setGlassObjectOpacity(index, opacity);
-        setNotificationObjectMaterial(index, subdued, card);
+        setNotificationObjectMaterial(index, subdued, card, compact);
         setGlassObjectVisible(index, true);
     };
 
@@ -1031,7 +1149,7 @@ void NotificationPanel::updateGlass() {
             shape(r, noticeViewport, r.height() / 2, false, transitionOpacity(row), 1);
             break;
         case RowType::ClearFooter:
-            shape(r, noticeViewport, r.height() / 2, false, transitionOpacity(row), 0, true);
+            shape(r, noticeViewport, r.height() / 2, false, transitionOpacity(row), 0, true, true);
             break;
         case RowType::Widget:
             if (&row != draggedWidget)
@@ -1049,15 +1167,24 @@ void NotificationPanel::updateGlass() {
             * row.contentOpacity * transitionOpacity(row);
         const QRectF button = dismissButton(displayRect(row));
         // The native small close button requests the notification glass with forceSubdued.
-        shape(button, noticeViewport, button.height() / 2, false, opacity, 1, true);
+        shape(button, noticeViewport, button.height() / 2, false, opacity, 1, true, true);
     }
     if (draggedWidget)
         shape(draggedWidgetRect(), widgetViewport, widgetRadius);
+    else if (!m_widgetRemoveTarget.isEmpty()) {
+        for (const auto &row : std::as_const(m_rows)) {
+            if (row.type != RowType::Widget || m_cards[row.index].id != m_widgetRemoveTarget)
+                continue;
+            const QRectF button = dismissButton(displayRect(row));
+            shape(button, widgetViewport, button.height() / 2, false, 1, 1, true, true);
+            break;
+        }
+    }
     if (!headerViewport.isEmpty()) {
         // ExpandedHistoryHeaderView supplies Regular glass to its 20-point clear control.
         const QRectF clear = clearButton();
         const qreal opacity = m_clearingAll ? 1 - m_removal.currentValue().toReal() : 1;
-        shape(clear, headerViewport, clear.height() / 2, false, opacity, 0, true);
+        shape(clear, headerViewport, clear.height() / 2, false, opacity, 0, true, true);
     }
     for (int i = shapeCount; i < m_shapes.size(); ++i)
         setGlassObjectVisible(m_shapes[i], false);
@@ -1269,6 +1396,10 @@ void NotificationPanel::paintOverlay(QPainter &p) {
             break;
         case RowType::Widget:
             p.drawImage(r, m_cards[row.index].image);
+            if (m_widgetRemoveTarget == m_cards[row.index].id) {
+                const QRectF close = dismissButton(r);
+                glyph(p, close.adjusted(5, 5, -5, -5), "close");
+            }
             break;
         }
         p.restore();
@@ -1472,8 +1603,44 @@ void NotificationPanel::moveWidget(const QString &id, qsizetype destination) {
     prefs->setValue("shell/sidebar/customized", true);
 }
 
-void NotificationPanel::prepareNoticeSwipe(const QMouseEvent &event) {
-    const int hit = hitAt(event.position());
+void NotificationPanel::removeSidebarWidget(const QString &id) {
+    QStringList order;
+    for (const auto &card : std::as_const(m_cards))
+        if (card.id != id)
+            order.append(card.id);
+    auto *prefs = ShellPreferences::instance();
+    auto instances = prefs->value("shell/sidebar/instances").toMap();
+    instances.remove(id);
+    saveSidebarWidgets(order, instances);
+    m_widgetRemoveTarget.clear();
+    refreshCards();
+}
+
+void NotificationPanel::updateWidgetRemoveTarget(const QPointF &position, Qt::KeyboardModifiers modifiers) {
+    QString target;
+    if (modifiers.testFlag(Qt::AltModifier) && !m_draggingWidget) {
+        // Keep the affordance active while moving from the widget to its offset button.
+        for (const auto &row : std::as_const(m_rows)) {
+            if (row.type != RowType::Widget)
+                continue;
+            const QRectF frame = displayRect(row);
+            const QString &id = m_cards[row.index].id;
+            if ((frame.contains(position) || (id == m_widgetRemoveTarget && dismissButton(frame).contains(position)))
+                && widgetContentRect().contains(position)) {
+                target = id;
+                break;
+            }
+        }
+    }
+    if (m_widgetRemoveTarget == target)
+        return;
+    m_widgetRemoveTarget = target;
+    updateHitsAndGlass();
+    update();
+}
+
+void NotificationPanel::prepareNoticeSwipe(const QPointF &position, quint64 timestamp) {
+    const int hit = hitAt(position);
     if (hit < 0 || !m_hits[hit].id.startsWith("notice:") || !m_removing.isEmpty())
         return;
     const auto id = m_hits[hit].id.mid(7);
@@ -1485,14 +1652,14 @@ void NotificationPanel::prepareNoticeSwipe(const QMouseEvent &event) {
     const auto &group = m_groupKeys[row->index];
     m_noticeSwipe.tracksGroup = row->groupFront && !m_expanded.contains(group);
     m_noticeSwipe.ids = m_noticeSwipe.tracksGroup ? m_groupMembers.value(group) : QSet<QString>{id};
-    m_noticeSwipe.origin = event.position();
-    m_noticeSwipe.timestamp = event.timestamp();
+    m_noticeSwipe.origin = position;
+    m_noticeSwipe.timestamp = timestamp;
 }
 
-bool NotificationPanel::updateNoticeSwipe(const QMouseEvent &event) {
+bool NotificationPanel::updateNoticeSwipe(const QPointF &position, quint64 timestamp) {
     if (m_noticeSwipe.ids.isEmpty())
         return false;
-    const QPointF delta = event.position() - m_noticeSwipe.origin;
+    const QPointF delta = position - m_noticeSwipe.origin;
     const qreal horizontal = qAbs(delta.x());
     const qreal vertical = qAbs(delta.y());
     const qreal threshold = ShellAppearance::number("notificationPanel.swipeDistance");
@@ -1505,11 +1672,11 @@ bool NotificationPanel::updateNoticeSwipe(const QMouseEvent &event) {
     }
     m_noticeSwipe.active = true;
     const qreal translation = layoutDirection() == Qt::RightToLeft ? -delta.x() : delta.x();
-    if (translation != m_noticeSwipe.translation && event.timestamp() > m_noticeSwipe.timestamp)
+    if (translation != m_noticeSwipe.translation && timestamp > m_noticeSwipe.timestamp)
         m_noticeSwipe.velocity = 1000 * (translation - m_noticeSwipe.translation)
-                                / (event.timestamp() - m_noticeSwipe.timestamp);
+                                / (timestamp - m_noticeSwipe.timestamp);
     m_noticeSwipe.translation = translation;
-    m_noticeSwipe.timestamp = event.timestamp();
+    m_noticeSwipe.timestamp = timestamp;
     updateHitsAndGlass();
     update();
     return true;
@@ -1535,8 +1702,6 @@ NotificationPanel::CardTransition NotificationPanel::noticeSwipeTransition(const
         const qreal fastWeight = (initialVelocity - slow) / (fast - slow);
         offset *= (1 - fastWeight) * std::exp(-slow * seconds) + fastWeight * std::exp(-fast * seconds);
     }
-    if (ShellMotion::reduced())
-        return {0, qBound(qreal(0), 1 - offset / cardWidth(2), qreal(1))};
     if (swipe.tracksGroup && offset < 0)
         offset *= ShellAppearance::number("notificationPanel.swipeGroupBackFraction");
     const qreal direction = layoutDirection() == Qt::RightToLeft ? -1 : 1;
@@ -1580,13 +1745,16 @@ void NotificationPanel::mousePressEvent(QMouseEvent *event) {
     if (m_closing)
         return;
     if (event->button() == Qt::LeftButton) {
+        updateWidgetRemoveTarget(event->position(), event->modifiers());
         const int hit = hitAt(event->position());
         updateClearButtonHover(hit >= 0 ? m_hits[hit].id : QString{});
+        finishHorizontalScroll(false);
         m_noticeSwipe = {};
-        prepareNoticeSwipe(*event);
+        prepareNoticeSwipe(event->position(), event->timestamp());
         m_dragOrigin = event->position();
         m_dragPointer = m_dragOrigin;
-        const auto *row = widgetRowAt(m_dragOrigin, true);
+        const auto *row = hit >= 0 && m_hits.at(hit).id.startsWith("removeWidget:")
+            ? nullptr : widgetRowAt(m_dragOrigin, true);
         m_dragWidget = row ? m_cards[row->index].id : QString{};
         m_dragStartFrame = row ? displayRect(*row) : QRectF{};
     }
@@ -1596,7 +1764,8 @@ void NotificationPanel::mousePressEvent(QMouseEvent *event) {
 void NotificationPanel::mouseMoveEvent(QMouseEvent *event) {
     if (m_closing)
         return;
-    if (event->buttons().testFlag(Qt::LeftButton) && updateNoticeSwipe(*event)) {
+    updateWidgetRemoveTarget(event->position(), event->modifiers());
+    if (event->buttons().testFlag(Qt::LeftButton) && updateNoticeSwipe(event->position(), event->timestamp())) {
         event->accept();
         return;
     }
@@ -1620,7 +1789,7 @@ void NotificationPanel::mouseReleaseEvent(QMouseEvent *event) {
     if (m_closing)
         return;
     if (event->button() == Qt::LeftButton && m_noticeSwipe.active) {
-        updateNoticeSwipe(*event);
+        updateNoticeSwipe(event->position(), event->timestamp());
         const bool commit = m_removing.isEmpty() && m_noticeSwipe.translation > 0 && m_noticeSwipe.velocity >= 0;
         finishNoticeSwipe(commit);
         event->accept();
@@ -1641,6 +1810,7 @@ void NotificationPanel::mouseReleaseEvent(QMouseEvent *event) {
 
 void NotificationPanel::leaveEvent(QEvent *event) {
     updateClearButtonHover({});
+    updateWidgetRemoveTarget({}, Qt::NoModifier);
     ShellSurface::leaveEvent(event);
     updateDismissButtons();
 }
@@ -1648,6 +1818,11 @@ void NotificationPanel::leaveEvent(QEvent *event) {
 void NotificationPanel::keyPressEvent(QKeyEvent *event) {
     if (m_closing)
         return;
+    if (event->key() == Qt::Key_Escape && m_horizontalScroll != HorizontalScroll::None) {
+        finishHorizontalScroll(false);
+        event->accept();
+        return;
+    }
     if (event->key() == Qt::Key_Escape && m_noticeSwipe.active) {
         finishNoticeSwipe(false);
         event->accept();
@@ -1659,6 +1834,8 @@ void NotificationPanel::keyPressEvent(QKeyEvent *event) {
         event->accept();
         return;
     }
+    if (event->key() == Qt::Key_Alt)
+        updateWidgetRemoveTarget(mapFromGlobal(QCursor::pos()), Qt::AltModifier);
     const int previousKeyboard = m_keyboard;
     const QScopedValueRollback modifiers(m_activationModifiers, event->modifiers());
     ShellSurface::keyPressEvent(event);
@@ -1666,7 +1843,71 @@ void NotificationPanel::keyPressEvent(QKeyEvent *event) {
         updateGlass();
 }
 
+void NotificationPanel::keyReleaseEvent(QKeyEvent *event) {
+    if (event->key() == Qt::Key_Alt)
+        updateWidgetRemoveTarget({}, Qt::NoModifier);
+    ShellSurface::keyReleaseEvent(event);
+}
+
+bool NotificationPanel::handleHorizontalScroll(const QWheelEvent &event) {
+    if (event.phase() == Qt::ScrollEnd) {
+        const bool active = m_horizontalScroll != HorizontalScroll::None;
+        finishHorizontalScroll(true);
+        return active;
+    }
+    if (event.phase() == Qt::ScrollMomentum || m_closing || m_draggingWidget || event.buttons())
+        return m_horizontalScroll != HorizontalScroll::None;
+
+    const QPoint delta = event.pixelDelta().isNull() ? event.angleDelta() / 2 : event.pixelDelta();
+    if (m_horizontalScroll == HorizontalScroll::None) {
+        if (delta.x() == 0 || qAbs(delta.x()) <= qAbs(delta.y())
+            || m_panelMotion.state() != QAbstractAnimation::Stopped)
+            return false;
+        m_noticeSwipe = {};
+        if (event.position().x() < width() - sideInset())
+            prepareNoticeSwipe(event.position(), event.timestamp());
+        m_horizontalScroll = m_noticeSwipe.ids.isEmpty() ? HorizontalScroll::Sidebar : HorizontalScroll::Card;
+        m_horizontalOffset = 0;
+        m_horizontalTime = event.timestamp();
+    }
+    if (m_horizontalScroll == HorizontalScroll::Card) {
+        m_horizontalOffset += delta.x();
+        updateNoticeSwipe(m_noticeSwipe.origin + QPointF(m_horizontalOffset, 0), event.timestamp());
+    } else {
+        const qreal width = ShellAppearance::number("notificationPanel.preferredWidth");
+        const qreal previous = m_horizontalOffset;
+        m_horizontalOffset = qBound(0., previous + delta.x(), width);
+        if (event.timestamp() > m_horizontalTime)
+            m_presentationVelocity = 1000 * (previous - m_horizontalOffset)
+                / (width * (event.timestamp() - m_horizontalTime));
+        m_horizontalTime = event.timestamp();
+        if (panelMotionEnabled())
+            applyPresentation(1 - m_horizontalOffset / width);
+    }
+    // Windows can deliver horizontal wheel deltas without scroll phases.
+    m_horizontalScrollEnd.start();
+    return true;
+}
+
+void NotificationPanel::finishHorizontalScroll(bool allowCommit) {
+    m_horizontalScrollEnd.stop();
+    const auto gesture = std::exchange(m_horizontalScroll, HorizontalScroll::None);
+    if (gesture == HorizontalScroll::Card) {
+        const bool commit = allowCommit && m_noticeSwipe.active && m_removing.isEmpty()
+            && m_noticeSwipe.translation > 0 && m_noticeSwipe.velocity >= 0;
+        finishNoticeSwipe(commit);
+    } else if (gesture == HorizontalScroll::Sidebar) {
+        const qreal width = ShellAppearance::number("notificationPanel.preferredWidth");
+        m_closing = allowCommit && m_horizontalOffset >= width / 3;
+        animateGesturePresentation(m_closing ? 0 : 1);
+    }
+}
+
 void NotificationPanel::wheelEvent(QWheelEvent *e) {
+    if (handleHorizontalScroll(*e) || m_closing) {
+        e->accept();
+        return;
+    }
     const int delta = e->pixelDelta().isNull() ? e->angleDelta().y() / 2 : e->pixelDelta().y();
     m_scroll = qBound(0, m_scroll - delta,
                       qMax(0, m_contentHeight - qFloor(contentRect().bottom())));
@@ -1684,13 +1925,18 @@ void NotificationPanel::showEvent(QShowEvent *e) {
     ShellSurface::showEvent(e);
 }
 void NotificationPanel::hideEvent(QHideEvent *e) {
+    DesktopWidget::closeSidebarLibrary(this);
     m_refresh.stop();
+    m_horizontalScrollEnd.stop();
+    m_horizontalScroll = HorizontalScroll::None;
     m_panelMotion.stop();
+    m_gesturePresentation.clear();
     m_presentationVelocity = 0;
     m_detailMotion.stop();
     m_detailFrom.clear();
     m_detailProgress.clear();
     m_expandedNotices.clear();
+    m_widgetRemoveTarget.clear();
     m_buttonFade.stop();
     m_headerClear.reset();
     m_footerClear.reset();
@@ -1705,7 +1951,6 @@ void NotificationPanel::hideEvent(QHideEvent *e) {
     m_removalNoticeTargets.clear();
     m_removalFooterTarget = {};
     m_clearingAll = false;
-    m_removalFades = false;
     m_notices.clear();
     m_rows.clear();
     m_dismissTarget.clear();
@@ -1782,14 +2027,27 @@ void NotificationPanel::contextMenuEvent(QContextMenuEvent *e) {
             const auto source = card.source;
             const auto sizes = source->cardSizeVariants();
             if (sizes.size() > 1) {
-                menu->addAction(QStringLiteral("桌面与侧栏尺寸"))->setEnabled(false);
+                const bool sidebarOnly = source->isSidebarOnly();
+                menu->addAction(sidebarOnly ? QStringLiteral("侧栏尺寸")
+                                            : QStringLiteral("桌面与侧栏尺寸"))->setEnabled(false);
                 for (const int variant : sizes) {
                     auto *choice = menu->addAction(WidgetGeometry::sizeLabel(source->cardKind(), variant));
                     choice->setCheckable(true);
                     choice->setChecked(source->cardVariant() == variant);
-                    connect(choice, &QAction::triggered, menu, [this, source, variant] {
+                    connect(choice, &QAction::triggered, menu, [this, source, variant, sidebarOnly] {
                         if (!source)
                             return;
+                        if (sidebarOnly) {
+                            auto *prefs = ShellPreferences::instance();
+                            auto instances = prefs->value("shell/sidebar/instances").toMap();
+                            auto spec = instances.value(source->instanceId()).toMap();
+                            if (!spec.isEmpty()) {
+                                spec.insert("variant", variant);
+                                instances.insert(source->instanceId(), spec);
+                                prefs->setValue("shell/sidebar/instances", instances);
+                            }
+                            return;
+                        }
                         if (source->setCardVariant(variant))
                             refreshCards();
                         else
@@ -1812,16 +2070,7 @@ void NotificationPanel::contextMenuEvent(QContextMenuEvent *e) {
                         break;
                     }
                 });
-        add(QStringLiteral("从侧栏移除"), [this, id] {
-            QStringList order;
-            for (const auto &card : m_cards)
-                if (card.id != id)
-                    order.append(card.id);
-            auto *prefs = ShellPreferences::instance();
-            prefs->setValue("shell/sidebar/customized", true);
-            prefs->setValue("shell/sidebar/widgets", order);
-            refreshCards();
-        });
+        add(QStringLiteral("从侧栏移除"), [this, id] { removeSidebarWidget(id); });
     }
     add(QStringLiteral("显示全部桌面小组件"), [this] {
         ShellPreferences::instance()->setValue("shell/sidebar/customized", false);

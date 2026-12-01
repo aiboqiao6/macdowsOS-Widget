@@ -27,6 +27,7 @@ class QPainter;
 class QMoveEvent;
 class QContextMenuEvent;
 class WidgetLibraryDialog;
+class NotificationPanel;
 class HtmlWidgetView;
 class LiquidGlassMenu;
 
@@ -41,7 +42,7 @@ public:
                            CardKind kind = CardKind::Battery,
                            bool ownsTray = true,
                            const QString& instanceId = QString(),
-                           int variant = -1, bool previewOnly = false);
+                           int variant = -1, bool previewOnly = false, bool sidebarOnly = false);
     ~DesktopWidget() override;
 
     QString instanceId() const { return m_instanceId; }
@@ -53,6 +54,12 @@ public:
     void saveConfiguration() const;
     static void showSettingsDialog();
     static void openLibrary() { showWidgetLibrary(); }
+    static void openSidebarLibrary(NotificationPanel* panel);
+    static bool sidebarLibraryContains(const NotificationPanel* panel, const QPoint& point);
+    static void closeSidebarLibrary(const NotificationPanel* panel);
+    static DesktopWidget* createSidebarWidget(QWidget* owner, CardKind kind, const QString& id,
+                                               int variant, const QString& definitionId);
+    bool isSidebarOnly() const { return m_sidebarOnly; }
     static void initializeDesktopServices();
     static QList<DesktopWidget*> desktopInstances();
     QImage renderSidebar(int width, qreal dpr = 1);
@@ -160,6 +167,7 @@ private:
                            bool imageAntialiasing = true);
     void moveToGroupPosition();
     static void showWidgetLibrary();
+    static WidgetLibraryDialog* widgetLibrary();
     void removeFromDesktop();
     void applyCustomContent();
     static void closeCustomWidgetEditor();
@@ -195,6 +203,7 @@ private:
     int m_dictionaryCompactVariant = 0;
     bool m_customSizeOverride = false;
     bool m_previewOnly = false;
+    const bool m_sidebarOnly;
     bool m_shellHidden = false;
     bool m_shellDimmed = false;
     bool m_beforeShellVisible = false;

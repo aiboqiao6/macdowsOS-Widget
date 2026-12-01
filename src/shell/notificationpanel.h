@@ -14,6 +14,7 @@ class NotificationPanel final : public ShellSurface {
                       MenuBarWindow *menuBar = nullptr);
     void open(QScreen *screen, const QRect &clockAnchor = {});
     void dismiss() override;
+    void addLibraryWidget(int encodedKind, const QString &definitionId, const QPoint &position);
     bool isClosing() const { return m_closing; }
 
   protected:
@@ -29,6 +30,7 @@ class NotificationPanel final : public ShellSurface {
     void mouseReleaseEvent(QMouseEvent *) override;
     void leaveEvent(QEvent *) override;
     void keyPressEvent(QKeyEvent *) override;
+    void keyReleaseEvent(QKeyEvent *) override;
 
   private:
     friend class WidgetRegression;
@@ -37,6 +39,8 @@ class NotificationPanel final : public ShellSurface {
     void setGroupExpanded(const QString &appId, bool expanded);
     qreal groupExpansion(const QString &appId, qreal *velocity = nullptr) const;
     void refreshCards();
+    bool saveSidebarWidgets(const QStringList &order, const QVariantMap &instances);
+    QHash<QString, DesktopWidget *> m_sidebarInstances;
     enum class RowType { GroupHeader, Notice, Overflow, ClearFooter, Widget, EditWidgets };
     struct Row {
         RowType type;
@@ -55,6 +59,8 @@ class NotificationPanel final : public ShellSurface {
     void updateGlass();
     qreal dismissButtonOpacity(const Row &row) const;
     void animatePresentation(qreal target);
+    void animateGesturePresentation(qreal target);
+    void startPresentationClock(qreal seconds);
     void applyPresentation(qreal progress);
     void settleMotion();
     void updateDismissButtons();
@@ -72,6 +78,8 @@ class NotificationPanel final : public ShellSurface {
     void finishWidgetDrag(qsizetype destination = -1);
     void resetWidgetDrag();
     void moveWidget(const QString &id, qsizetype destination);
+    void removeSidebarWidget(const QString &id);
+    void updateWidgetRemoveTarget(const QPointF &position, Qt::KeyboardModifiers modifiers);
     struct CardTransition {
         qreal slide = 0;
         qreal opacity = 1;
@@ -86,8 +94,10 @@ class NotificationPanel final : public ShellSurface {
         bool active = false;
         bool committing = false;
     };
-    void prepareNoticeSwipe(const QMouseEvent &event);
-    bool updateNoticeSwipe(const QMouseEvent &event);
+    void prepareNoticeSwipe(const QPointF &position, quint64 timestamp);
+    bool updateNoticeSwipe(const QPointF &position, quint64 timestamp);
+    bool handleHorizontalScroll(const QWheelEvent &event);
+    void finishHorizontalScroll(bool allowCommit);
     void finishNoticeSwipe(bool commit);
     CardTransition noticeSwipeTransition(const QString &id) const;
     CardTransition currentNoticeTransition(const QString &id) const;
@@ -140,10 +150,10 @@ class NotificationPanel final : public ShellSurface {
     QRect m_openGeometry;
     bool m_closing = false;
     bool m_clearingAll = false;
-    bool m_removalFades = false;
     qreal m_presentation = 1;
     qreal m_presentationTarget = 1, m_presentationVelocity = 0;
     qreal m_presentationSlow = 0, m_presentationFast = 0;
+    QVector<qreal> m_gesturePresentation;
     QVariantAnimation m_panelMotion, m_buttonFade, m_removal;
     ClearButton m_headerClear, m_footerClear;
     Qt::KeyboardModifiers m_activationModifiers = Qt::NoModifier;
@@ -151,14 +161,13 @@ class NotificationPanel final : public ShellSurface {
     QVariantAnimation m_widgetGridMotion;
     WidgetPositions m_widgetGridFrom, m_widgetGridTo;
     qreal m_widgetGridProgress = 1;
-    QString m_dragWidget;
+    QString m_dragWidget, m_widgetRemoveTarget;
     QPointF m_dragOrigin, m_dragPointer;
     QRectF m_dragStartFrame;
     bool m_draggingWidget = false;
     QHash<QString, qreal> m_dismissOpacity, m_dismissStart;
     struct Insertion {
         int startTime;
-        bool fades;
     };
     QVariantAnimation m_insertion;
     QHash<QString, Insertion> m_insertions;
@@ -169,6 +178,11 @@ class NotificationPanel final : public ShellSurface {
     QHash<QString, Removal> m_removing;
     NoticeSwipe m_noticeSwipe, m_returningSwipe;
     QVariantAnimation m_noticeSwipeReturn;
+    enum class HorizontalScroll { None, Card, Sidebar };
+    HorizontalScroll m_horizontalScroll = HorizontalScroll::None;
+    QTimer m_horizontalScrollEnd;
+    qreal m_horizontalOffset = 0;
+    quint64 m_horizontalTime = 0;
     QSet<QString> m_removalRemaining;
     QHash<int, QRectF> m_removalNoticeTargets;
     QRectF m_removalFooterTarget;

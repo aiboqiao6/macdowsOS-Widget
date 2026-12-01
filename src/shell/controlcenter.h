@@ -115,4 +115,5 @@ class ControlCenter final : public ShellSurface {
     qreal m_progress = 0, m_scale = 1, m_rootHeight = 0, m_sourceRadius = 0;
     qreal m_detailHeightLimit = 610;
     int m_detailScroll = 0, m_detailScrollMaximum = 0;
+    QString m_paintHoverId, m_paintFocusId;
 };

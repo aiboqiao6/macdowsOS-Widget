@@ -151,8 +151,6 @@ vec3 dockSampleColor(vec3 rgb) {
 #ifdef CONTEXT_MENU
 uniform bool u_controlCenterComposition;
 uniform bool u_notificationComposition;
-uniform bool u_centerOpaque;
-uniform vec4 u_centerOpaqueColor;
 uniform bool u_notificationCard;
 uniform vec4 u_notificationFace; // Black, white, tint opacity, blur-fill opacity.
 uniform float u_notificationBlurFillRadius;
@@ -171,7 +169,6 @@ uniform vec4 u_controlSpecular; // height/effect offset in physical pixels, cos(
 uniform float u_controlSpecularBias;
 uniform sampler2D u_controlOriginalTex;
 uniform bool u_controlOriginalFlipY;
-uniform bool u_controlMipsEnabled;
 uniform sampler2D u_controlMips[7]; // levels 1..7, level 0 remains u_blurredTex
 uniform float u_controlMaxLod;
 uniform float u_controlBlurRadius; // source texels, including backdrop scale and DPR once
@@ -195,7 +192,6 @@ vec4 controlMip(vec2 uv, float level) {
 }
 vec4 glassSampleRadius(vec2 ndc, float radius) {
     vec2 uv = backdropUV(ndc);
-    if (!u_controlMipsEnabled) return texture2D(u_blurredTex, uv);
     float lod = clamp(log2(radius < 2.0 ? 1.0 + .5 * radius : radius), 0.0, u_controlMaxLod);
     float low = floor(lod);
     return mix(controlMip(uv, low), controlMip(uv, min(low + 1.0, u_controlMaxLod)), lod - low);
@@ -391,10 +387,6 @@ void main() {
 #endif
 
 #ifdef CONTEXT_MENU
-    if (u_centerOpaque) {
-        gl_FragColor = vec4(u_centerOpaqueColor.rgb, coverage * u_opacity);
-        return;
-    }
     if ((u_controlCenterComposition || u_notificationComposition) && u_materialStyle == 0) {
         // QuartzCore two-lobe geometry, shared by Control Center and notification cards.
         vec3 contour = continuousRoundedBox(localPx, u_objHalfSizePx, u_cornerRadiusPx);

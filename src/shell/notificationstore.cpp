@@ -94,6 +94,16 @@ NotificationStore::NotificationStore(QObject *parent) : QObject(parent) {
     m_poll.setInterval(3000);
     m_poll.setTimerType(Qt::CoarseTimer);
     connect(&m_poll, &QTimer::timeout, this, &NotificationStore::refreshSystem);
+    m_systemChanges.setSingleShot(true);
+    m_systemChanges.setInterval(35);
+    connect(&m_systemChanges, &QTimer::timeout, this, [this] {
+        if (!m_visible)
+            return;
+        if (m_readPending)
+            m_readAgain = true;
+        else
+            refreshSystem();
+    });
     connect(&m_reader, &QFutureWatcherBase::finished, this, [this] {
         const auto result = m_reader.result();
         m_activeRemove.clear();
@@ -102,10 +112,9 @@ NotificationStore::NotificationStore(QObject *parent) : QObject(parent) {
         // A changed observer may close the controller and destroy this store.
         if (!owner) return;
         m_readPending = false;
-        if (!m_remove.isEmpty()) {
-            auto remove = std::exchange(m_remove, {});
-            startRead(remove);
-        }
+        const bool readAgain = std::exchange(m_readAgain, false) && m_visible;
+        if (!m_remove.isEmpty() || readAgain)
+            startRead(std::exchange(m_remove, {}));
     });
     connect(ShellPreferences::instance(), &ShellPreferences::changed, this,
             [this](const QString &key) {
@@ -127,6 +136,8 @@ NotificationStore::NotificationStore(QObject *parent) : QObject(parent) {
 NotificationStore::~NotificationStore() {
     m_readAlive->store(false, std::memory_order_relaxed);
     m_poll.stop();
+    m_visible = false;
+    updateEventSubscription();
     m_remove.clear();
     m_reader.disconnect(this);
     // The value-only task can finish independently. Waiting here blocks every
@@ -368,6 +379,8 @@ void NotificationStore::applyRead(const Read &result) {
     const QString status = result.error.isEmpty() ? (result.allowed ? QStringLiteral("已连接 Windows 通知")
                                                         : QStringLiteral("未获得系统通知权限"))
                                       : result.error;
+    if (m_connected != wasConnected)
+        updateEventSubscription();
     if (result.complete || m_connected != wasConnected || m_status != status) {
         m_status = status;
         emit changed();
@@ -394,7 +407,60 @@ void NotificationStore::startRead(QStringList remove) {
 void NotificationStore::refreshSystem() {
     startRead();
 }
+void NotificationStore::updateEventSubscription() {
+#ifdef Q_OS_WIN
+    if (!m_visible || !m_connected || m_readBackend) {
+        if (auto unsubscribe = std::exchange(m_unsubscribeSystemChanges, {}))
+            unsubscribe();
+        m_subscriptionAttempted = false;
+        m_systemChanges.stop();
+        m_readAgain = false;
+        return;
+    }
+    if (std::exchange(m_subscriptionAttempted, true))
+        return;
+
+    using namespace winrt::Windows::UI::Notifications::Management;
+    using Handler = winrt::Windows::Foundation::TypedEventHandler<UserNotificationListener,
+        winrt::Windows::UI::Notifications::UserNotificationChangedEventArgs>;
+
+    // Access to notification snapshots does not imply that event registration is
+    // available. Check the ABI results before C++/WinRT can turn them into throws.
+    const auto factory = winrt::try_get_activation_factory<UserNotificationListener,
+        IUserNotificationListenerStatics>();
+    if (!factory)
+        return;
+    IUserNotificationListener listener{nullptr};
+    const auto statics = reinterpret_cast<winrt::impl::abi_t<IUserNotificationListenerStatics> *>(
+        winrt::get_abi(factory));
+    if (FAILED(statics->get_Current(winrt::put_abi(listener))) || !listener)
+        return;
+    const auto abi = reinterpret_cast<winrt::impl::abi_t<IUserNotificationListener> *>(
+        winrt::get_abi(listener));
+    const QPointer<NotificationStore> guard(this);
+    const Handler handler([guard](const auto &, const auto &) {
+        if (auto *application = QCoreApplication::instance())
+            QMetaObject::invokeMethod(application, [guard] {
+                if (guard && guard->m_visible && guard->m_unsubscribeSystemChanges
+                    && !guard->m_systemChanges.isActive())
+                    guard->m_systemChanges.start();
+            }, Qt::QueuedConnection);
+    });
+    winrt::event_token token{};
+    const HRESULT result = abi->add_NotificationChanged(winrt::get_abi(handler), &token);
+    if (FAILED(result)) {
+        qDebug("Windows notification event registration failed (HRESULT 0x%08lx)",
+               static_cast<unsigned long>(result));
+        return;
+    }
+    m_unsubscribeSystemChanges = [listener, abi, token] {
+        abi->remove_NotificationChanged(token);
+    };
+#endif
+}
 void NotificationStore::setVisible(bool visible) {
+    m_visible = visible;
+    updateEventSubscription();
     if (visible) {
         refreshSystem();
         m_poll.start();
@@ -424,6 +490,7 @@ void NotificationStore::connectSystem() {
                     if (!guard)
                         return;
                     guard->m_connected = allowed;
+                    guard->updateEventSubscription();
                     guard->m_status = allowed           ? QStringLiteral("系统通知已授权")
                                       : error.isEmpty() ? QStringLiteral("系统通知权限未授予")
                                                         : error;

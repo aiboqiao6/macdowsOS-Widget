@@ -940,11 +940,6 @@ void SettingsDialog::showEvent(QShowEvent* event)
     NativeWindows::registerGlassWindow(m_registeredWindow);
     m_frameClock->setRefreshRate(screen()->refreshRate());
     m_frameClock->startClock();
-    const QRect sidebarArea(m_blur->mapToGlobal(QPoint()), m_blur->size());
-    const QImage fallback = LiquidGlassWidget::desktopWallpaper(sidebarArea,
-        devicePixelRatioF() * number(this, "sidebarRenderScale"));
-    if (!fallback.isNull()) static_cast<SettingsBackdrop*>(m_blur)->setBackdrop(
-        fallback, px(this, "sidebarBlurRadius"));
     refreshBackdrop();
 }
 
@@ -1152,22 +1147,8 @@ void SettingsDialog::presentBackdrop(DesktopCapture::Frame frame)
         qRound(sidebarArea.width() * frame.scale), qRound(sidebarArea.height() * frame.scale));
     const QRegion valid = frame.valid.intersected(crop).translated(-crop.topLeft());
     QImage sidebar = crop == frame.image.rect() ? std::move(frame.image) : frame.image.copy(crop);
-    if (sidebar.isNull()) return;
-    QImage backdrop;
-    if (valid == QRegion(sidebar.rect())) {
-        backdrop = std::move(sidebar);
-    } else {
-        // Registered desktop widgets are restored by the compositor below.
-        // Unavailable desktop-host pixels use wallpaper, never a cached window frame.
-        backdrop = LiquidGlassWidget::desktopWallpaper(sidebarArea, frame.scale);
-        if (backdrop.isNull()) {
-            backdrop = QImage(sidebar.size(), QImage::Format_RGB32);
-            backdrop.fill(color(this, "canvas"));
-        }
-        QPainter painter(&backdrop);
-        painter.setClipRegion(valid);
-        painter.drawImage(0, 0, sidebar);
-    }
+    if (sidebar.isNull() || valid != QRegion(sidebar.rect())) return;
+    QImage backdrop = std::move(sidebar);
     LiquidGlassWidget::compositeDesktopGlass(backdrop, sidebarArea, m_registeredWindow);
     if (backdrop == m_lastBackdrop) {
         if (++m_unchangedBackdropSamples >= 8) {

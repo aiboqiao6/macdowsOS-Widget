@@ -8,13 +8,10 @@ class VisualAccessibility final : public QObject, public QAbstractNativeEventFil
     Q_OBJECT
 public:
     struct State {
-        bool reduceMotion=false, increasedContrast=false, highContrastTheme=false;
-        bool reduceTransparency = false;
+        bool increasedContrast=false, highContrastTheme=false;
         QColor ink, surface;
         bool operator==(const State &other) const {
-            return reduceMotion==other.reduceMotion
-                && increasedContrast==other.increasedContrast && highContrastTheme==other.highContrastTheme
-                && reduceTransparency == other.reduceTransparency
+            return increasedContrast==other.increasedContrast && highContrastTheme==other.highContrastTheme
                 && ink == other.ink && surface == other.surface;
         }
     };

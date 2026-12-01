@@ -438,7 +438,6 @@ void DesktopController::apply(const QString &key) {
             if (auto *surface = qobject_cast<QtGlassFlowScene *>(widget))
                 surface->reloadShellAppearance();
     if (key.isEmpty() || key == "shell/motion") {
-        qApp->setProperty("desktopReduceMotion", !prefs->motion());
         qApp->setProperty("windowMotionDisabled", !prefs->motion());
     }
     if (key.isEmpty() || key == "shell/sidebarSize") {

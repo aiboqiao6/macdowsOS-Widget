@@ -87,23 +87,6 @@ struct MenuDeleter { void operator()(HMENU__ *value) const { DestroyMenu(value);
 using Pidl = std::unique_ptr<ITEMIDLIST, PidlDeleter>;
 using Menu = std::unique_ptr<HMENU__, MenuDeleter>;
 
-// The optional Windows compositor entry point supports Acrylic on Qt's
-// frameless HWND without adding a native caption underneath translucent pixels.
-// Resolve it at runtime; unsupported systems keep the opaque QML sidebar.
-struct AccentPolicy { int state; int flags; DWORD color; int animation; };
-struct CompositionAttributeData { int attribute; void *data; SIZE_T size; };
-bool setAcrylic(HWND hwnd, bool enabled)
-{
-    using SetComposition = BOOL(WINAPI *)(HWND, CompositionAttributeData *);
-    static const auto setComposition = reinterpret_cast<SetComposition>(
-        GetProcAddress(GetModuleHandleW(L"user32.dll"), "SetWindowCompositionAttribute"));
-    if (!setComposition) return false;
-    // ACCENT_ENABLE_ACRYLICBLURBEHIND / ACCENT_DISABLED; color is AABBGGRR.
-    AccentPolicy policy = {enabled ? 4 : 0, 2, 0x991c1c1c, 0};
-    CompositionAttributeData data = {19, &policy, sizeof(policy)};
-    return setComposition(hwnd, &data) != FALSE;
-}
-
 // Region-clipped windows lose DWM shadows. A transparent, input-pass-through
 // companion supplies the Windows shadow without painting a second outline.
 class ShadowWindow final : public QQuickWindow {
@@ -562,11 +545,11 @@ void NativeShell::updateShadow()
                  SWP_NOACTIVATE | SWP_FRAMECHANGED);
 }
 
-bool NativeShell::updateAcrylic()
+void NativeShell::updateSidebarGlass()
 {
     if (!m_window || !m_window->isVisible() || m_window->visibility() == QWindow::Minimized) {
         if (m_glassWindow) m_glassWindow->hide();
-        return false;
+        return;
     }
     if (!m_glassWindow) {
         m_glassWindow = new WidgetGlass;
@@ -580,8 +563,8 @@ bool NativeShell::updateAcrylic()
     const auto backdropWidth = m_window->property("sidebarBackdropWidth");
     const int sidebarWidth = backdropWidth.isValid() ? backdropWidth.toInt()
                                                       : m_window->property("sidebarWidth").toInt();
-    if (sidebarWidth <= 0) { m_glassWindow->hide(); return false; }
-    // Keep Acrylic clear of the rounded cutouts. The QML tint fades to opaque
+    if (sidebarWidth <= 0) { m_glassWindow->hide(); return; }
+    // Keep glass clear of the rounded cutouts. The QML tint fades to opaque
     // at the top/bottom ends, so the material has no visible rectangular seam.
     const QRect area(m_window->x(), m_window->y() + radius, sidebarWidth, qMax(1, m_window->height() - 2 * radius));
     // AppKit uses abuttedSidebar with zero intrinsic radius for ordinary and
@@ -590,11 +573,10 @@ bool NativeShell::updateAcrylic()
     m_glassWindow->fit(area, glassRadius, m_window->winId());
     if (!m_glassWindow->isVisible()) m_glassWindow->show();
     const HWND owner = reinterpret_cast<HWND>(m_window->winId());
-    const HWND acrylic = reinterpret_cast<HWND>(m_glassWindow->winId());
-    SetWindowPos(acrylic, owner, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    const HWND glass = reinterpret_cast<HWND>(m_glassWindow->winId());
+    SetWindowPos(glass, owner, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
     if (m_shadowWindow && m_shadowWindow->isVisible())
-        SetWindowPos(reinterpret_cast<HWND>(m_shadowWindow->winId()), acrylic, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-    return m_glassWindow->isValid();
+        SetWindowPos(reinterpret_cast<HWND>(m_shadowWindow->winId()), glass, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
 }
 
 void NativeShell::applyBackdrop()
@@ -624,7 +606,6 @@ void NativeShell::applyBackdrop()
     DwmSetWindowAttribute(hwnd, DWMWA_BORDER_COLOR, &border, sizeof(border));
     const DWM_SYSTEMBACKDROP_TYPE backdrop = DWMSBT_NONE;
     DwmSetWindowAttribute(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, &backdrop, sizeof(backdrop));
-    setAcrylic(hwnd, false);
     const MARGINS margins = {};
     DwmExtendFrameIntoClientArea(hwnd, &margins);
     RECT bounds = {};
@@ -641,11 +622,7 @@ void NativeShell::applyBackdrop()
         m_cornerRadius = radius;
     }
     updateShadow();
-    const bool available = updateAcrylic();
-    if (m_backdropAvailable != available) {
-        m_backdropAvailable = available;
-        emit backdropAvailableChanged();
-    }
+    updateSidebarGlass();
 }
 
 bool NativeShell::eventFilter(QObject *watched, QEvent *event)
