@@ -4,6 +4,9 @@
 
 // Logical geometry is read lazily from the one immutable theme snapshot.
 namespace CardMetrics {
+inline qreal userScale(qreal preference) { return qBound<qreal>(0.40, preference, 2.0); }
+inline qreal desktopSizeFactor() { return ShellAppearance::number("widget.desktopSizeFactor"); }
+inline qreal desktopScale(qreal preference) { return userScale(preference) * desktopSizeFactor(); }
 inline int gridBaseCell() { return qRound(ShellAppearance::number("widget.grid.cell")); }
 inline int batteryListRows() { return qRound(ShellAppearance::number("widget.battery.listRows")); }
 inline int weatherHourlySlots() { return qRound(ShellAppearance::number("widget.weather.hourlySlots")); }

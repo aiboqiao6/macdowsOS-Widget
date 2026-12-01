@@ -93,7 +93,14 @@ QImage dockIcon(const DesktopApplication &app) {
         static QHash<QString, QImage> bundled;
         auto icon = bundled.constFind(asset);
         if (icon == bundled.cend()) {
-            bundled.insert(asset, QImage(":/dock/" + asset + ".png"));
+            QImage artwork(":/dock/" + asset + ".png");
+            if (asset == "finder" && !artwork.isNull()) {
+                // Finder's source still has the menu icon's inset; Dock artwork
+                // uses the full tile. Keep a pixel around its antialiased edges.
+                artwork = artwork.copy(23, 24, 210, 210).scaled(256, 256,
+                    Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
+            }
+            bundled.insert(asset, artwork);
             icon = bundled.constFind(asset);
         }
         if (!icon.value().isNull()) return icon.value();

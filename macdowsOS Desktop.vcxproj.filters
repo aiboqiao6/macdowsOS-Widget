@@ -197,6 +197,8 @@
     <ClCompile Include="src/shell/dockwindow.cpp" />
     <ClInclude Include="src/shell/dockwindow.h" />
     <ClCompile Include="src/shell/menubarwindow.cpp" />
+    <ClCompile Include="src/shell/applicationmenu.cpp" />
+    <ClInclude Include="src/shell/applicationmenu.h" />
     <ClCompile Include="src/shell/notificationarea.cpp" />
     <ClInclude Include="src/shell/notificationarea.h" />
     <QtMoc Include="src/shell/menubarwindow.h" />

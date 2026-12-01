@@ -32,11 +32,13 @@ bool sameApp(const QString &a, const QString &b) {
 QSet<quintptr> ownedApplicationWindows() {
     QSet<quintptr> result;
     for (auto *widget : QApplication::topLevelWidgets())
-        if (widget->isVisible() && widget->windowType() == Qt::Window &&
+        if ((widget->isVisible() || NativeWindows::isApplicationWindowHidden(widget->internalWinId()))
+            && widget->windowType() == Qt::Window &&
             widget->property("desktopApplicationWindow").toBool())
             result.insert(widget->winId());
     for (auto *window : QGuiApplication::topLevelWindows())
-        if (window->isVisible() && window->property("desktopApplicationWindow").toBool())
+        if ((window->isVisible() || NativeWindows::isApplicationWindowHidden(window->winId()))
+            && window->property("desktopApplicationWindow").toBool())
             result.insert(window->winId());
     return result;
 }
@@ -71,7 +73,9 @@ QVector<DesktopWindow> WindowModel::enumerate(const QSet<quintptr> &ownedWindows
     EnumWindows(
         [](HWND handle, LPARAM parameter) -> BOOL {
             auto *c = reinterpret_cast<Context *>(parameter);
-            if (!IsWindowVisible(handle) || GetWindowTextLengthW(handle) == 0)
+            if ((!IsWindowVisible(handle)
+                 && !NativeWindows::isApplicationWindowHidden(reinterpret_cast<WId>(handle)))
+                || GetWindowTextLengthW(handle) == 0)
                 return TRUE;
             DWORD pid = 0;
             GetWindowThreadProcessId(handle, &pid);
@@ -163,13 +167,16 @@ WindowModel::WindowModel(QObject *parent, bool autoTrack) : QObject(parent) {
         qApp->installEventFilter(this);
     }
     connect(&m_scan, &QFutureWatcherBase::finished, this, [this] {
+        auto snapshot = m_scan.result();
         bool shellForeground = false;
 #ifdef Q_OS_WIN
         DWORD process = 0;
-        GetWindowThreadProcessId(GetForegroundWindow(), &process);
+        const HWND foreground = GetForegroundWindow();
+        GetWindowThreadProcessId(foreground, &process);
+        resolveActiveWindow(snapshot, reinterpret_cast<quintptr>(foreground));
         shellForeground = process == GetCurrentProcessId();
 #endif
-        acceptSnapshot(m_scan.result(), shellForeground);
+        acceptSnapshot(std::move(snapshot), shellForeground);
         if (m_again) {
             m_again = false;
             QTimer::singleShot(50, this, &WindowModel::refresh);
@@ -330,8 +337,11 @@ bool WindowModel::activate(quintptr id) {
     const HWND handle = reinterpret_cast<HWND>(id);
     if (!exists(id))
         return false;
+    const bool restoredHidden = NativeWindows::restoreApplicationWindow(id);
     if (IsIconic(handle) || m_pendingMinimize.contains(id))
         ShowWindowAsync(handle, SW_RESTORE);
+    else if (!restoredHidden && !IsWindowVisible(handle))
+        ShowWindowAsync(handle, SW_SHOW);
     m_pendingMinimize.remove(id);
     if (m_stage)
         applyStage(id);

@@ -4,7 +4,7 @@
 #include "settingsdialog.h"
 #include "settingsappearance.h"
 #include "settingscontrolpaint.h"
-#include "settingspopup.h"
+#include "liquidglassmenu.h"
 #include "settingsbackdrop.h"
 #include "scaleselector.h"
 #include "app/fontsettings.h"
@@ -631,14 +631,6 @@ void SettingsDialog::addRow(QVBoxLayout* group, const QString& label, QWidget* c
             control->setProperty("settingsPaint", qobject_cast<QComboBox*>(control)
                 ? QStringLiteral("selector") : QStringLiteral("toggle"));
             control->installEventFilter(this);
-            if (auto* combo = qobject_cast<QComboBox*>(control)) {
-                if (!m_selectorGlass)
-                    m_selectorGlass = new SettingsAppearance::SelectorGlassSurface(this);
-                auto* popup = new SettingsAppearance::SelectorPopup(this, combo, m_selectorGlass);
-                control->setProperty("settingsSelectorPopup",
-                    QVariant::fromValue<quintptr>(reinterpret_cast<quintptr>(popup)));
-                m_selectorPopups.append(popup);
-            }
         }
         layout->addWidget(control);
         title->setBuddy(control);
@@ -649,6 +641,7 @@ void SettingsDialog::addRow(QVBoxLayout* group, const QString& label, QWidget* c
 void SettingsDialog::setDarkAppearance(bool dark)
 {
     if (property("settingsReady").toBool() && m_dark == dark) return;
+    closeSelectorPopups();
     m_dark = dark;
     m_layoutDirty = true;
     setProperty("settingsDark", dark);
@@ -658,12 +651,6 @@ void SettingsDialog::setDarkAppearance(bool dark)
     m_search->setPalette(searchPalette);
     refreshLayout();
     refreshNavigationInk();
-    // The popup material is keyed on the theme, so an open menu has to be redrawn
-    // as well - otherwise it keeps the previous theme's glass.
-    for (const auto& guarded : m_selectorPopups) {
-        if (!guarded) continue;
-        static_cast<SettingsAppearance::SelectorPopup*>(guarded.data())->refresh();
-    }
     update();
 }
 
@@ -782,20 +769,11 @@ void SettingsDialog::finishPageTransition()
     if (m_curtain) m_curtain->finish();
 }
 
-SettingsAppearance::SelectorPopup* SettingsDialog::selectorPopup(QObject* object) const
-{
-    auto* widget = qobject_cast<QWidget*>(object);
-    if (!widget) return nullptr;
-    const quintptr stored = widget->property("settingsSelectorPopup").value<quintptr>();
-    return stored ? reinterpret_cast<SettingsAppearance::SelectorPopup*>(stored) : nullptr;
-}
-
 void SettingsDialog::closeSelectorPopups()
 {
-    for (const auto& guarded : m_selectorPopups) {
-        if (!guarded) continue;
-        auto* popup = static_cast<SettingsAppearance::SelectorPopup*>(guarded.data());
-        if (popup->isOpen()) popup->close();
+    for (QWidget* child : findChildren<QWidget*>(Qt::FindDirectChildrenOnly)) {
+        if (child->isVisible() && child->property("glassMenuRole").toString() == QStringLiteral("choices"))
+            child->close();
     }
 }
 
@@ -1221,26 +1199,21 @@ void SettingsDialog::paintEvent(QPaintEvent*)
 
 bool SettingsDialog::eventFilter(QObject* object, QEvent* event)
 {
-    // Selectors own their popup. Swallowing the press keeps Qt's native popup
-    // closed so the glass panel is the only thing that appears.
-    if (event->type() == QEvent::MouseButtonPress || event->type() == QEvent::MouseButtonRelease
-        || event->type() == QEvent::MouseButtonDblClick) {
-        if (auto* popup = selectorPopup(object)) {
-            // The press position becomes the centre the popup grows out of.
-            if (event->type() == QEvent::MouseButtonPress)
-                popup->toggle(static_cast<QMouseEvent*>(event)->globalPosition().toPoint());
-            return true;
-        }
-    }
-    if (event->type() == QEvent::KeyPress) {
-        if (auto* popup = selectorPopup(object)) {
+    if (auto* combo = qobject_cast<QComboBox*>(object);
+        combo && combo->property("settingsPaint").toString() == QStringLiteral("selector") &&
+        combo->isEnabled() && !combo->isEditable()) {
+        bool open = event->type() == QEvent::MouseButtonPress &&
+                    static_cast<QMouseEvent*>(event)->button() == Qt::LeftButton;
+        if (event->type() == QEvent::KeyPress) {
             auto* key = static_cast<QKeyEvent*>(event);
-            if (popup->isOpen()) return false;   // the popup's own filter handles it
-            if (key->key() == Qt::Key_Space || key->key() == Qt::Key_F4
-                || (key->key() == Qt::Key_Down && (key->modifiers() & Qt::AltModifier))) {
-                popup->toggle();
-                return true;
-            }
+            open = key->key() == Qt::Key_Space || key->key() == Qt::Key_F4 ||
+                   ((key->key() == Qt::Key_Down || key->key() == Qt::Key_Up) &&
+                    key->modifiers().testFlag(Qt::AltModifier));
+        }
+        if (open) {
+            combo->setFocus();
+            MacUi::showChoices(combo, this);
+            return true;
         }
     }
     if (object == m_search && (event->type() == QEvent::FocusIn || event->type() == QEvent::FocusOut)) {

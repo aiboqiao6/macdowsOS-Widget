@@ -5,7 +5,7 @@
 #include <QPointF>
 #include <QPointer>
 #include <QTimer>
-#include <QElapsedTimer>
+#include <QVariantAnimation>
 
 class LiquidGlassMenuSurface;
 class QWindow;
@@ -28,6 +28,8 @@ public:
     QAction* addRasterAction(const QString& accessibleName, const QImage& image, const QSizeF& logicalSize);
     QAction* exec(const QPoint& position);
     void popup(const QPoint& position);
+    void popupForControl(const QRect& control);
+    void fadeCurrentContents();
     void setVisible(bool visible) override;
     enum class AnchorAlignment { Leading, Center };
     void popupAdjacent(const QRect& anchor, Qt::Edge facingEdge, int gap,
@@ -63,12 +65,10 @@ private:
     void releaseBackdrop();
     QPoint preparePopup(const QPoint& position, const QRect& anchor = {},
                         Qt::Edge facingEdge = Qt::BottomEdge, int gap = 0,
-                        AnchorAlignment alignment = AnchorAlignment::Leading);
+                        AnchorAlignment alignment = AnchorAlignment::Leading, const QRect& control = {});
     void createSurface();
     void applyMenuStyle();
-    // 弹出动画：与设置页下拉菜单同一套弹簧，玻璃与内容一起从锚点角弹到位。
     void startOpenAnimation();
-    void tickSpring();
     void applyOpenProgress(qreal progress);
     QPointer<QWidget> m_hostWidget;
     QPointer<QWindow> m_hostWindow;
@@ -80,15 +80,11 @@ private:
     bool m_popupPrepared = false;
     bool m_executing = false;
     QPointer<QWidget> m_closingGhost;
-    bool usesPreparedClosingFrame() const;
+    int menuFadeDuration(const char* metric) const;
     int closingFrameDuration() const;
     QPointer<QWidget> m_preparedClosingGhost;
     bool m_closingFrameDirty = false;
-    QTimer* m_openTicker = nullptr;
-    QElapsedTimer m_openClock;
-    QPointF m_openAnchor{0.0, 0.0};   // 菜单从离组件最近的那只角长出来。
-    qreal m_progress = 1.0;
-    qreal m_velocity = 0.0;
+    QVariantAnimation m_openFade;
     MenuStyle m_style;
     Presentation m_presentation;
     Qt::Edge m_facingEdge = Qt::BottomEdge;

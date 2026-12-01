@@ -1,6 +1,7 @@
 #include "ui/textcontrols.h"
 #include "ui/scaleselector.h"
 #include "widgets/desktopwidget.h"
+#include "widgets/cardmetrics.h"
 #include "rendering/nativewindows.h"
 
 #include <QElapsedTimer>
@@ -62,8 +63,7 @@ public:
 
     QSize targetSize() const
     {
-        return DesktopWidget::cardSize(DesktopWidget::CardKind::Battery, 0,
-            m_targetPercent / 100.0, workArea());
+        return desktopCardSize(m_targetPercent / 100.0);
     }
 
     void refreshPlacement() { applySize(); }
@@ -75,7 +75,7 @@ protected:
         // 预先生成最大尺寸的图像，连续拖动仅做栅格缩放，不触发 GL 分配或后台查询。
         const qreal dpr = devicePixelRatioF();
         m_dragImage = DesktopWidget::renderPreview(DesktopWidget::CardKind::Battery, 0,
-            QSize(656, 656), dpr);
+            desktopCardSize(maximumScale), dpr);
         applySize();
         renderSettledImage();
         m_registeredWindow = winId();
@@ -99,6 +99,14 @@ protected:
     }
 
 private:
+    static constexpr qreal maximumScale = 2.0;
+
+    QSize desktopCardSize(qreal userScale) const
+    {
+        return DesktopWidget::cardSize(DesktopWidget::CardKind::Battery, 0,
+            CardMetrics::desktopScale(userScale), workArea(), true);
+    }
+
     void renderSettledImage()
     {
         // 停止拖动后按最终像素重新栅格化，静止文字不继续缩放旧图像。
@@ -114,8 +122,7 @@ private:
     void applySize()
     {
         const QRect area = workArea();
-        resize(DesktopWidget::cardSize(DesktopWidget::CardKind::Battery, 0,
-            m_displayedPercent / 100.0, area));
+        resize(desktopCardSize(m_displayedPercent / 100.0));
         move(area.left() + 16, qMax(area.top(), area.bottom() - height() - 15));
         // 工作区不足以并排展示时，裁去操作窗口覆盖部分；不缩小预览，也不遮挡滑块和按钮。
         const QRect controls = parentWidget()->window()->frameGeometry().translated(-pos());

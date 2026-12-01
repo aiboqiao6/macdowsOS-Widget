@@ -1143,13 +1143,21 @@ Window {
                     font.pixelSize: FinderAppearance.metric("finder.type.body")
                     onClicked: nav.searchComputer = false
                 }
-                ComboBox {
+                Button {
+                    id: searchKind
                     objectName: "finderSearchKind"
-                    Accessible.name: "种类"
+                    Accessible.name: "种类：" + text
                     font.pixelSize: FinderAppearance.metric("finder.type.body")
-                    model: ["任何种类", "文件夹", "应用程序", "文稿", "图像", "音频", "影片", "归档", "其他"]
-                    currentIndex: nav.searchKind + 1
-                    onActivated: function(index) { nav.searchKind = index - 1 }
+                    readonly property var kinds: ["任何种类", "文件夹", "应用程序", "文稿", "图像", "音频", "影片", "归档", "其他"]
+                    readonly property int currentIndex: nav.searchKind + 1
+                    text: kinds[currentIndex]
+                    onClicked: FinderAppearance.openMenu(searchKind, kinds.map(function(kind, index) {
+                        return { text: kind, enabled: true, checkable: true, checked: index === searchKind.currentIndex }
+                    }), searchKind)
+                    function activate(index) {
+                        if (index >= 0 && index < kinds.length)
+                            nav.searchKind = index - 1
+                    }
                 }
                 Button {
                     objectName: "finderSaveSmartFolder"

@@ -893,7 +893,7 @@ void MacComboBox::showPopup() {
 }
 
 void MacUi::showChoices(QComboBox *combo, QWidget *host) {
-    if (combo->isEditable() || !combo->isEnabled())
+    if (combo->isEditable() || !combo->isEnabled() || combo->count() == 0)
         return;
     QPointer<QComboBox> safe = combo;
     QPointer<LiquidGlassMenu> menu = LiquidGlassMenu::reusable(
@@ -902,6 +902,7 @@ void MacUi::showChoices(QComboBox *combo, QWidget *host) {
         return;
     menu->setFont(combo->font());
     menu->setHostWidget(combo);
+    QAction* current = nullptr;
     for (int i = 0; i < combo->count(); ++i) {
         auto *action = menu->addAction(combo->itemIcon(i), combo->itemText(i));
         action->setCheckable(true);
@@ -910,19 +911,22 @@ void MacUi::showChoices(QComboBox *combo, QWidget *host) {
             combo->model()
                 ->flags(combo->model()->index(i, combo->modelColumn(), combo->rootModelIndex()))
                 .testFlag(Qt::ItemIsEnabled));
-        action->setData(i);
-        if (i == combo->currentIndex())
-            menu->setActiveAction(action);
+        if (i == combo->currentIndex() && action->isEnabled())
+            current = action;
+        QObject::connect(action, &QAction::triggered, combo, [safe, i] {
+            if (!safe || i >= safe->count())
+                return;
+            safe->setCurrentIndex(i);
+            if (!safe)
+                return;
+            emit safe->activated(i);
+            if (safe)
+                emit safe->textActivated(safe->currentText());
+        });
     }
-    auto *selected = menu->exec(combo->mapToGlobal(QPoint(0, combo->height() + 3)));
-    const int index = menu && selected ? selected->data().toInt() : -1;
-    if (menu)
-        menu->clear();
-    if (index >= 0 && safe) {
-        safe->setCurrentIndex(index);
-        emit safe->activated(index);
-        emit safe->textActivated(safe->currentText());
-    }
+    menu->popupForControl(QRect(combo->mapToGlobal(QPoint()), combo->size()));
+    if (menu && current)
+        menu->setActiveAction(current);
 }
 bool MacDialog::eventFilter(QObject *object, QEvent *event) {
     if (object != m_toolbar)

@@ -2,6 +2,7 @@
 #include "shellsurface.h"
 #include <QVector>
 #include <QSize>
+#include <QVariantAnimation>
 #include <functional>
 class QLineEdit;
 class QMovie;
@@ -17,6 +18,7 @@ public:
     void setCatalog(QVector<ControlGalleryItem>);
     bool isDragging() const { return m_dragActive; }
     void open(const QRect &workArea, const QRect &controlArea);
+    void closeEditor();
 protected:
     bool event(QEvent *) override;
     void paintOverlay(QPainter &) override;
@@ -30,6 +32,10 @@ protected:
     void wheelEvent(QWheelEvent *) override;
 private:
     void layoutSearch();
+    void synchronizeMotion();
+    void animateVisibility(bool opening);
+    QVariantAnimation m_visibility;
+    bool m_closing = false;
     bool m_dragActive = false;
     QLineEdit *m_search;
     QMovie *m_intro;

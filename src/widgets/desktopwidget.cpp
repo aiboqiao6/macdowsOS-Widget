@@ -67,17 +67,17 @@ DesktopWidget::DesktopWidget(QWidget* parent, CardKind kind, bool ownsTray,
     if (!m_previewOnly)
         s_instances.append(this);
     AppSettings settings;
-    m_widgetScale = qBound<qreal>(0.40, settings.value(QStringLiteral("appearance/scale"), 1.0).toDouble(), 2.0);
+    const qreal scalePreference = settings.value(QStringLiteral("appearance/scale"), 1.0).toDouble();
+    m_widgetScale = m_previewOnly ? userScale(scalePreference) : desktopScale(scalePreference);
     setGlassMargins(0);
     setLightSurface(true);
     setLiquidGlassSurface(LiquidGlassStyle::Surface::DesktopCard);
     if (m_cardKind == CardKind::Custom)
         setWindowFlag(Qt::WindowDoesNotAcceptFocus, false);
-    const int initialCell = qMax(1, qRound(gridBaseCell() * m_widgetScale));
+    const int initialCell = gridCellForScale(m_widgetScale, m_previewOnly);
     QScreen* initialScreen = QGuiApplication::primaryScreen();
-    const int initialGap = initialScreen
-        ? gridGapForArea(initialScreen->availableGeometry(), m_widgetScale)
-        : WidgetGeometry::gridGapForArea(QRect(), m_widgetScale);
+    const int initialGap = gridGapForArea(initialScreen ? initialScreen->availableGeometry() : QRect(),
+                                          m_widgetScale, m_previewOnly);
     setFixedSize(gridWidgetSize(m_cardKind, m_cardVariant, initialCell, initialGap));
     setGlassRadius(LiquidGlassStyle::cardCornerRadius() * m_widgetScale);
     // 预览构造跳过网络、媒体会话、外设轮询和桌面捕获。
@@ -184,7 +184,7 @@ DesktopWidget::DesktopWidget(QWidget* parent, CardKind kind, bool ownsTray,
             refreshWeather();
         }
         const qreal scale = qBound<qreal>(0.40, current.value(QStringLiteral("appearance/scale"), 1.0).toDouble(), 2.0);
-        if (!qFuzzyCompare(scale, m_widgetScale))
+        if (!qFuzzyCompare(desktopScale(scale), m_widgetScale))
             applyScale(scale);
         const bool through = current.value(QStringLiteral("interaction/mouseThrough"), false).toBool();
         if (through != mouseThroughEnabled())
@@ -295,7 +295,7 @@ void DesktopWidget::syncGroupSettings(qreal scale, bool mouseThrough, bool lowPo
     setGlobalImageAntialiasing(imageAntialiasing);
     // 尺寸变化尽量保留自由放置位置，仅显式重新排列时布局整个网格。
     for (DesktopWidget* widget : s_instances) {
-        if (!qFuzzyCompare(widget->m_widgetScale, scale))
+        if (!qFuzzyCompare(widget->m_widgetScale, desktopScale(scale)))
             widget->applyScale(scale);
         widget->setMouseThroughEnabled(mouseThrough);
         widget->setLowPowerRefreshEnabled(lowPower);

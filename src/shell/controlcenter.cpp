@@ -36,17 +36,30 @@
 #include <array>
 namespace {
 // The detail pages share a logical canvas that scales to the available work area.
-constexpr qreal canvasWidth = 360;
-constexpr qreal detailInset = 12;
-constexpr qreal detailTop = 4;
-constexpr qreal fullDetailHeight = 610;
-// Native AX metrics are in points; retain the existing scalable root grid.
-constexpr qreal referenceUnit = (canvasWidth - 2 * detailInset) / 292.;
-constexpr qreal detailPanelInset = (canvasWidth - 308 * referenceUnit) / 2;
-constexpr qreal detailRadius = 16 * referenceUnit;
+struct ControlGeometry {
+    const qreal canvasWidth = ShellAppearance::number("control.canvasWidth");
+    const qreal detailInset = ShellAppearance::number("control.canvasInset");
+    const qreal detailTop = ShellAppearance::number("control.detailTop");
+    const qreal fullDetailHeight = ShellAppearance::number("control.detailHeight");
+    // The reference widths are measured in logical Mac points.
+    const qreal referenceUnit = (canvasWidth - 2 * detailInset) / ShellAppearance::number("control.referenceGridWidth");
+    const qreal detailPanelWidth = qMin(canvasWidth, ShellAppearance::number("control.referenceDetailWidth") * referenceUnit);
+    const qreal detailPanelInset = (canvasWidth - detailPanelWidth) / 2;
+    const qreal detailRadius = ShellAppearance::number("control.detailRadius") * referenceUnit;
+};
+const ControlGeometry &controlGeometry() {
+    static const ControlGeometry geometry;
+    return geometry;
+}
 constexpr int gridColumns = 4;
 
 constexpr auto controlSliderCompact = "controlSliderCompact";
+
+bool compactSliderOption(const QStyleOptionSlider *option, const QWidget *widget) {
+    if (option->subControls == QStyle::SC_SliderGroove) return true;
+    if (option->subControls == QStyle::SC_SliderHandle) return false;
+    return widget->property(controlSliderCompact).toBool();
+}
 
 class ControlCenterSliderStyle final : public QProxyStyle {
   public:
@@ -57,7 +70,7 @@ class ControlCenterSliderStyle final : public QProxyStyle {
             return QProxyStyle::subControlRect(control, option, part, widget);
 
         const QRect rect = slider->rect;
-        const bool compact = widget->property(controlSliderCompact).toBool();
+        const bool compact = compactSliderOption(slider, widget);
         if (part == SC_SliderGroove) {
             const int height = compact ? 4 : 6;
             return {rect.x(), rect.y() + (rect.height() - height) / 2, rect.width(), height};
@@ -80,6 +93,11 @@ class ControlCenterSliderStyle final : public QProxyStyle {
             return;
         }
 
+        const bool compact = compactSliderOption(slider, widget);
+        const auto &access = VisualAccessibility::instance()->state();
+        const QColor fillColor = access.increasedContrast ? access.ink : QColor(248, 253, 255);
+        QColor trackColor = access.increasedContrast ? access.ink : QColor(195, 222, 233);
+        trackColor.setAlpha(50);
         const QRectF track = subControlRect(control, option, SC_SliderGroove, widget);
         const qreal radius = track.height() / 2;
         const int range = qMax(1, slider->maximum - slider->minimum);
@@ -96,15 +114,15 @@ class ControlCenterSliderStyle final : public QProxyStyle {
         painter->save();
         painter->setRenderHint(QPainter::Antialiasing);
         painter->setPen(Qt::NoPen);
-        painter->setBrush(QColor(195, 222, 233, 50));
+        painter->setBrush(trackColor);
         painter->drawRoundedRect(track, radius, radius);
-        painter->setBrush(QColor(248, 253, 255));
+        painter->setBrush(fillColor);
         const qreal fillRadius = qMin(radius, filled.width() / 2);
         painter->drawRoundedRect(filled, fillRadius, fillRadius);
-        if (!widget->property(controlSliderCompact).toBool()) {
+        if (!compact) {
             const QRectF handle = subControlRect(control, option, SC_SliderHandle, widget);
             const qreal diameter = qMin(handle.width(), handle.height());
-            painter->setBrush(QColor(248, 253, 255));
+            painter->setBrush(fillColor);
             painter->drawEllipse(handle.center(), diameter / 2, diameter / 2);
         }
         painter->restore();
@@ -121,6 +139,12 @@ class ControlCenterSliderStyle final : public QProxyStyle {
 class ControlCenterSlider final : public QSlider {
   public:
     explicit ControlCenterSlider(QWidget *parent) : QSlider(Qt::Horizontal, parent) {}
+    void paintIdentity(QPainter &painter, const QRect &rectangle, bool compact) const {
+        QStyleOptionSlider option; initStyleOption(&option);
+        option.rect = rectangle;
+        option.subControls = compact ? QStyle::SC_SliderGroove : QStyle::SC_SliderHandle;
+        style()->drawComplexControl(QStyle::CC_Slider, &option, &painter, this);
+    }
 
   protected:
     void mousePressEvent(QMouseEvent *event) override {
@@ -187,9 +211,9 @@ void setControlSliderAppearance(QSlider *slider, bool compact) {
 
 struct DetailMetrics {
     const QFont &font;
-    const qreal unit = referenceUnit;
-    const QRectF panel{detailPanelInset, detailTop, 308 * referenceUnit, fullDetailHeight};
-    const qreal padding = 14 * referenceUnit, spacing = 4 * referenceUnit;
+    const qreal unit = controlGeometry().referenceUnit;
+    const QRectF panel{controlGeometry().detailPanelInset, controlGeometry().detailTop, controlGeometry().detailPanelWidth, controlGeometry().fullDetailHeight};
+    const qreal padding = 14 * controlGeometry().referenceUnit, spacing = 4 * controlGeometry().referenceUnit;
     QRectF body() const { return panel.adjusted(padding, 0, -padding, 0); }
     int textSize() const { return qRound(13 * unit); }
     qreal textHeight(const QString &text, int pixels, qreal width, bool bold = false) const {
@@ -394,14 +418,7 @@ ControlCenter::ControlCenter(SystemControls *system, std::function<void(const QS
     });
     connect(ShellPreferences::instance(), &ShellPreferences::changed, this,
             [this](const QString &key) {
-                if (key == "shell/motion" && !ShellPreferences::instance()->motion()) {
-                    if (m_animation.state() != QAbstractAnimation::Stopped)
-                        m_animation.setCurrentTime(m_animation.duration());
-                    if (m_heightAnimation.state() != QAbstractAnimation::Stopped)
-                        m_heightAnimation.setCurrentTime(m_heightAnimation.duration());
-                    if (m_dismissing || m_visibilityAnimation.state() != QAbstractAnimation::Stopped)
-                        animateVisibility(!m_dismissing);
-                }
+                if (key == "shell/motion") settleDisabledMotion();
                 if (key.startsWith("shell/controls/")
                     || key == "shell/controls/energyModeVisible") {
                     buildTiles();
@@ -411,6 +428,7 @@ ControlCenter::ControlCenter(SystemControls *system, std::function<void(const QS
                     synchronizeDetailHeight();
                 update();
             });
+    connect(VisualAccessibility::instance(), &VisualAccessibility::changed, this, &ControlCenter::settleDisabledMotion);
     m_heightAnimation.setEasingCurve(QEasingCurve::Linear);
     connect(&m_heightAnimation, &QVariantAnimation::valueChanged, this, [this](const QVariant& height) {
         const auto state = ControlMotion::sample(m_heightStart, m_heightInitialVelocity, m_heightTarget,
@@ -441,18 +459,25 @@ ControlCenter::ControlCenter(SystemControls *system, std::function<void(const QS
     });
     m_gridAnimation.setEasingCurve(QEasingCurve::Linear);
     connect(&m_gridAnimation, &QVariantAnimation::valueChanged, this, [this](const QVariant &seconds) {
-        const qreal progress = ControlMotion::sample(0, 0, 1, seconds.toReal()).position;
         for (auto &tile : m_tiles) {
             const QRectF target = m_gridTargets.value(tile.id, tile.rect);
-            const QRectF source = m_gridSources.value(tile.id, target);
-            tile.rect = QRectF(source.topLeft() + (target.topLeft() - source.topLeft()) * progress,
-                               source.size() + (target.size() - source.size()) * progress);
+            const auto state = ControlMotion::sampleRect(m_gridSources.value(tile.id, target),
+                m_gridInitialVelocities.value(tile.id), target, seconds.toReal());
+            tile.rect = state.position;
+            m_gridVelocities.insert(tile.id, state.velocity);
         }
         updateShapes(); update();
     });
     connect(&m_gridAnimation, &QVariantAnimation::finished, this, [this] {
         for (auto &tile : m_tiles) tile.rect = m_gridTargets.value(tile.id, tile.rect);
+        m_gridVelocities.clear();
         updateShapes(); update();
+    });
+    m_editAnimation.setEasingCurve(ShellMotion::curve("out"));
+    connect(&m_editAnimation, &QVariantAnimation::valueChanged, this, [this](const QVariant &value) {
+        m_editProgress = value.toReal();
+        updateShapes();
+        update();
     });
     m_visibilityAnimation.setEasingCurve(ShellMotion::curve("standard"));
     connect(&m_visibilityAnimation, &QVariantAnimation::valueChanged, this,
@@ -492,7 +517,7 @@ void ControlCenter::buildTiles() {
     const qreal gap = ShellAppearance::number("control.tileGap");
     const qreal top = ShellAppearance::number("control.gridTop");
     const qreal tileHeight = ShellAppearance::number("control.tileHeight");
-    const qreal cellWidth = (canvasWidth - 2 * detailInset + gap) / gridColumns - gap;
+    const qreal cellWidth = (controlGeometry().canvasWidth - 2 * controlGeometry().detailInset + gap) / gridColumns - gap;
     const qreal roundSize = qMin(cellWidth, tileHeight);
     QVector<std::array<bool, gridColumns>> occupied(64, std::array<bool, gridColumns>{});
     const auto positions = ShellPreferences::instance()->value("shell/controls/positions").toMap();
@@ -518,7 +543,7 @@ void ControlCenter::buildTiles() {
         for(int j=0;j<span.height();++j) for(int i=0;i<span.width();++i) occupied[row+j][column+i]=true;
         const bool round = span == QSize(1,1);
         const qreal offsetX=round?(cellWidth-roundSize)/2:0, offsetY=round?(tileHeight-roundSize)/2:0;
-        const QRectF rect(detailInset+column*(cellWidth+gap)+offsetX,top+row*(tileHeight+gap)+offsetY,
+        const QRectF rect(controlGeometry().detailInset+column*(cellWidth+gap)+offsetX,top+row*(tileHeight+gap)+offsetY,
             round?roundSize:span.width()*(cellWidth+gap)-gap,round?roundSize:span.height()*(tileHeight+gap)-gap);
         bottom=qMax(bottom,rect.bottom());
         int object=m_tileObjects.value(id,-1);
@@ -530,11 +555,11 @@ void ControlCenter::buildTiles() {
     const QFontMetricsF metrics(face);
     const qreal padding=ShellAppearance::number("control.editorPadding");
     const qreal width=metrics.horizontalAdvance(QStringLiteral("编辑控制"))+2*padding;
-    const qreal height=qMax(metrics.height()+4*referenceUnit,24*referenceUnit);
+    const qreal height=qMax(metrics.height()+4*controlGeometry().referenceUnit,24*controlGeometry().referenceUnit);
     const qreal editorGap=m_tiles.isEmpty()?0:ShellAppearance::number("control.editorGap");
-    m_editorRect=QRectF((canvasWidth-width)/2,bottom+editorGap,width,height);
+    m_editorRect=QRectF((controlGeometry().canvasWidth-width)/2,bottom+editorGap,width,height);
     m_rootHeight=m_editorRect.bottom()+padding;
-    if(!m_detail.isEmpty()){updateDetailSource();m_rootFrame={};}
+    if(!m_detail.isEmpty()){updateDetailSource();}
     if(isVisible()){const QRect area=anchoredGeometry();setFixedSize(area.size());move(area.topLeft());}
     auto *preferences = ShellPreferences::instance();
     auto sizes = preferences->value("shell/controls/sizes").toMap();
@@ -548,17 +573,21 @@ void ControlCenter::buildTiles() {
     if (migrated) preferences->setValue("shell/controls/sizes", sizes);
     m_building=false;
     m_gridSources = previousRects; m_gridTargets.clear();
+    m_gridInitialVelocities = m_gridVelocities;
     bool moving = false;
+    qreal seconds = 0;
     for (const auto &tile : m_tiles) {
         m_gridTargets.insert(tile.id, tile.rect);
-        moving |= previousRects.contains(tile.id) && previousRects.value(tile.id) != tile.rect;
+        if (!previousRects.contains(tile.id)) continue;
+        const auto source = previousRects.value(tile.id), velocity = m_gridInitialVelocities.value(tile.id);
+        moving |= source != tile.rect || velocity != QRectF();
+        seconds = qMax(seconds, ControlMotion::settlingSecondsRect(source, velocity, tile.rect));
     }
     if (moving && m_editing && isVisible() && ShellMotion::enabled()) {
         for (auto &tile : m_tiles) tile.rect = previousRects.value(tile.id, tile.rect);
-        const qreal seconds = ControlMotion::settlingSeconds(0, 0, 1);
-        m_gridAnimation.setDuration(qRound(seconds * 1000));
+        m_gridAnimation.setDuration(qMax(1, qRound(seconds * 1000)));
         m_gridAnimation.setStartValue(0.); m_gridAnimation.setEndValue(seconds); m_gridAnimation.start();
-    }
+    } else m_gridVelocities.clear();
     setProperty("controlTileCount",m_tiles.size());
 }
 
@@ -576,24 +605,25 @@ QRect ControlCenter::anchoredGeometry() {
     const int availableHeight = qMax(1, area.bottom() + 1 - top - margin);
     const int availableWidth = qMax(1, area.width() - 2 * margin);
 
-    const qreal preferredScale = ShellAppearance::number("control.preferredWidth") / canvasWidth;
+    const qreal preferredScale = ShellAppearance::number("control.preferredWidth") / controlGeometry().canvasWidth;
     const DetailMetrics metrics{font()};
     const qreal minimumCanvasHeight = metrics.slider().bottom() + metrics.headerHeight() + 4 * metrics.padding;
     m_scale = qMin(preferredScale, qMin(availableHeight / qMax(minimumCanvasHeight, m_rootHeight),
-                                        availableWidth / canvasWidth));
-    const qreal limit = qMin(availableHeight / m_scale - detailTop - detailInset, fullDetailHeight);
+                                        availableWidth / controlGeometry().canvasWidth));
+    const qreal limit = qMin(availableHeight / m_scale - controlGeometry().detailTop - controlGeometry().detailInset, controlGeometry().fullDetailHeight);
     if (!qFuzzyCompare(m_detailHeightLimit, limit)) {
         m_detailHeightLimit = limit;
         if (!m_detail.isEmpty() && !m_destination.isEmpty()) {
             m_heightAnimation.stop();
+            m_heightVelocity = 0;
             m_destination.setHeight(detailHeight(m_detail));
         }
     }
-    const qreal canvasHeight = qMax(m_rootHeight, detailTop + limit + detailInset);
-    const QSize size(qMax(1, qRound(canvasWidth * m_scale)),
+    const qreal canvasHeight = qMax(m_rootHeight, controlGeometry().detailTop + limit + controlGeometry().detailInset);
+    const QSize size(qMax(1, qRound(controlGeometry().canvasWidth * m_scale)),
                      qMax(1, qRound(canvasHeight * m_scale)));
     const int maxX = area.right() + 1 - margin - size.width();
-    const int directX = m_anchor.right() + 1 - size.width() + qRound(detailInset * m_scale);
+    const int directX = m_anchor.right() + 1 - size.width() + qRound(controlGeometry().detailInset * m_scale);
     const int x = m_anchorItem.isEmpty() || m_anchor.isEmpty()
         ? maxX : qBound(area.left() + margin, directX, maxX);
     return QRect(QPoint(x, top), size);
@@ -652,11 +682,10 @@ void ControlCenter::open(const QString &control, const QRect &anchor, QScreen *t
     m_progress = m_detail.isEmpty() ? 0 : 1;
     m_springTarget = m_progress; m_springVelocity = m_heightVelocity = 0;
     m_detailScroll = 0;
-    m_rootFrame = {};
     m_hits.clear();
     m_hover = m_keyboard = -1;
     if (!m_detail.isEmpty())
-        m_destination = QRectF(detailPanelInset, detailTop, 308 * referenceUnit, detailHeight(m_detail));
+        m_destination = QRectF(controlGeometry().detailPanelInset, controlGeometry().detailTop, controlGeometry().detailPanelWidth, detailHeight(m_detail));
     buildTiles();
     const QRect geometry = anchoredGeometry();
     if (opening)
@@ -728,29 +757,29 @@ void ControlCenter::openDetail(const QString &id) {
     if (m_detail != id) {
         m_animation.stop();
         m_heightAnimation.stop();
-        if (m_detail.isEmpty()) {
-            if (ShellMotion::enabled()) {
-                grabFramebuffer();
-                m_rootFrame = surfaceSnapshot(true);
-            }
-        } else {
-            m_progress = 1;
-        }
+        m_heightVelocity = 0;
+        m_springVelocity = 0;
+        const bool replacingDetail = !m_detail.isEmpty() && m_progress >= .999;
+        if (replacingDetail) m_progress = 1;
         m_detail = id;
         m_detailScroll = 0;
         m_otherWifiExpanded = false;
         updateDetailSource();
-        m_destination = QRectF(detailPanelInset, detailTop, 308 * referenceUnit, detailHeight(id));
+        const qreal height = replacingDetail ? m_current.height() : detailHeight(id);
+        m_destination = QRectF(controlGeometry().detailPanelInset, controlGeometry().detailTop,
+                               controlGeometry().detailPanelWidth, height);
     }
     m_system->setDetailsVisible(true, id);
     setProperty("controlDetail", m_detail);
     animateDetail(1);
+    synchronizeDetailHeight();
 }
 void ControlCenter::back() {
     if (m_editing) { finishEditing(); return; }
     if (m_detail.isEmpty() || m_dismissing)
         return;
     m_heightAnimation.stop();
+    m_heightVelocity = 0;
     m_system->setDetailsVisible(true);
     animateDetail(0);
 }
@@ -764,7 +793,7 @@ void ControlCenter::animateDetail(qreal end) {
     m_springStart = m_progress;
     m_springInitialVelocity = m_springVelocity;
     m_springTarget = end;
-    if (!ShellMotion::enabled() || timingScale <= 0) {
+    if (qFuzzyCompare(m_springStart, end) || !ShellMotion::enabled() || timingScale <= 0) {
         m_progress = end; m_springVelocity = 0; finishSharedTransition(); return;
     }
     const qreal seconds = ControlMotion::settlingSeconds(m_springStart, m_springInitialVelocity, end, m_springResponse);
@@ -779,7 +808,6 @@ void ControlCenter::animateDetail(qreal end) {
 void ControlCenter::finishSharedTransition() {
     if (m_progress <= .001) {
         m_detail.clear();
-        m_rootFrame = {};
         if (m_bar && !m_anchorItem.isEmpty()) {
             m_anchorItem.clear();
             m_bar->setControlPanelOpen(true);
@@ -795,7 +823,9 @@ void ControlCenter::finishSharedTransition() {
     update();
 }
 void ControlCenter::synchronizeDetailHeight() {
-    if (!isVisible() || m_dismissing || m_progress < .999 || m_animation.state() == QAbstractAnimation::Running || m_detail.isEmpty()) return;
+    if (!isVisible() || m_dismissing || m_detail.isEmpty()
+        || (m_animation.state() == QAbstractAnimation::Running && m_springTarget == 0))
+        return;
     const qreal target = detailHeight(m_detail);
     if (m_heightAnimation.state() == QAbstractAnimation::Running && qFuzzyCompare(m_heightTarget, target)) return;
     if (qFuzzyCompare(m_destination.height(), target)) { m_heightAnimation.stop(); m_heightVelocity = 0; return; }
@@ -815,14 +845,25 @@ void ControlCenter::synchronizeDetailHeight() {
     }
     m_heightAnimation.start();
 }
+void ControlCenter::settleDisabledMotion() {
+    if (ShellMotion::enabled()) return;
+    if (m_animation.state() != QAbstractAnimation::Stopped) m_animation.setCurrentTime(m_animation.duration());
+    if (m_heightAnimation.state() != QAbstractAnimation::Stopped) m_heightAnimation.setCurrentTime(m_heightAnimation.duration());
+    if (m_gridAnimation.state() != QAbstractAnimation::Stopped) m_gridAnimation.setCurrentTime(m_gridAnimation.duration());
+    if (m_editAnimation.state() != QAbstractAnimation::Stopped) animateEditing(m_editing);
+    if (m_dismissing || m_visibilityAnimation.state() != QAbstractAnimation::Stopped) animateVisibility(!m_dismissing);
+}
 void ControlCenter::updateShapes() {
     const bool expanded = !m_detail.isEmpty();
     // Editing leaves only the live tiles and their handles, as in the native gallery.
     setControlCenterCompositionEnabled(true);
     setGlassObjectContinuousCorners(0, true);
-    setGlassObjectVisible(0, expanded || !m_editing);
+    setGlassObjectVisible(0, expanded || m_editProgress < 1);
+    setGlassObjectOpacity(0, expanded ? 1.f : float(1 - m_editProgress));
+    setTopmostGlassObject(expanded ? 0 : -1);
     for (const auto &t : m_tiles) {
-        setGlassObjectVisible(t.object, !expanded);
+        setGlassObjectVisible(t.object, !expanded || (t.id != m_detail && m_progress < 1));
+        setGlassObjectOpacity(t.object, expanded ? float(1-m_progress) : 1.f);
         setGlassObjectContinuousCorners(t.object, true);
         setGlassObjectGeometry(t.object, t.rect.topLeft() * m_scale, t.rect.size() * m_scale);
         setGlassObjectCornerRadius(t.object, float(qMin(t.rect.width(), ShellAppearance::number("control.tileHeight")) * m_scale / 2));
@@ -833,7 +874,7 @@ void ControlCenter::updateShapes() {
                    m_source.size() + (m_destination.size() - m_source.size()) * m_progress);
         setGlassObjectGeometry(0, m_current.topLeft() * m_scale, m_current.size() * m_scale);
         setGlassObjectCornerRadius(
-            0, float((m_sourceRadius + (detailRadius - m_sourceRadius) * m_progress) * m_scale));
+            0, float((m_sourceRadius + (controlGeometry().detailRadius - m_sourceRadius) * m_progress) * m_scale));
     } else {
         m_current = editorButtonRect();
         setGlassObjectGeometry(0, m_current.topLeft() * m_scale, m_current.size() * m_scale);
@@ -1053,43 +1094,60 @@ void ControlCenter::paintTile(QPainter &p, const Tile &tile, bool preview) {
         status = QStringLiteral("不可用");
     const qreal textLeft = square ? r.left() + inset : circle.right() + inset * .67;
     const qreal textWidth = qMax(0., r.right() - (square ? inset : inset * .67) - textLeft);
+    if (textWidth <= 0)
+        return;
+    const int titleSize = qRound(ShellAppearance::number("control.tileTitleFont"));
+    const int captionSize = qRound(ShellAppearance::number("control.tileCaptionFont"));
     QFont titleFont = font();
-    titleFont.setPixelSize(15);
+    titleFont.setPixelSize(titleSize);
     titleFont.setWeight(QFont::DemiBold);
-    const qreal titleHeight = QFontMetricsF(titleFont).height();
-    QFont captionFont = font(); captionFont.setPixelSize(12);
-    const qreal captionHeight = QFontMetricsF(captionFont).height();
-    const qreal titleY = square ? qMax(circle.bottom() + inset / 2,
-        r.bottom() - inset - titleHeight - (status.isEmpty() ? 0 : captionHeight * (id == "wifi" ? 2 : 1)))
-        : status.isEmpty() ? r.center().y() - titleHeight / 2 : r.top() + inset * .66;
-    label(p, QRectF(textLeft, titleY, textWidth, titleHeight),
-          QFontMetricsF(titleFont).elidedText(tile.title, Qt::ElideRight, textWidth), 15, true);
+    const QFontMetricsF titleMetrics(titleFont);
+    QFont captionFont = font();
+    captionFont.setPixelSize(captionSize);
+    captionFont.setWeight(QFont::Normal);
+    const QFontMetricsF captionMetrics(captionFont);
+    QStringList captions;
     if (!status.isEmpty()) {
-        QFont statusFont = font();
-        statusFont.setPixelSize(12);
-        const QFontMetrics metrics(statusFont);
-        const int availableWidth = qFloor(textWidth);
-        const qreal statusTop = titleY + titleHeight;
-        const QRectF statusRect(textLeft, statusTop, availableWidth, r.bottom() - statusTop - inset / 3);
-        if (id == "wifi" && metrics.horizontalAdvance(status) > availableWidth) {
-            QTextLayout layout(status, statusFont);
+        if (id == "wifi" && captionMetrics.horizontalAdvance(status) > textWidth) {
+            QTextLayout layout(status, captionFont);
             QTextOption option;
             option.setWrapMode(QTextOption::WrapAtWordBoundaryOrAnywhere);
             layout.setTextOption(option);
             layout.beginLayout();
             auto line = layout.createLine();
             if (line.isValid()) {
-                line.setLineWidth(availableWidth);
+                line.setLineWidth(textWidth);
                 const int length = line.textLength();
-                const QString secondLine = metrics.elidedText(status.mid(length).trimmed(), Qt::ElideRight, availableWidth);
-                status = status.left(length).trimmed() + QLatin1Char('\n') + secondLine;
+                captions << status.left(length).trimmed();
+                status = status.mid(length).trimmed();
             }
             layout.endLayout();
-        } else {
-            status = metrics.elidedText(status, Qt::ElideRight, availableWidth);
         }
-        label(p, statusRect, status, 12, false, mutedInk(), Qt::AlignLeft | Qt::AlignTop);
+        if (!status.isEmpty())
+            captions << captionMetrics.elidedText(status, Qt::ElideRight, textWidth);
     }
+    const qreal captionStride = captionMetrics.lineSpacing();
+    const qreal textHeight = titleMetrics.height() + captions.size() * captionStride;
+    const qreal top = square ? qMax(circle.bottom(), r.bottom() - inset - textHeight)
+                             : r.center().y() - textHeight / 2;
+    const QRectF titleRect(textLeft, top, textWidth, titleMetrics.height());
+    label(p, titleRect, titleMetrics.elidedText(tile.title, Qt::ElideRight, textWidth), titleSize, true);
+    for (qsizetype line = 0; line < captions.size(); ++line)
+        label(p, QRectF(textLeft, titleRect.bottom() + line * captionStride, textWidth, captionStride),
+              captions.at(line), captionSize, false, mutedInk());
+}
+void ControlCenter::paintTransitionTile(QPainter &p, const Tile &tile) {
+    paintTile(p, tile);
+    if ((tile.id != "sound" && tile.id != "display") || tile.rect.width() < 100) return;
+    const CompactSliderLayout layout(tile.rect, font(), tile.id == "sound"
+        ? CompactSliderLayout::Trailing::Title : CompactSliderLayout::Trailing::Track);
+    paintTransitionSlider(p, tile.id == "sound" ? m_volume : m_brightness, layout.track, true);
+}
+void ControlCenter::paintTransitionSlider(QPainter &p, QSlider *slider, const QRectF &rect, bool compact) {
+    p.save(); p.scale(1/m_scale, 1/m_scale);
+    static_cast<ControlCenterSlider *>(slider)->paintIdentity(p,
+        QRect((rect.topLeft()*m_scale).toPoint(), (rect.size()*m_scale).toSize()), compact);
+    p.restore();
 }
 void ControlCenter::paintOverlay(QPainter &p) {
     p.save();
@@ -1104,50 +1162,52 @@ void ControlCenter::paintOverlay(QPainter &p) {
                 addHit(QRectF(t.rect.x() + 10, t.rect.y() + 9, 51, 50), "toggle:" + t.id, t.title,
                        [this, id = t.id] { requestToggle(id); });
         }
-        if (m_editing) {
+        if (m_editProgress > 0 || m_editing) {
+            p.save();
+            p.setOpacity(m_editProgress);
             paintEditorHandles(p);
-        } else {
+            p.restore();
+        }
+        if (m_editProgress < 1) {
             const QRectF edit = editorButtonRect();
+            p.save();
+            p.setOpacity(1 - m_editProgress);
             label(p, edit, QStringLiteral("编辑控制"),
                           qRound(ShellAppearance::number("control.editorTextSize")),
                           true, mutedInk(), Qt::AlignCenter);
-            addHit(edit, "editControls", QStringLiteral("编辑控制"), [this] { openDetail("edit"); });
+            p.restore();
+            if (!m_editing)
+                addHit(edit, "editControls", QStringLiteral("编辑控制"), [this] { openDetail("edit"); });
         }
     } else {
+        QPainterPath sharedClip;
+        const qreal radius = m_sourceRadius + (controlGeometry().detailRadius - m_sourceRadius) * m_progress;
+        sharedClip.addRoundedRect(m_current, radius, radius);
         if (m_progress < 1) {
             p.save();
+            QPainterPath rootClip; rootClip.addRect(QRectF(0,0,width()/m_scale,height()/m_scale));
+            p.setClipPath(rootClip.subtracted(sharedClip), Qt::IntersectClip);
             p.setOpacity(1 - m_progress);
-            const qreal pixelsPerUnit = m_rootFrame.width() / canvasWidth;
             for (const auto &tile : m_tiles) {
-                if (tile.id == m_detail)
-                    continue;
-                if (m_rootFrame.isNull()) {
-                    p.setPen(Qt::NoPen);
-                    p.setBrush(darkModeEnabled() ? QColor(38, 61, 71, 190)
-                                                 : QColor(235, 246, 251, 190));
-                    const qreal radius = qMin(tile.rect.width(), ShellAppearance::number("control.tileHeight")) / 2;
-                    p.drawRoundedRect(tile.rect, radius, radius);
-                    paintTile(p, tile);
-                } else {
-                    const QRectF source(tile.rect.topLeft() * pixelsPerUnit,
-                                        tile.rect.size() * pixelsPerUnit);
-                    p.drawImage(tile.rect, m_rootFrame, source);
-                }
+                if (tile.id == m_detail) continue;
+                // Identity foreground only. Its glass is drawn once by the live GL object.
+                paintTransitionTile(p, tile);
             }
             if (m_source != editorButtonRect())
                 button(p, editorButtonRect(), QStringLiteral("编辑控制"));
             p.restore();
         }
         p.save();
-        QPainterPath clip;
-        const qreal radius = m_sourceRadius + (detailRadius - m_sourceRadius) * m_progress;
-        clip.addRoundedRect(m_current, radius, radius);
-        p.setClipPath(clip);
+        p.setClipPath(sharedClip, Qt::IntersectClip);
         p.setOpacity(m_progress);
         paintDetail(p);
+        if (m_progress < 1 && (m_detail == "sound" || m_detail == "display"))
+            paintTransitionSlider(p, m_detail == "sound" ? m_volume : m_brightness,
+                                  DetailMetrics{font()}.slider(m_detail), false);
         p.restore();
         if (m_progress < 1) {
             p.save();
+            p.setClipPath(sharedClip, Qt::IntersectClip);
             p.setOpacity(1 - m_progress);
             p.translate(m_current.topLeft() - m_source.topLeft());
             if (m_source == editorButtonRect())
@@ -1156,7 +1216,7 @@ void ControlCenter::paintOverlay(QPainter &p) {
                       true, mutedInk(), Qt::AlignCenter);
             for (const auto &t : m_tiles)
                 if (t.id == m_detail)
-                    paintTile(p, t);
+                    paintTransitionTile(p, t);
             p.restore();
         }
     }
@@ -1566,7 +1626,7 @@ void ControlCenter::activateControl(const QString &id) {
 }
 void ControlCenter::startEditing() {
     if (m_editing) { if(m_gallery) {m_gallery->show();m_gallery->raise();} return; }
-    m_animation.stop();m_heightAnimation.stop();m_detail.clear();m_progress=0;m_rootFrame={};
+    m_animation.stop();m_heightAnimation.stop();m_detail.clear();m_progress=0;
     m_editing=true;m_editItem.clear();m_editDragging=m_editResizing=false;
     if(m_bar) {m_anchorItem.clear();m_bar->setControlPanelOpen(true);updateAnchorFromBar();}
     if(!m_gallery) m_gallery=new ControlGallery(this,[this](const QString &id){addControl(id);},[this]{
@@ -1574,10 +1634,11 @@ void ControlCenter::startEditing() {
             else finishEditing();
         },
         [this](QPainter &p,const QRectF &rect,const QString &id){
-            p.save();p.translate(rect.topLeft());p.scale(1/referenceUnit,1/referenceUnit);
-            paintTile(p,{id,titleFor(id),QRectF(QPointF(),rect.size()*referenceUnit),-1},true);p.restore();
+            p.save();p.translate(rect.topLeft());p.scale(1/controlGeometry().referenceUnit,1/controlGeometry().referenceUnit);
+            paintTile(p,{id,titleFor(id),QRectF(QPointF(),rect.size()*controlGeometry().referenceUnit),-1},true);p.restore();
         });
-    updateGallery();updateShapes();updateSliders();update();
+    updateGallery();
+    animateEditing(true);
     auto *target=m_targetScreen?m_targetScreen.data():QGuiApplication::primaryScreen();
     if(target)m_gallery->open(target->availableGeometry(),geometry());
     setProperty("controlEditing",true);
@@ -1586,9 +1647,35 @@ void ControlCenter::finishEditing() {
     if(!m_editing) return;
     if (m_gridAnimation.state() == QAbstractAnimation::Running) m_gridAnimation.setCurrentTime(m_gridAnimation.duration());
     m_editing=false;m_editDragging=m_editResizing=false;m_editItem.clear();m_dropCell=QPoint(-1,-1);
-    if(m_gallery)m_gallery->hide();
-    setProperty("controlEditing",false);updateShapes();updateSliders();update();
+    if (m_gallery) {
+        if (isVisible()) m_gallery->closeEditor();
+        else m_gallery->hide();
+    }
+    setProperty("controlEditing", false);
+    animateEditing(false);
 }
+void ControlCenter::animateEditing(bool editing) {
+    m_editAnimation.stop();
+    const qreal end = editing ? 1. : 0.;
+    const int duration = isVisible() ? ShellMotion::duration(
+        editing ? "motion.controlEditEnterMs" : "motion.controlEditExitMs", qAbs(end - m_editProgress)) : 0;
+    if (!duration) {
+        m_editProgress = end;
+        updateShapes();
+        update();
+        return;
+    }
+    {
+        const QSignalBlocker blocker(&m_editAnimation);
+        m_editAnimation.setDuration(duration);
+        m_editAnimation.setStartValue(m_editProgress);
+        m_editAnimation.setEndValue(end);
+        m_editAnimation.setCurrentTime(0);
+    }
+    m_editAnimation.start();
+    updateSliders();
+}
+
 void ControlCenter::updateGallery() {
     if(!m_gallery)return;
     QVector<ControlGalleryItem> catalog;
@@ -1597,17 +1684,17 @@ void ControlCenter::updateGallery() {
 }
 QPoint ControlCenter::gridCell(const QPointF &position, bool nearest) const {
     const qreal gap=ShellAppearance::number("control.tileGap");
-    const qreal width=(canvasWidth-2*detailInset+gap)/gridColumns-gap;
+    const qreal width=(controlGeometry().canvasWidth-2*controlGeometry().detailInset+gap)/gridColumns-gap;
     const qreal top=ShellAppearance::number("control.gridTop");
     const auto snap = [nearest](qreal value) { return nearest ? qRound(value) : qFloor(value); };
-    return QPoint(qBound(0,snap((position.x()-detailInset)/(width+gap)),gridColumns-1),
+    return QPoint(qBound(0,snap((position.x()-controlGeometry().detailInset)/(width+gap)),gridColumns-1),
                   qBound(0,snap((position.y()-top)/(ShellAppearance::number("control.tileHeight")+gap)),31));
 }
 QRectF ControlCenter::gridRect(const QPoint &cell,const QSize &span) const {
     const qreal gap=ShellAppearance::number("control.tileGap");
-    const qreal width=(canvasWidth-2*detailInset+gap)/gridColumns-gap;
+    const qreal width=(controlGeometry().canvasWidth-2*controlGeometry().detailInset+gap)/gridColumns-gap;
     const qreal height=ShellAppearance::number("control.tileHeight");
-    return QRectF(detailInset+cell.x()*(width+gap),ShellAppearance::number("control.gridTop")+cell.y()*(height+gap),
+    return QRectF(controlGeometry().detailInset+cell.x()*(width+gap),ShellAppearance::number("control.gridTop")+cell.y()*(height+gap),
                   span.width()*(width+gap)-gap,span.height()*(height+gap)-gap);
 }
 void ControlCenter::addControl(const QString &id,const QPoint &cell) {
@@ -1641,15 +1728,15 @@ void ControlCenter::resizeControl(const QString &id,const QSize &requested) {
     buildTiles();updateShapes();update();
 }
 void ControlCenter::paintEditorHandles(QPainter &p) {
-    const qreal size=20*referenceUnit;
+    const qreal size=20*controlGeometry().referenceUnit;
     for(const auto &tile:m_tiles) {
-        const QRectF remove(tile.rect.left()-2*referenceUnit,tile.rect.top()-2*referenceUnit,size,size);
+        const QRectF remove(tile.rect.left()-2*controlGeometry().referenceUnit,tile.rect.top()-2*controlGeometry().referenceUnit,size,size);
         p.setPen(QPen(QColor(225,240,250,40),.5));p.setBrush(darkModeEnabled()?QColor(35,51,58):QColor(226,236,243));
         p.drawEllipse(remove);glyph(p,remove.adjusted(5,5,-5,-5),"minus");
-        addHit(remove,"remove:"+tile.id,QStringLiteral("移除%1").arg(tile.title),[this,id=tile.id]{setControlVisible(id,false);buildTiles();updateShapes();update();});
+        if (m_editing) addHit(remove,"remove:"+tile.id,QStringLiteral("移除%1").arg(tile.title),[this,id=tile.id]{setControlVisible(id,false);buildTiles();updateShapes();update();});
         const QRectF resize(tile.rect.right()-size,tile.rect.bottom()-size,size,size);
         glyph(p,resize.adjusted(3,3,-3,-3),"expand");
-        addHit(resize,"resize:"+tile.id,QStringLiteral("调整%1大小").arg(tile.title),[this,id=tile.id]{
+        if (m_editing) addHit(resize,"resize:"+tile.id,QStringLiteral("调整%1大小").arg(tile.title),[this,id=tile.id]{
             resizeControl(id, ControlLayout::nextSize(id, savedSpan(id)));
         });
     }
@@ -1657,7 +1744,7 @@ void ControlCenter::paintEditorHandles(QPainter &p) {
         const QSize span=m_editResizing?m_resizeSpan:(!m_editItem.isEmpty()?savedSpan(m_editItem):QSize(1,1));
         const QRectF target=gridRect(QPoint(qMin(m_dropCell.x(),gridColumns-span.width()),m_dropCell.y()),span);
         QColor fill=ShellPreferences::instance()->accent();fill.setAlpha(45);
-        p.setBrush(fill);p.setPen(QPen(ShellPreferences::instance()->accent(),1.5));p.drawRoundedRect(target,16*referenceUnit,16*referenceUnit);
+        p.setBrush(fill);p.setPen(QPen(ShellPreferences::instance()->accent(),1.5));p.drawRoundedRect(target,16*controlGeometry().referenceUnit,16*controlGeometry().referenceUnit);
     }
 }
 void ControlCenter::mousePressEvent(QMouseEvent *event) {
@@ -1728,6 +1815,9 @@ void ControlCenter::resizeEvent(QResizeEvent *e) {
 }
 void ControlCenter::hideEvent(QHideEvent *e) {
     finishEditing();
+    m_editAnimation.stop();
+    m_editProgress = 0;
+    if (m_gallery) m_gallery->hide();
     m_visibilityAnimation.stop();
     m_dismissing = false;
     setWindowOpacity(1);

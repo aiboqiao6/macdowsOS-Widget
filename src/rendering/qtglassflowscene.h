@@ -68,11 +68,15 @@ public:
         bool continuousCorners = false;
         std::optional<ObjectFill> fill;
         float rotation = 0;
+        float opacity = 1.f;
+        float notificationSubdued = 0.f;
+        bool notificationCard = false;
         PointerSide pointerSide = PointerSide::None;
         float pointerOffset = 0, pointerWidth = 0, pointerDepth = 0, pointerOverlap = 0;
 
         GlassObject()
             : powerFactor(LiquidGlassStyle::kShapePower), cornerRadius(0.0f), visible(true) {}
+        std::optional<QRectF> viewport;
     };
 
     struct Connection {
@@ -90,6 +94,7 @@ public:
                                 const QSizeF &size);
     void setGlassObjectCornerRadius(int index, float radius, bool squareWhenZero = false);
     void setGlassObjectVisible(int index, bool visible);
+    void setGlassObjectOpacity(int index, float opacity);
     void setGlassObjectRotation(int index, float degrees);
     void setGlassObjectPointer(int index, PointerSide side, float offset = 0,
                                float width = 0, float depth = 0, float overlap = 0);
@@ -155,17 +160,28 @@ public:
 signals:
     void darkModeChanged();
     void frameRendered();
+    void materialAccessibilityChanged();
 
 protected:
     void setLiquidGlassSurface(LiquidGlassStyle::Surface surface);
-    void setAppKitMenuCompositionEnabled(bool enabled, bool menuBar = false);
+    void setAppKitMenuCompositionEnabled(bool enabled);
+    void setNotificationCompositionEnabled(bool enabled);
+    void setNotificationObjectMaterial(int index, float subdued, bool card);
     void setControlCenterCompositionEnabled(bool enabled);
+    bool controlCenterCompositionEnabled() const { return m_controlCenterCompositionEnabled; }
+    bool centerCompositionEnabled() const {
+        return m_controlCenterCompositionEnabled || m_notificationCompositionEnabled;
+    }
+    bool centerUsesOpaqueMaterial() const;
+    void setTopmostGlassObject(int index);
     void setGlassObjectContinuousCorners(int index, bool enabled);
     void setGlassObjectFill(int index, const QColor& top, const QColor& bottom,
                             const QColor& rim, float rimWidth,
                             const QRectF& clipRect = {}, float clipRadius = 0.0f);
     void setBackgroundImage(const QImage &image, const QRect &sourceRect);
     int backdropSamplingMargin() const;
+    void setGalleryBottomRadius(qreal radius) { m_galleryBottomRadius = radius; update(); }
+    qreal galleryBottomRadius() const { return m_galleryBottomRadius; }
     void initializeGL() override;
     void paintGL() override;
     void resizeGL(int w, int h) override;
@@ -173,7 +189,9 @@ protected:
     void hideEvent(QHideEvent *event) override;
     virtual void paintOverlay(QPainter &painter);
     void setGlassClipRect(const QRectF &rect);
+    void setGlassObjectClipRect(int index, const QRectF &rect);
     float backdropRenderScale() const;
+    float galleryBlurRadius() const;
     void mousePressEvent(QMouseEvent *event) override;
     void mouseMoveEvent(QMouseEvent *event) override;
     void mouseReleaseEvent(QMouseEvent *event) override;
@@ -197,6 +215,7 @@ private:
     void loadBackgroundTexture();
     void renderBackgroundToFbo();
     void runBlurPass(float backdropScale);
+    bool runGlassBlurPyramid(float radiusTexels);
     void renderGlassObject(int index);
     void updateConnections();
     void syncTimerCadence();
@@ -208,6 +227,10 @@ private:
 
     QOpenGLFramebufferObject *m_sceneFbo;
     QOpenGLFramebufferObject *m_blurPingFbo;
+    QVector<QOpenGLFramebufferObject *> m_controlBlurFbos;
+    QOpenGLShaderProgram *m_controlDownsampleShader = nullptr;
+    bool m_controlMipsReady = false, m_controlMipsUnavailable = false;
+    bool m_controlFloatUnavailable = false;
     QOpenGLShaderProgram *m_blitShader;
     QOpenGLShaderProgram *m_blurShader;
     // 按采样数缓存最多四个程序，必须在所属上下文中清空。
@@ -230,6 +253,7 @@ private:
     GLuint m_bgTexture;
     int m_bgWidth;
     int m_bgHeight;
+    bool m_bgTextureOpaque = false;
     QImage m_bgImage;
     QRect m_backgroundSourceRect;
     bool m_bgImageAlreadyFlipped;
@@ -242,11 +266,13 @@ private:
     float m_renderScale;
 
     QVector<GlassObject> m_objects;
+    int m_topmostGlassObject = -1;
     std::optional<QRectF> m_glassClipRect;
     QVector<Connection> m_connections;
     bool m_connectionsDirty;
 
     float m_fPower;
+    qreal m_galleryBottomRadius = -1.0;
     float m_blurRadius;
     int m_blurIterations;
     float m_noiseAmount;
@@ -260,7 +286,7 @@ private:
     LiquidGlassStyle::Surface m_liquidGlassSurface = LiquidGlassStyle::Surface::Standard;
     bool m_controlCenterCompositionEnabled = false;
     bool m_appKitMenuCompositionEnabled = false;
-    bool m_appKitMenuBarMaterial = false;
+    bool m_notificationCompositionEnabled = false;
     float m_liquidGlassTransparency = LiquidGlassStyle::kDefaultTransparency;
     float m_frost = 0.0f;
     float m_saturation = 1.0f;

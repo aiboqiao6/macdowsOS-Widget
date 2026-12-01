@@ -8,7 +8,7 @@
 #include <QPoint>
 #include <QRect>
 #include <QTimer>
-#include <QPointer>
+#include <QElapsedTimer>
 
 class QPropertyAnimation;
 class QFrame;
@@ -69,6 +69,7 @@ private:
     void animateGallery(bool closing);
     void finishGalleryAnimation();
     void stopGalleryAnimation();
+    void prepareBackdropCanvas(QScreen* screen);
     void updateBackdropFrame();
     void selectCategory(int category);
     void applyTileFilter();
@@ -103,11 +104,9 @@ private:
     QList<int> m_recommendedTiles;
     QByteArray m_customCatalogSnapshot;
     QTimer m_customRefreshTimer;
-    QPointer<QWidget> m_transitionFrame;
-    QMetaObject::Connection m_transitionRestoreConnection;
-    quint64 m_transitionGeneration = 0;
     quint64 m_presentationGeneration = 0;
-    quint64 m_transitionSourceFrames = 0;
+    QMetaObject::Connection m_revealConnection;
+    QElapsedTimer m_motionClock;
     QPropertyAnimation* m_slideAnimation = nullptr;
     QTimer m_renderTimer;
     QTimer m_liveBackdropTimer;
@@ -115,7 +114,6 @@ private:
     QRect m_backdropCaptureRect;
     QRect m_lastBackdropGeometry;
     QImage m_backdropCanvas;
-    QImage m_lastBackdropImage;
     int m_liveCapturesInFlight = 0;
     quint64 m_liveBackdropFrames = 0;
     quint64 m_liveBackdropSamples = 0;

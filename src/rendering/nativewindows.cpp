@@ -8,6 +8,7 @@
 #include <QSet>
 #include <QString>
 #include <QTimer>
+#include <atomic>
 #include <utility>
 #ifdef Q_OS_WIN
 #include <windows.h>
@@ -20,6 +21,14 @@ QMutex glassWindowsMutex;
 QSet<WId> glassWindows;
 
 #ifdef Q_OS_WIN
+const wchar_t* hiddenWindowProperty()
+{
+    static const auto name = (QStringLiteral("macdowsOSDesktop.HiddenForWidgets.")
+        + QString::number(QCoreApplication::applicationPid())).toStdWString();
+    return name.c_str();
+}
+std::atomic<quintptr> hiddenWindowSerial{0};
+
 bool isTransientCaptureWindow(HWND window)
 {
     wchar_t name[128]{};
@@ -322,8 +331,15 @@ NativeWindows::HiddenWindows NativeWindows::hideApplicationWindows(
             && cloaked)
             return TRUE;
 
-        enumeration->hidden->append({id, IsZoomed(window) != FALSE});
-        ShowWindowAsync(window, SW_HIDE);
+        const quintptr token = ++hiddenWindowSerial;
+        // HWND properties survive SW_HIDE and can be read by the Dock's worker scan.
+        // Windows removes them on destruction, so a reused handle is never restored.
+        if (!SetPropW(window, hiddenWindowProperty(), reinterpret_cast<HANDLE>(token)))
+            return TRUE;
+        if (ShowWindowAsync(window, SW_HIDE))
+            enumeration->hidden->append({id, IsZoomed(window) != FALSE, token});
+        else
+            RemovePropW(window, hiddenWindowProperty());
         return TRUE;
     }, reinterpret_cast<LPARAM>(&enumeration));
     invalidate();
@@ -333,18 +349,47 @@ NativeWindows::HiddenWindows NativeWindows::hideApplicationWindows(
     return hidden;
 }
 
+bool NativeWindows::isApplicationWindowHidden(WId id)
+{
+#ifdef Q_OS_WIN
+    return id && GetPropW(reinterpret_cast<HWND>(id), hiddenWindowProperty());
+#else
+    Q_UNUSED(id);
+    return false;
+#endif
+}
+
+bool NativeWindows::restoreApplicationWindow(WId id)
+{
+#ifdef Q_OS_WIN
+    const HWND window = reinterpret_cast<HWND>(id);
+    if (!isApplicationWindowHidden(id))
+        return false;
+    const bool restored = SetWindowPos(window, nullptr, 0, 0, 0, 0,
+        SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE
+        | SWP_NOOWNERZORDER | SWP_SHOWWINDOW | SWP_ASYNCWINDOWPOS);
+    if (restored) {
+        RemovePropW(window, hiddenWindowProperty());
+        invalidate();
+    }
+    return restored;
+#else
+    Q_UNUSED(id);
+    return false;
+#endif
+}
+
 void NativeWindows::restoreApplicationWindows(const HiddenWindows& windows)
 {
 #ifdef Q_OS_WIN
     // 从底到顶恢复窗口并保留原有普通或最大化状态，不抢夺焦点。
     for (auto it = windows.crbegin(); it != windows.crend(); ++it) {
         const HWND window = reinterpret_cast<HWND>(it->id);
-        if (!IsWindow(window))
+        // Explicitly reopened windows no longer belong to this hiding session.
+        // A later drag may hide the same HWND again with a different token.
+        if (reinterpret_cast<quintptr>(GetPropW(window, hiddenWindowProperty())) != it->token)
             continue;
-        SetWindowPos(window, nullptr, 0, 0, 0, 0,
-                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER
-                     | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW
-                     | SWP_ASYNCWINDOWPOS);
+        restoreApplicationWindow(it->id);
     }
     invalidate();
 #else

@@ -81,7 +81,7 @@ private:
     void notifyFilesChanged();
     void applyBackdrop();
     void updateShadow();
-    bool updateAcrylic(bool enabled);
+    bool updateAcrylic();
     QPointer<QQuickWindow> m_window;
     QQuickWindow *m_shadowWindow = nullptr;
     WidgetGlass *m_glassWindow = nullptr;

@@ -1,0 +1,235 @@
+{
+  "macOS": "27.2.1 (26B131)",
+  "sources": [
+    {
+      "function": "variable_blur_downsample_frag_lpf",
+      "bitcodeSHA256": "34c81dc9173bb77818241ff48b708cbb1a6556ffb0c34ea440451c5f8ed697b2",
+      "IRSHA256": "fc1addd3fe802c6791f29748cb557c8b05b66f403e1b9cb3215d63b4edc2f107"
+    },
+    {
+      "function": "glass_background_sdf_all_lpf",
+      "bitcodeSHA256": "6bf446abf1f39208d1202a88abda1714deea0cee002d9fdac0cc71bad2152566",
+      "IRSHA256": "4a419a3e347b694167f3884b2b7c97e314396db1d20196e66756312420eb0f5d"
+    }
+  ],
+  "kernel": {
+    "path": "native fragment fallback, not the half-precision Metal compute kernel",
+    "taps": [
+      {
+        "offset": [
+          0.0,
+          0.0
+        ],
+        "weight": 0.10549700260162354
+      },
+      {
+        "offset": [
+          1.9600850343704224,
+          0.0
+        ],
+        "weight": 0.09018599987030029
+      },
+      {
+        "offset": [
+          -1.9600850343704224,
+          0.0
+        ],
+        "weight": 0.09018599987030029
+      },
+      {
+        "offset": [
+          0.0,
+          1.9600850343704224
+        ],
+        "weight": 0.09018599987030029
+      },
+      {
+        "offset": [
+          0.0,
+          -1.9600850343704224
+        ],
+        "weight": 0.09018599987030029
+      },
+      {
+        "offset": [
+          1.9600850343704224,
+          1.9600850343704224
+        ],
+        "weight": 0.07709799706935883
+      },
+      {
+        "offset": [
+          -1.9600850343704224,
+          1.9600850343704224
+        ],
+        "weight": 0.07709799706935883
+      },
+      {
+        "offset": [
+          1.9600850343704224,
+          -1.9600850343704224
+        ],
+        "weight": 0.07709799706935883
+      },
+      {
+        "offset": [
+          -1.9600850343704224,
+          -1.9600850343704224
+        ],
+        "weight": 0.07709799706935883
+      },
+      {
+        "offset": [
+          3.9206759929656982,
+          0.0
+        ],
+        "weight": 0.05634099990129471
+      },
+      {
+        "offset": [
+          -3.9206759929656982,
+          0.0
+        ],
+        "weight": 0.05634099990129471
+      },
+      {
+        "offset": [
+          0.0,
+          3.9206759929656982
+        ],
+        "weight": 0.05634099990129471
+      },
+      {
+        "offset": [
+          0.0,
+          -3.9206759929656982
+        ],
+        "weight": 0.05634099990129471
+      }
+    ],
+    "weightSum": 0.9999969899654388
+  },
+  "controlProfile": {
+    "opacities": [
+      1,
+      1,
+      1,
+      1
+    ],
+    "distances": [
+      0,
+      0,
+      0,
+      0
+    ]
+  },
+  "lodCases": [
+    {
+      "radius": 0.0,
+      "lod": 0.0
+    },
+    {
+      "radius": 0.25,
+      "lod": 0.16992500144231237
+    },
+    {
+      "radius": 0.5,
+      "lod": 0.32192809488736235
+    },
+    {
+      "radius": 1.0,
+      "lod": 0.5849625007211562
+    },
+    {
+      "radius": 1.99,
+      "lod": 0.9963887464476212
+    },
+    {
+      "radius": 2.0,
+      "lod": 1.0
+    },
+    {
+      "radius": 4.0,
+      "lod": 2.0
+    },
+    {
+      "radius": 8.0,
+      "lod": 3.0
+    },
+    {
+      "radius": 32.0,
+      "lod": 5.0
+    },
+    {
+      "radius": 1024.0,
+      "lod": 10.0
+    }
+  ],
+  "transitionCases": [
+    {
+      "distance": -16.0,
+      "opacity": 1.0,
+      "lod": 2.0
+    },
+    {
+      "distance": -12.0,
+      "opacity": 1.0,
+      "lod": 2.0
+    },
+    {
+      "distance": -10.0,
+      "opacity": 0.875,
+      "lod": 1.8073549220576042
+    },
+    {
+      "distance": -8.0,
+      "opacity": 0.75,
+      "lod": 1.584962500721156
+    },
+    {
+      "distance": -6.0,
+      "opacity": 0.5,
+      "lod": 1.0
+    },
+    {
+      "distance": -4.0,
+      "opacity": 0.25,
+      "lod": 0.5849625007211562
+    },
+    {
+      "distance": -2.0,
+      "opacity": 0.125,
+      "lod": 0.32192809488736235
+    },
+    {
+      "distance": 0.0,
+      "opacity": 0.0,
+      "lod": 0.0
+    },
+    {
+      "distance": 4.0,
+      "opacity": 0.0,
+      "lod": 0.0
+    }
+  ],
+  "transitionProfile": {
+    "opacities": [
+      1.0,
+      0.75,
+      0.25,
+      0.0
+    ],
+    "distances": [
+      -12.0,
+      -8.0,
+      -4.0,
+      0.0
+    ],
+    "radius": 4.0
+  },
+  "recipeRadius": 4.0,
+  "recipeRadiusEvidence": "control-center-native-v2/control-center-mac-recipe.txt 0x195f0ae18-0x195f0ae28",
+  "offscreenRadius": 10,
+  "offscreenRadiusIsActiveControlCenter": false,
+  "captures": false
+}

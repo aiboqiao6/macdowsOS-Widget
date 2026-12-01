@@ -1,0 +1,225 @@
+{
+  "build": "26B131",
+  "probeMode": "offscreen property inspection; helper-process-only accessibility getter overrides; no capture or persistent settings writes",
+  "probeCases": [
+    {
+      "appearance": "NSAppearanceNameAqua",
+      "reduceTransparency": false,
+      "reduceMotion": false,
+      "increaseContrast": false,
+      "contentAbove": false,
+      "highlightOpacity": 0,
+      "keyAlpha": 0,
+      "fillAlpha": 0,
+      "foregroundFilter": false
+    },
+    {
+      "appearance": "NSAppearanceNameAqua",
+      "reduceTransparency": false,
+      "reduceMotion": false,
+      "increaseContrast": false,
+      "contentAbove": true,
+      "highlightOpacity": 0,
+      "keyAlpha": 0,
+      "fillAlpha": 0,
+      "foregroundFilter": false
+    },
+    {
+      "appearance": "NSAppearanceNameDarkAqua",
+      "reduceTransparency": false,
+      "reduceMotion": false,
+      "increaseContrast": false,
+      "contentAbove": false,
+      "highlightOpacity": 0,
+      "keyAlpha": 0,
+      "fillAlpha": 0,
+      "foregroundFilter": false
+    },
+    {
+      "appearance": "NSAppearanceNameDarkAqua",
+      "reduceTransparency": false,
+      "reduceMotion": false,
+      "increaseContrast": false,
+      "contentAbove": true,
+      "highlightOpacity": 0,
+      "keyAlpha": 0,
+      "fillAlpha": 0,
+      "foregroundFilter": false
+    },
+    {
+      "appearance": "NSAppearanceNameAccessibilityAqua",
+      "reduceTransparency": false,
+      "reduceMotion": false,
+      "increaseContrast": true,
+      "contentAbove": false,
+      "highlightOpacity": 0,
+      "keyAlpha": 0,
+      "fillAlpha": 0,
+      "foregroundFilter": false
+    },
+    {
+      "appearance": "NSAppearanceNameAccessibilityAqua",
+      "reduceTransparency": false,
+      "reduceMotion": false,
+      "increaseContrast": true,
+      "contentAbove": true,
+      "highlightOpacity": 0,
+      "keyAlpha": 0,
+      "fillAlpha": 0,
+      "foregroundFilter": false
+    },
+    {
+      "appearance": "NSAppearanceNameAccessibilityDarkAqua",
+      "reduceTransparency": false,
+      "reduceMotion": false,
+      "increaseContrast": true,
+      "contentAbove": false,
+      "highlightOpacity": 0,
+      "keyAlpha": 0,
+      "fillAlpha": 0,
+      "foregroundFilter": false
+    },
+    {
+      "appearance": "NSAppearanceNameAccessibilityDarkAqua",
+      "reduceTransparency": false,
+      "reduceMotion": false,
+      "increaseContrast": true,
+      "contentAbove": true,
+      "highlightOpacity": 0,
+      "keyAlpha": 0,
+      "fillAlpha": 0,
+      "foregroundFilter": false
+    },
+    {
+      "appearance": "NSAppearanceNameAqua",
+      "reduceTransparency": true,
+      "reduceMotion": false,
+      "increaseContrast": false,
+      "contentAbove": false,
+      "highlightOpacity": 0,
+      "keyAlpha": 0,
+      "fillAlpha": 0,
+      "foregroundFilter": false
+    },
+    {
+      "appearance": "NSAppearanceNameAqua",
+      "reduceTransparency": true,
+      "reduceMotion": false,
+      "increaseContrast": false,
+      "contentAbove": true,
+      "highlightOpacity": 0,
+      "keyAlpha": 0,
+      "fillAlpha": 0,
+      "foregroundFilter": false
+    },
+    {
+      "appearance": "NSAppearanceNameDarkAqua",
+      "reduceTransparency": true,
+      "reduceMotion": false,
+      "increaseContrast": false,
+      "contentAbove": false,
+      "highlightOpacity": 0,
+      "keyAlpha": 0,
+      "fillAlpha": 0,
+      "foregroundFilter": false
+    },
+    {
+      "appearance": "NSAppearanceNameDarkAqua",
+      "reduceTransparency": true,
+      "reduceMotion": false,
+      "increaseContrast": false,
+      "contentAbove": true,
+      "highlightOpacity": 0,
+      "keyAlpha": 0,
+      "fillAlpha": 0,
+      "foregroundFilter": false
+    },
+    {
+      "appearance": "NSAppearanceNameAccessibilityAqua",
+      "reduceTransparency": true,
+      "reduceMotion": false,
+      "increaseContrast": true,
+      "contentAbove": false,
+      "highlightOpacity": 0,
+      "keyAlpha": 0,
+      "fillAlpha": 0,
+      "foregroundFilter": false
+    },
+    {
+      "appearance": "NSAppearanceNameAccessibilityAqua",
+      "reduceTransparency": true,
+      "reduceMotion": false,
+      "increaseContrast": true,
+      "contentAbove": true,
+      "highlightOpacity": 0,
+      "keyAlpha": 0,
+      "fillAlpha": 0,
+      "foregroundFilter": false
+    },
+    {
+      "appearance": "NSAppearanceNameAccessibilityDarkAqua",
+      "reduceTransparency": true,
+      "reduceMotion": false,
+      "increaseContrast": true,
+      "contentAbove": false,
+      "highlightOpacity": 0,
+      "keyAlpha": 0,
+      "fillAlpha": 0,
+      "foregroundFilter": false
+    },
+    {
+      "appearance": "NSAppearanceNameAccessibilityDarkAqua",
+      "reduceTransparency": true,
+      "reduceMotion": false,
+      "increaseContrast": true,
+      "contentAbove": true,
+      "highlightOpacity": 0,
+      "keyAlpha": 0,
+      "fillAlpha": 0,
+      "foregroundFilter": false
+    },
+    {
+      "appearance": "NSAppearanceNameAqua",
+      "reduceTransparency": false,
+      "reduceMotion": true,
+      "increaseContrast": false,
+      "contentAbove": false,
+      "highlightOpacity": 0,
+      "keyAlpha": 0,
+      "fillAlpha": 0,
+      "foregroundFilter": false
+    },
+    {
+      "appearance": "NSAppearanceNameDarkAqua",
+      "reduceTransparency": false,
+      "reduceMotion": true,
+      "increaseContrast": false,
+      "contentAbove": false,
+      "highlightOpacity": 0,
+      "keyAlpha": 0,
+      "fillAlpha": 0,
+      "foregroundFilter": false
+    }
+  ],
+  "macContrastAdjustment": {
+    "lightBlackDelta": -0.2,
+    "darkWhiteDelta": 0.55,
+    "source": "0x195f0a3f4-0x195f0a428"
+  },
+  "reducedMotion": {
+    "innerHeight": 0,
+    "blurMultiplier": 4,
+    "source": "0x195ef6d34-0x195ef6da4"
+  },
+  "windowsMapping": {
+    "reduceTransparency": "opaque system palette; no background sampling",
+    "increasedContrast": "native mac color endpoint adjustment; platform contrast outline",
+    "reduceMotion": "settle transitions and stop gallery introduction"
+  },
+  "sources": {
+    "native-accessibility.swift": "12b4ab8b32704bdc4c559da7cc135161089862526dce9920a8d10001ad3fc4e2",
+    "native-accessibility.json": "5e985abdc77f0555edb19df905e51d29fd55cb8b3163806fdf13c319b934daa6",
+    "native-reduced-motion.asm": "590edd5060953970b6cdc837ace2f625caf119a6a11402b24a5f285195bfc076",
+    "native-modifiers.asm": "38cb637636fe156b106ab56639f8ea7f6cb8fdf8d78149e19a21b7332610fb15"
+  }
+}

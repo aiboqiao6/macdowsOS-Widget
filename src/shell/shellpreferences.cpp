@@ -85,8 +85,7 @@ const QList<ShellSetting> &ShellPreferences::schema() {
             {"一次全部", "一次一个"});
         add("shell/widgets/desktop", "在桌面显示小组件", "Desktop", "小组件", S::Toggle, true);
         add("shell/widgets/stage", "在台前调度显示小组件", "Desktop", "小组件", S::Toggle, true);
-        add("shell/widgets/dim", "调暗桌面小组件", "Desktop", "小组件", S::Choice, 1,
-            {"从不", "其他应用活动时", "始终"});
+        add("shell/widgets/alwaysDim", "调暗桌面小组件", "Desktop", "小组件", S::Toggle, false);
         add("shell/defaultBrowser", "默认网页浏览器", "Desktop", "默认应用", S::Action,
             "ms-settings:defaultapps", {}, 0, 0,
             "使用 Windows 默认应用设置选择浏览器，链接继续交给实际默认浏览器。");
@@ -94,7 +93,7 @@ const QList<ShellSetting> &ShellPreferences::schema() {
         add("shell/bar/autoHide", "自动隐藏和显示菜单栏", "MenuBar", "菜单栏", S::Choice, 0,
             {"永不", "始终", "仅在全屏时", "仅在桌面上"});
         add("shell/bar/background", "显示菜单栏背景", "MenuBar", "菜单栏", S::Toggle, false);
-        add("shell/bar/reserve", "为菜单栏保留工作区", "MenuBar", "菜单栏", S::Toggle, false);
+        add("shell/bar/reserve", "为菜单栏保留工作区", "MenuBar", "菜单栏", S::Toggle, true);
         add("shell/recentCount", "最近使用的项目数量", "MenuBar", "菜单栏", S::Choice, 2,
             {"0", "5", "10", "15", "20"});
         add("shell/controls/suggestions", "在控制资料库显示建议", "MenuBar", "菜单栏", S::Toggle,
@@ -239,6 +238,9 @@ void ShellPreferences::reload() {
     QHash<QString, QVariant> next;
     {
         AppSettings s;
+        // Retire focus-driven dimming. Preserve only an explicit "Always" choice.
+        if (!s.contains("shell/widgets/alwaysDim") && s.contains("shell/widgets/dim"))
+            s.setValue("shell/widgets/alwaysDim", s.value("shell/widgets/dim").toInt() == 2);
         for (auto it = m_values.cbegin(); it != m_values.cend(); ++it)
             if (s.contains(it.key()))
                 next.insert(it.key(), s.value(it.key()));
@@ -258,7 +260,8 @@ void ShellPreferences::reload() {
               QString("shell/controls/positions"), QString("shell/controls/added"),
               QString("shell/search/categories"), QString("shell/search/clearedClipboardIds"),
               QString("shell/sidebar/customized"),
-              QString("shell/notifications/systemConnected"), QString("shell/notifications/grouping")}) {
+              QString("shell/notifications/systemConnected"), QString("shell/notifications/grouping"),
+              QString(NotificationStore::muteUntilSetting)}) {
             auto value = s.value(key);
             if (value.isValid() &&
                 QStringList{"shell/dock/pins", "shell/recent", "shell/controls/order",

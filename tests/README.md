@@ -215,3 +215,16 @@ widget_regression.exe ^
 
 
 最终验收H-C03（尚未运行）：Dock文件夹网格/扇状/列表/自动、排序与每目录偏好、原生图标和叠放预览、目录导航/键盘/滚轮/滚动条、Finder打开、再点击关闭和异步失效；与H-D06共享临时文件拖放断言，覆盖Dock直接投放和悬停展开，不重复执行同一复制/移动用例。新增共享玻璃旋转/附属箭头在现有材质矩阵中一次检查轮廓透明、同材质、背景采样、指向连接、DPI裁剪及命中，避免另跑重复截图循环。
+
+## Dock 与小组件窗口回归
+
+```bat
+widget_regression.exe dockRestoresWindowsHiddenForWidgetPlacement ^
+  dockUsesCatalogIconsAndMasksUnmatchedArtwork ^
+  widgetDimmingRetiresForegroundPolicy ^
+  widgetManualDimmingPreservesColorAndAlphaAcrossFocusChanges ^
+  dockHoverRendersCompleteFramesBeforeUpdatingInputRegion ^
+  dockNativeHitPassesUncoveredBandToOtherProcess -o dock-widget-results.txt,txt
+```
+
+隐藏窗口用例只隐藏独立测试进程与测试 Finder 窗口，验证运行状态、程序坞恢复、最大化保留、未显示窗口排除和重复隐藏会话隔离。颜色用例检查旧偏好迁移、移除自动调暗后的焦点稳定，以及手动调暗时逐像素保留 alpha。悬停用例用进程内鼠标事件沿三边布局往返移动，检查画面重绘后才提交原生命中区域、区域外无旧图标残影和往返终点像素一致；截图为 `artifacts/dock-hover-complete-*.png`。可设置 `QT_SCALE_FACTOR=1.25`、`1.5` 重跑悬停与穿透用例验证小数 DPI。

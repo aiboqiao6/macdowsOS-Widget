@@ -25,7 +25,6 @@
 #include <QSaveFile>
 #include <QtConcurrent/QtConcurrentRun>
 #include <QPlatformSurfaceEvent>
-#include <QSettings>
 #include <QStorageInfo>
 #include <QQmlEngine>
 #include <QTimer>
@@ -103,12 +102,6 @@ bool setAcrylic(HWND hwnd, bool enabled)
     AccentPolicy policy = {enabled ? 4 : 0, 2, 0x991c1c1c, 0};
     CompositionAttributeData data = {19, &policy, sizeof(policy)};
     return setComposition(hwnd, &data) != FALSE;
-}
-
-bool transparencyEnabled()
-{
-    QSettings settings(QStringLiteral("HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"), QSettings::NativeFormat);
-    return settings.value(QStringLiteral("EnableTransparency"), true).toBool();
 }
 
 // Region-clipped windows lose DWM shadows. A transparent, input-pass-through
@@ -569,9 +562,9 @@ void NativeShell::updateShadow()
                  SWP_NOACTIVATE | SWP_FRAMECHANGED);
 }
 
-bool NativeShell::updateAcrylic(bool enabled)
+bool NativeShell::updateAcrylic()
 {
-    if (!m_window || !enabled || !m_window->isVisible() || m_window->visibility() == QWindow::Minimized) {
+    if (!m_window || !m_window->isVisible() || m_window->visibility() == QWindow::Minimized) {
         if (m_glassWindow) m_glassWindow->hide();
         return false;
     }
@@ -611,7 +604,6 @@ void NativeShell::applyBackdrop()
     m_owner = reinterpret_cast<quintptr>(hwnd);
     const BOOL dark = ShellPreferences::instance()->dark() ? TRUE : FALSE;
     DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark, sizeof(dark));
-    const bool systemTransparency = transparencyEnabled();
     // Keep native resize/snap behavior; only the companion renders DWM's
     // shadow. The content HWND paints no non-client frame at its corners.
     const LONG_PTR style = GetWindowLongPtrW(hwnd, GWL_STYLE);
@@ -649,7 +641,7 @@ void NativeShell::applyBackdrop()
         m_cornerRadius = radius;
     }
     updateShadow();
-    const bool available = updateAcrylic(systemTransparency);
+    const bool available = updateAcrylic();
     if (m_backdropAvailable != available) {
         m_backdropAvailable = available;
         emit backdropAvailableChanged();

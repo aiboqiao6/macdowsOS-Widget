@@ -57,6 +57,7 @@ class ControlCenter final : public ShellSurface {
     };
     void buildTiles();
     void updateShapes();
+    void settleDisabledMotion();
     QRect anchoredGeometry();
     void updateAnchorFromBar();
     void updateDetailSource();
@@ -65,9 +66,12 @@ class ControlCenter final : public ShellSurface {
     void synchronizeDetailHeight();
     void finishSharedTransition();
     void updateSliders();
+    void paintTransitionTile(QPainter &, const Tile &);
+    void paintTransitionSlider(QPainter &, QSlider *, const QRectF &, bool compact);
     void paintTile(QPainter &, const Tile &, bool preview = false);
     void paintDetail(QPainter &);
     void paintEditorHandles(QPainter &);
+    void animateEditing(bool editing);
     void activateControl(const QString &);
     void activateBluetoothDevice(const QString &);
     QStringList availableControls() const;
@@ -91,9 +95,9 @@ class ControlCenter final : public ShellSurface {
     QHash<QString, int> m_tileObjects;
     QString m_detail, m_brightnessDragTarget, m_anchorItem;
     QRectF m_source, m_destination, m_current, m_editorRect;
-    QImage m_rootFrame;
-    QVariantAnimation m_animation, m_heightAnimation, m_visibilityAnimation, m_gridAnimation;
-    QHash<QString, QRectF> m_gridSources, m_gridTargets;
+    QVariantAnimation m_animation, m_heightAnimation, m_visibilityAnimation, m_gridAnimation, m_editAnimation;
+    qreal m_editProgress = 0;
+    QHash<QString, QRectF> m_gridSources, m_gridTargets, m_gridInitialVelocities, m_gridVelocities;
     QSlider *m_volume;
     QSlider *m_brightness;
     bool m_building = false, m_dismissing = false, m_otherWifiExpanded = false, m_editing = false;

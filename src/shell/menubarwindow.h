@@ -1,5 +1,6 @@
 #pragma once
 #include "shellsurface.h"
+#include "applicationmenu.h"
 #include "notificationarea.h"
 #include <QFutureWatcher>
 #include <QHash>
@@ -47,6 +48,7 @@ class MenuBarWindow final : public ShellSurface {
     friend class WidgetRegression;
     void rebuild();
     void refreshTray();
+    void refreshApplicationMenu();
     void clearTrayPress();
     void advanceTrayPage(int delta);
     const NotificationAreaIcon *trayIconAt(const QPointF &point) const;
@@ -70,9 +72,18 @@ class MenuBarWindow final : public ShellSurface {
     WindowModel *m_windows;
     SystemControls *m_system;
     std::function<void(const QString &)> m_action;
-    QTimer m_clock, m_edge, m_edgeDwell, m_trayPoll;
+    QTimer m_clock, m_edge, m_edgeDwell, m_trayPoll, m_wifiScan;
+    size_t m_wifiScanFrame = 0;
     EdgeDwell m_pendingDwell = EdgeDwell::None;
     QFutureWatcher<QList<NotificationAreaIcon>> m_trayScan;
+    QTimer m_applicationMenuPoll;
+    QFutureWatcher<QList<ApplicationMenu::Item>> m_applicationMenuScan;
+    QList<ApplicationMenu::Item> m_applicationMenu;
+    QHash<QString, ApplicationMenu::Item> m_applicationMenuHits;
+    quintptr m_applicationMenuWindow = 0, m_applicationMenuQueryWindow = 0;
+    quint32 m_applicationMenuProcess = 0, m_applicationMenuQueryProcess = 0;
+    quint64 m_applicationMenuRevision = 0;
+    bool m_applicationMenuScanning = false;
     QList<NotificationAreaIcon> m_trayIcons;
     QString m_trayPressed;
     Qt::MouseButton m_trayPressedButton = Qt::NoButton;
@@ -87,7 +98,7 @@ class MenuBarWindow final : public ShellSurface {
     quint32 m_menuOwnerProcess = 0;
     bool m_registered = false, m_applying = false, m_hidden = false;
     bool m_controlPanelOpen = false;
-    QRect m_rest, m_reservedMonitor, m_controlAnchor;
+    QRect m_rest, m_reservedMonitor, m_reservedNative, m_controlAnchor;
     QPointer<QScreen> m_targetScreen;
     int m_reservedHeight = 0;
 };

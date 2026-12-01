@@ -32,7 +32,7 @@ public:
                                           qreal renderScale = 1.0);
     // 弹出面板复用下层玻璃合成；输入图像必须只包含验证过的外部像素。
     static void compositeDesktopGlass(QImage& image, const QRect& area, WId target = 0);
-    // Reuse a desktop widget's wallpaper cache when a panel has no verified capture pixels yet.
+    // Compose the desktop wallpaper in screen coordinates before any panel is visible.
     static QImage desktopWallpaper(const QRect& area, qreal scale);
 
     void setGlassMargins(int horizontal, int vertical = -1);
@@ -66,7 +66,7 @@ protected:
     // 供截图检测与回归测试切换采样状态。
     void setSystemCaptureMode(bool active);
     void requestDesktopComposite(const QRect& area,
-                                 std::function<void(QImage)> completed);
+                                 std::function<void(QImage)> completed, bool targetMayMove);
     virtual void updateWindowMask();
     virtual void windowDragStarted() {}
     virtual void windowDragFinished() {}

@@ -1,6 +1,8 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
+#include <cmath>
 #include "shell/shellappearance.h"
 
 // 所有玻璃表面共用光学参数；亮暗模式改变透光与反光，画质档位只控制采样密度。
@@ -40,10 +42,51 @@ inline constexpr DockRefraction dockRefraction(float shelfDepth, float power, bo
             0.42f * shelfDepth * strength,
             -1.0f, 0.0f, 0.20f};
 }
+// Resolved SwiftUI notificationCenter glass with surfaceSize(.medium), 26B131.
+// Sizes from 20 to 160 points share the same CAFilter geometry and blur inputs.
+struct NotificationGlassOptics {
+    float blurRadius, fillBlurRadius, fillBlurAmount;
+    float black, white, tintOpacity;
+    float refractionHeight, refractionAmount, refractionOpacity;
+};
+
+inline constexpr NotificationGlassOptics notificationGlassOptics(float power, bool dark,
+                                                                  float subdued, bool reduceMotion = false) {
+    const float obscured = std::clamp(subdued, 0.f, 1.f);
+    return {10.f + 10.f * obscured, 8.f, .675f,
+            dark ? .05f * (1.f - obscured) : .2f,
+            dark ? .8f : .95f - .07f * obscured,
+            dark ? .05f : .1f,
+            reduceMotion ? 0.f : 20.f,
+            -60.f * (power / kRefractionPower), .6f - .18f * obscured};
+}
+
 // 26B131 ControlCenterRecipe.IdiomModifier -> mac (0x195f0ad5c).
 // Resolved against Spec/Refraction offsets from the native Swift runtime.
 inline constexpr float kControlCenterBackdropScale = .25f;
 inline constexpr float kControlCenterBlurRadius = 4.f;
+// Native glass AIR SSA 313-370/513-535: the blur profile is evaluated after refraction.
+// The observed ControlCenter variant uses a constant profile, not an invented clear edge.
+inline constexpr std::array<float, 4> kControlCenterBlurOpacities{1.f, 1.f, 1.f, 1.f};
+inline constexpr std::array<float, 4> kControlCenterBlurDistances{0.f, 0.f, 0.f, 0.f};
+inline constexpr int kControlCenterMaxBlurLevels = 7;
+inline constexpr float kControlCenterBlurKernelExtent = 3.9206759929656982f;
+inline float controlCenterBlurRadiusTexels(float radius, float deviceScale, bool reduceMotion = false) {
+    return std::max(0.f, radius) * kControlCenterBlurRadius / kBlurRadius
+        * std::max(.001f, deviceScale) * kControlCenterBackdropScale * (reduceMotion ? 4.f : 1.f);
+}
+inline float controlCenterBlurLod(float radiusTexels) {
+    const float radius = std::max(0.f, radiusTexels);
+    return std::max(0.f, std::log2(radius < 2.f ? 1.f + .5f * radius : radius));
+}
+inline int controlCenterBlurLevels(float radiusTexels) {
+    return std::min(kControlCenterMaxBlurLevels, int(std::ceil(controlCenterBlurLod(radiusTexels))));
+}
+inline float controlCenterBlurSupport(float radiusTexels) {
+    // Each level samples the previous one; include bilinear support as well as the native 13 taps.
+    return (kControlCenterBlurKernelExtent + .5f) * (std::exp2(float(controlCenterBlurLevels(radiusTexels))) - 1.f);
+}
+
 struct ControlCenterOptics {
     float innerHeight, innerAmount, outerHeight, outerAmount, outerOpacity;
     float black, white, saturation;
@@ -56,6 +99,32 @@ inline constexpr ControlCenterOptics controlCenterOptics(float innerDepth, float
             .125f, .8f, v2 ? 1.2f : 1.3f};
 }
 
+// ControlCenter MacICExtra: -0.2 on light black, +0.55 on dark white (26B131 0x195f0a3f4).
+// ApplyReducedMotion at 0x195ef6d34 zeros the normalized inner height; no edge lens remains.
+inline ControlCenterOptics controlCenterAccessibleOptics(float innerDepth, float outerDepth, float power,
+                                                        bool dark, bool increasedContrast, bool reduceMotion) {
+    auto result = controlCenterOptics(innerDepth, outerDepth, power);
+    if (increasedContrast) {
+        if (dark) result.white += .55f;
+        else result.black -= .2f;
+    }
+    if (reduceMotion) result.innerHeight = 0.f;
+    return result;
+}
+
+// Independent CASDFKeyFillHighlightEffect is transparent in all 18 probed variant-9 states.
+// Its layer and both colors have zero alpha; keep this visible dark-specular stage separate.
+// ClearSpec DarkSpecular + ControlCenterRecipe mac colorBias. AIR base SSA 31-106 / 827-853.
+// The native Environment.pixelLength is 1/backingScale; convert to physical pixels once.
+struct ControlCenterSpecular {
+    float heightPixels, effectOffsetPixels, spreadCosine, amount, colorBias;
+};
+inline ControlCenterSpecular controlCenterSpecular(float deviceScale) {
+    const float pixelLength = 1.f / std::max(.001f, deviceScale);
+    const float height = pixelLength * (pixelLength < .5f ? 1.6f : 1.f) * deviceScale;
+    return {height, -height, .25881904510252074f, .4f, -.3f};
+}
+
 struct MenuBackdropComposition {
     float saturation;
     float fillRed;
@@ -65,19 +134,13 @@ struct MenuBackdropComposition {
     float brightnessLimit;
 };
 
-// 26B131 NSMenuWindowManagerBackgroundView materials 24 / 5. Menu-bar
-// menus use different saturation, fill alpha and darken/lighten limits.
-inline constexpr MenuBackdropComposition menuBackdropComposition(bool dark, bool menuBar = false)
+// Shared profile based on 26B131 NSMenuWindowManagerBackgroundView materials 24 / 5.
+inline MenuBackdropComposition menuBackdropComposition(bool dark)
 {
-    if (menuBar)
-        return dark ? MenuBackdropComposition{2.2f, 0.1569000185f, 0.1569000185f, 0.1569000185f,
-                                              0.6999999881f, 0.125f}
-                    : MenuBackdropComposition{2.1f, 0.9646000862f, 0.9648000002f, 0.9646000862f,
-                                              0.7200000286f, 0.9300000668f};
-    return dark ? MenuBackdropComposition{2.0f, 0.1569000185f, 0.1569000185f, 0.1569000185f,
-                                          0.6000000238f, 0.1099999994f}
-                : MenuBackdropComposition{2.0f, 0.9646000862f, 0.9648000002f, 0.9646000862f,
-                                          0.6000000238f, 0.9449999928f};
+    const QColor fill = ShellAppearance::color("menu.materialFill", dark);
+    return {float(ShellAppearance::number("menu.materialSaturation")),
+            fill.redF(), fill.greenF(), fill.blueF(), fill.alphaF(),
+            float(ShellAppearance::number(dark ? "menu.materialLimitDark" : "menu.materialLimitLight"))};
 }
 
 inline float cardCornerRadius() { return float(ShellAppearance::number("widget.cornerRadius")); }

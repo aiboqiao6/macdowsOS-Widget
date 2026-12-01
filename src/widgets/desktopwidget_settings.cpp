@@ -2,6 +2,7 @@
 #include "ui/macdialog.h"
 #include "ui/textcontrols.h"
 #include "widgets/desktopwidget.h"
+#include "widgets/cardmetrics.h"
 #include "ui/scaleselector.h"
 #include "ui/settingsdialog.h"
 #include "ui/settingsappearance.h"
@@ -350,7 +351,7 @@ void DesktopWidget::showSettingsDialog()
         AppSettings().setValue(QStringLiteral("appearance/scale"), scale);
         bool changed = false;
         for (DesktopWidget* widget : s_instances) {
-            if (!qFuzzyCompare(widget->m_widgetScale, scale)) {
+            if (!qFuzzyCompare(widget->m_widgetScale, CardMetrics::desktopScale(scale))) {
                 widget->applyScale(scale);
                 changed = true;
             }

@@ -30,6 +30,7 @@
 #include <QJSValue>
 #include <QPointer>
 #include <algorithm>
+#include <array>
 #include <cmath>
 #ifdef Q_OS_WIN
 #include <qt_windows.h>
@@ -73,6 +74,57 @@ qreal revealCurve(qreal time, qreal seconds) {
         u = middle;
     }
     return coordinate(u);
+}
+
+constexpr std::array wifiScanSymbols{"wifi-scan-first", "wifi-scan-second", "wifi-scan-third"};
+
+QString statusSymbol(const QString &id, const SystemControlSnapshot &state, bool focus,
+                     bool playing, size_t wifiScanFrame) {
+    if (id == "wifi") {
+        if (state.wifiConnecting && !state.wifiConnected)
+            return QString::fromLatin1(wifiScanSymbols.at(wifiScanFrame));
+        if (!state.wifiOn) return "wifi-off";
+        if (state.wifiConnectionKnown && !state.wifiConnected) return "wifi-disconnected";
+        const auto network = std::find_if(state.networks.cbegin(), state.networks.cend(),
+            [](const DesktopNetwork &entry) { return entry.connected; });
+        const int signal = state.wifiSignal >= 0 ? state.wifiSignal
+            : (network != state.networks.cend() ? network->signal : -1);
+        if (signal >= 0 && signal <= 33) return "wifi-low";
+        if (signal >= 0 && signal <= 66) return "wifi-medium";
+    } else if (id == "battery") {
+        if (!state.hasBattery || state.battery < 0) return "battery-unavailable";
+        if (state.charging) return "battery-charging";
+        if (state.acPower) return "battery-ac";
+        static const QStringList levels{"battery-empty", "battery-low", "battery-half", "battery-high", "battery"};
+        return levels.at(qBound(0, qRound(state.battery / 25.0), 4));
+    } else if (id == "sound") {
+        if (state.muted || !state.volume) return "sound-muted";
+        if (state.volume <= 33) return "sound-low";
+        if (state.volume <= 66) return "sound-medium";
+    } else if (id == "focus" && focus) {
+        return "focus-on";
+    } else if (id == "media" && playing) {
+        return "media-playing";
+    } else if (id == "mirror" && !state.displayMirroring) {
+        return "mirror-off";
+    }
+    return id;
+}
+
+void paintStatusSymbol(QPainter &p, const QRectF &box, const QString &symbol, const QColor &ink) {
+    const QString key = QStringLiteral("menubar-native:%1:%2").arg(symbol, ink.name(QColor::HexArgb));
+    QPixmap pixmap;
+    if (!QPixmapCache::find(key, &pixmap)) {
+        if (!pixmap.load(QStringLiteral(":/desktop/menubar/%1.png").arg(symbol)))
+            return;
+        QPainter tint(&pixmap);
+        tint.setCompositionMode(QPainter::CompositionMode_SourceIn);
+        tint.fillRect(pixmap.rect(), ink);
+        tint.end();
+        QPixmapCache::insert(key, pixmap);
+    }
+    const auto size = QSizeF(pixmap.size()).scaled(box.size(), Qt::KeepAspectRatio);
+    p.drawPixmap(QRectF(box.center() - QPointF(size.width(), size.height()) / 2, size), pixmap, pixmap.rect());
 }
 
 const QStringList &menuOrder() {
@@ -191,6 +243,10 @@ MenuBarWindow::MenuBarWindow(ApplicationCatalog *apps, WindowModel *windows, Sys
                 else if (key == "shell/focus" || key == "shell/battery/percent")
                     rebuild();
             });
+    connect(&m_wifiScan, &QTimer::timeout, this, [this] {
+        m_wifiScanFrame = (m_wifiScanFrame + 1) % wifiScanSymbols.size();
+        update();
+    });
     m_clock.setSingleShot(true);
     m_clock.setTimerType(Qt::PreciseTimer);
     connect(&m_clock, &QTimer::timeout, this, [this] {
@@ -203,6 +259,22 @@ MenuBarWindow::MenuBarWindow(ApplicationCatalog *apps, WindowModel *windows, Sys
     m_edgeDwell.setTimerType(Qt::PreciseTimer);
     connect(&m_edgeDwell, &QTimer::timeout, this, [this] { checkHidden(m_pendingDwell); });
 #ifdef Q_OS_WIN
+    m_applicationMenuPoll.setInterval(1500);
+    connect(&m_applicationMenuPoll, &QTimer::timeout, this, &MenuBarWindow::refreshApplicationMenu);
+    connect(&m_applicationMenuScan, &QFutureWatcherBase::finished, this, [this] {
+        m_applicationMenuScanning = false;
+        if (m_applicationMenuQueryWindow != m_applicationMenuWindow ||
+            m_applicationMenuQueryProcess != m_applicationMenuProcess) {
+            refreshApplicationMenu();
+            return;
+        }
+        auto items = m_applicationMenuScan.result();
+        if (items != m_applicationMenu) {
+            m_applicationMenu = std::move(items);
+            ++m_applicationMenuRevision;
+            rebuild();
+        }
+    });
     m_trayPoll.setInterval(qRound(ShellAppearance::number("bar.trayPollMs")));
     connect(&m_trayPoll, &QTimer::timeout, this, &MenuBarWindow::refreshTray);
     connect(&m_trayScan, &QFutureWatcherBase::finished, this, [this] {
@@ -229,6 +301,7 @@ void MenuBarWindow::releaseWorkArea() {
         SHAppBarMessage(ABM_REMOVE, &data);
         m_registered = false;
         m_reservedMonitor = {};
+        m_reservedNative = {};
         m_reservedHeight = 0;
     }
 #endif
@@ -247,20 +320,35 @@ void MenuBarWindow::reserveWorkArea(bool force) {
         return;
     const qreal dpr = screen()->devicePixelRatio();
     MONITORINFO monitor{sizeof(monitor)};
-    GetMonitorInfoW(MonitorFromWindow(data.hWnd, MONITOR_DEFAULTTONEAREST), &monitor);
+    if (!m_targetScreen || !GetMonitorInfoW(MonitorFromWindow(data.hWnd, MONITOR_DEFAULTTONEAREST), &monitor))
+        return;
     const QRect monitorRect(monitor.rcMonitor.left, monitor.rcMonitor.top,
                             monitor.rcMonitor.right - monitor.rcMonitor.left,
                             monitor.rcMonitor.bottom - monitor.rcMonitor.top);
     const int barHeight = qRound(m_rest.height() * dpr);
-    if (!force && monitorRect == m_reservedMonitor && barHeight == m_reservedHeight)
-        return;
+    if (!force && monitorRect == m_reservedMonitor && barHeight == m_reservedHeight) {
+        data.rc = {m_reservedNative.left(), m_reservedNative.top(), m_reservedNative.right() + 1, m_reservedNative.bottom() + 1};
+    } else {
+        data.rc = monitor.rcMonitor;
+        data.uEdge = ABE_TOP;
+        SHAppBarMessage(ABM_QUERYPOS, &data);
+        data.rc.bottom = data.rc.top + barHeight;
+    }
     data.uEdge = ABE_TOP;
-    data.rc = monitor.rcMonitor;
-    SHAppBarMessage(ABM_QUERYPOS, &data);
-    data.rc.bottom = data.rc.top + barHeight;
-    SHAppBarMessage(ABM_SETPOS, &data);
+    const QRect requested(data.rc.left, data.rc.top, data.rc.right - data.rc.left, data.rc.bottom - data.rc.top);
+    if (requested != m_reservedNative || monitorRect != m_reservedMonitor) {
+        if (!SHAppBarMessage(ABM_SETPOS, &data))
+            return;
+        m_reservedNative = QRect(data.rc.left, data.rc.top, data.rc.right - data.rc.left, data.rc.bottom - data.rc.top);
+    }
     m_reservedMonitor = monitorRect;
     m_reservedHeight = barHeight;
+    const QRect screen = m_targetScreen->geometry();
+    m_rest = QRect(screen.left() + qRound((m_reservedNative.left() - monitorRect.left()) / dpr),
+                   screen.top() + qRound((m_reservedNative.top() - monitorRect.top()) / dpr),
+                   qMax(1, qRound(m_reservedNative.width() / dpr)), m_rest.height());
+    setFixedSize(m_rest.size());
+    move(revealPosition());
 #endif
 }
 void MenuBarWindow::applyPreferences() {
@@ -278,7 +366,9 @@ void MenuBarWindow::applyPreferences() {
         releaseWorkArea();
         hide();
         m_clock.stop();
+        m_wifiScan.stop();
         m_trayPoll.stop();
+        m_applicationMenuPoll.stop();
         m_edge.stop();
         m_reveal.stop();
         updateBackground();
@@ -319,6 +409,10 @@ void MenuBarWindow::applyPreferences() {
     }
     rebuild();
     m_applying = false;
+#ifdef Q_OS_WIN
+    m_applicationMenuPoll.start();
+    refreshApplicationMenu();
+#endif
     emit controlAnchorChanged();
 }
 int MenuBarWindow::textSize() const { return qRound(ShellAppearance::number("bar.textSize")); }
@@ -350,11 +444,23 @@ void MenuBarWindow::rebuild() {
             m_application = app.name;
             break;
         }
-    if (active.executable == "builtin:finder") m_application = QStringLiteral("访达");
+    const bool finder = active.id && ownApplication && active.executable == "builtin:finder";
+    if (finder)
+        m_application = QStringLiteral("访达");
+    const quintptr menuWindow = finder ? 0 : active.id;
+    const quint32 menuProcess = menuWindow ? active.process : 0;
+    if (m_applicationMenuWindow != menuWindow || m_applicationMenuProcess != menuProcess) {
+        m_applicationMenuWindow = menuWindow;
+        m_applicationMenuProcess = menuProcess;
+        m_applicationMenu.clear();
+        ++m_applicationMenuRevision;
+        refreshApplicationMenu();
+    }
+    m_applicationMenuHits.clear();
     QStringList parts, widestParts;
     QFont clockFont = font();
     clockFont.setPixelSize(textSize());
-    clockFont.setWeight(QFont::DemiBold);
+    clockFont.setWeight(QFont::Medium);
     const QFontMetrics clockMetrics(clockFont);
     const QLocale locale;
     const QDateTime now = QDateTime::currentDateTime();
@@ -396,6 +502,7 @@ void MenuBarWindow::rebuild() {
     const qreal edge = ShellAppearance::number("bar.edgePadding");
     const qreal pad = ShellAppearance::number("bar.itemPadding");
     const qreal gap = ShellAppearance::number("bar.itemGap");
+    const qreal menuPadding = ShellAppearance::number("bar.menuPadding");
     const qreal insetY = ShellAppearance::number("bar.verticalPadding");
     const qreal itemHeight = qMax(1., height() - 2 * insetY);
     const qreal iconItemWidth = qMax(itemHeight, textSize() + pad);
@@ -412,21 +519,34 @@ void MenuBarWindow::rebuild() {
     if (clockSpace >= clockMetrics.horizontalAdvance(QChar(0x2026)) + pad)
         rightItem("clock", m_time, qMin(clockSpace, clockWidth + 2 * pad));
     rightItem("control", QStringLiteral("控制中心"), iconItemWidth + gap);
-    auto add = [&](const QString &id, const QString &label, qreal itemWidth) {
+    auto add = [&](const QString &id, const QString &label, qreal itemWidth, bool enabled = true) {
         if (itemWidth <= 0 || left + itemWidth > right)
             return;
         const QRectF item(left, insetY, itemWidth, itemHeight);
         m_items[id] = item;
         left += itemWidth + gap;
         addHit(item, id, label,
-               [this, id, item] { showMenu(id, mapToGlobal(item.bottomLeft().toPoint())); });
+               [this, id, item] { showMenu(id, mapToGlobal(item.bottomLeft().toPoint())); }, enabled);
     };
     add("system", QStringLiteral("系统菜单"), iconItemWidth);
     const qreal appLimit = qMin(right - left, width() * ShellAppearance::number("bar.appWidthFraction"));
-    add("app", m_application, qMin(appLimit, clockMetrics.horizontalAdvance(m_application) + 2 * pad));
-    for (const QString &id : menuOrder().mid(2)) {
-        const auto title = applicationMenus().value(id);
-        add(id, title, regularMetrics.horizontalAdvance(title) + 2 * pad);
+    QFont appFont = clockFont;
+    appFont.setWeight(QFont::DemiBold);
+    const qreal appWidth = QFontMetricsF(appFont).horizontalAdvance(m_application) + 2 * menuPadding;
+    add("app", m_application, qMin(appLimit, appWidth), finder);
+    if (finder) {
+        for (const QString &id : menuOrder().mid(2)) {
+            const auto title = applicationMenus().value(id);
+            add(id, title, regularMetrics.horizontalAdvance(title) + 2 * menuPadding);
+        }
+    } else {
+        for (qsizetype i = 0; i < m_applicationMenu.size(); ++i) {
+            const auto &item = m_applicationMenu.at(i);
+            const auto id = QStringLiteral("application-menu:%1:%2").arg(m_applicationMenuRevision).arg(i);
+            add(id, item.title, regularMetrics.horizontalAdvance(item.title) + 2 * menuPadding, item.enabled);
+            if (m_items.contains(id))
+                m_applicationMenuHits.insert(id, item);
+        }
     }
     const auto &state = m_system->snapshot();
     static const QHash<QString, QString> statusTitles{
@@ -442,7 +562,7 @@ void MenuBarWindow::rebuild() {
         const int policy = prefs->value("shell/bar/" + id).toInt();
         bool usingNow = true;
         if (id == "wifi")
-            usingNow = state.wifiAvailable && state.wifiOn;
+            usingNow = state.wifiAvailable && (state.wifiOn || state.wifiConnecting);
         else if (id == "bluetooth")
             usingNow = state.bluetoothAvailable && state.bluetoothOn;
         else if (id == "battery")
@@ -453,8 +573,8 @@ void MenuBarWindow::rebuild() {
             usingNow = SystemMediaSession::instance()->snapshot().available;
         else if (id == "focus")
             usingNow = prefs->value("shell/focus").toBool();
-        else if (id == "mirror" || id == "nearby" || id == "backup")
-            usingNow = false;
+        else if (id == "mirror")
+            usingNow = state.displayMirroring;
         if (policy == 0 || (policy == 2 && !usingNow))
             continue;
         const QString text = id == "battery" && prefs->value("shell/battery/percent", true).toBool()
@@ -474,6 +594,14 @@ void MenuBarWindow::rebuild() {
                 title = QStringLiteral("%1，已连接电源").arg(title);
         }
         rightItem(id, title, size);
+    }
+    if (isVisible() && m_items.contains("wifi") && state.wifiConnecting && !state.wifiConnected
+        && ShellMotion::enabled()) {
+        if (!m_wifiScan.isActive())
+            m_wifiScan.start(qRound(ShellAppearance::number("bar.wifiScanMs")));
+    } else {
+        m_wifiScan.stop();
+        m_wifiScanFrame = 0;
     }
     m_trayPageCount = 1;
     if (!m_trayIcons.isEmpty()) {
@@ -516,6 +644,17 @@ void MenuBarWindow::rebuild() {
     updateControlAnchor();
     update();
 }
+void MenuBarWindow::refreshApplicationMenu() {
+    if (!isVisible() || m_applicationMenuScanning ||
+        !ApplicationMenu::hasForeground(m_applicationMenuWindow, m_applicationMenuProcess))
+        return;
+    m_applicationMenuScanning = true;
+    m_applicationMenuQueryWindow = m_applicationMenuWindow;
+    m_applicationMenuQueryProcess = m_applicationMenuProcess;
+    m_applicationMenuScan.setFuture(QtConcurrent::run(ApplicationMenu::read,
+        m_applicationMenuQueryWindow, m_applicationMenuQueryProcess));
+}
+
 void MenuBarWindow::refreshTray() {
     if (!m_trayScan.isRunning())
         m_trayScan.setFuture(QtConcurrent::run(NotificationArea::icons));
@@ -681,13 +820,15 @@ void MenuBarWindow::updateBackground() {
 }
 void MenuBarWindow::paintOverlay(QPainter &p) {
     p.setRenderHints(QPainter::Antialiasing | QPainter::SmoothPixmapTransform);
+    const bool focus = ShellPreferences::instance()->value("shell/focus").toBool();
+    const bool playing = SystemMediaSession::instance()->snapshot().playing;
     for (auto it = m_items.cbegin(); it != m_items.cend(); ++it) {
         const auto &id = it.key();
         const QRectF r = it.value();
         const int index = hitAt(r.center());
         const bool controlHighlighted = m_controlPanelOpen
             && id == (m_items.contains(m_controlItem) ? m_controlItem : QStringLiteral("control"));
-        const bool hovered = index >= 0 && index == m_hover;
+        const bool hovered = index >= 0 && index == m_hover && m_hits[index].enabled;
         const bool pointerHighlighted = m_trayPressed.isEmpty()
             ? hovered || (index >= 0 && index == m_keyboard)
             : hovered && id == m_trayPressed;
@@ -724,13 +865,17 @@ void MenuBarWindow::paintOverlay(QPainter &p) {
         } else if (id == "clock" || id == "app") {
             QFont displayFont = font();
             displayFont.setPixelSize(textSize());
-            displayFont.setWeight(QFont::DemiBold);
+            displayFont.setWeight(id == "clock" ? QFont::Medium : QFont::DemiBold);
             const QString title = id == "clock" ? m_time : m_application;
             const QRectF textRect = r.adjusted(pad / 2, 0, -pad / 2, 0);
             const QString visible = QFontMetrics(displayFont).elidedText(
                 title, Qt::ElideRight, qMax(0, qFloor(textRect.width())));
-            const int alignment = id == "clock" ? Qt::AlignRight | Qt::AlignVCenter : Qt::AlignCenter;
-            label(p, textRect, visible, textSize(), true, {}, alignment);
+            p.setFont(displayFont);
+            p.setPen(ink());
+            p.drawText(textRect, Qt::AlignCenter, visible);
+        } else if (const auto menuItem = m_applicationMenuHits.constFind(id);
+                   menuItem != m_applicationMenuHits.cend()) {
+            label(p, r, menuItem->title, textSize(), false, menuItem->enabled ? ink() : mutedInk(), Qt::AlignCenter);
         } else if (applicationMenus().contains(id)) {
             label(p, r, applicationMenus().value(id), textSize(), false, {}, Qt::AlignCenter);
         } else {
@@ -739,28 +884,51 @@ void MenuBarWindow::paintOverlay(QPainter &p) {
                     ShellPreferences::instance()->value("shell/battery/percent", true).toBool()
                 ? state.batteryPercentage() : QString{};
             const bool showPercent = !percentage.isEmpty();
-            const qreal iconSize = qMin(r.height(), qreal(textSize()) + pad);
-            const QRectF iconSlot = showPercent
-                ? QRectF(r.left(), r.top(), iconSize, r.height()) : r;
-            const qreal boxHeight = qMin(iconSize, qreal(textSize()) + pad / 2);
-            const QSizeF boxSize(iconSize, boxHeight);
+            const qreal iconSize = qMin(r.width(), id == "battery"
+                ? ShellAppearance::number("bar.batterySymbolWidth") : qreal(textSize()) + pad);
+            QFont percentageFont = font();
+            percentageFont.setPixelSize(textSize());
+            percentageFont.setWeight(QFont::Normal);
+            const qreal percentageWidth = showPercent
+                ? qCeil(QFontMetricsF(percentageFont).horizontalAdvance(percentage)) : 0;
+            const qreal gap = showPercent ? pad / 2 : 0;
+            const qreal groupWidth = iconSize + gap + percentageWidth;
+            const qreal groupLeft = r.center().x() - groupWidth / 2;
+            const QRectF iconSlot(groupLeft + percentageWidth + gap, r.top(), iconSize, r.height());
+            const qreal boxHeight = id == "search" || id == "control"
+                ? qreal(textSize()) + pad / 2 : ShellAppearance::number("bar.statusSymbolHeight");
+            const qreal boxWidth = id == "wifi" ? ShellAppearance::number("bar.wifiSymbolWidth") : iconSize;
+            const QSizeF boxSize(boxWidth, qMin(r.height(), boxHeight));
             const QRectF box(iconSlot.center() - QPointF(boxSize.width(), boxSize.height()) / 2, boxSize);
-            const QString icon = id == "battery" && state.charging
-                ? QStringLiteral("battery-charging") : id;
-            if (!drawReferenceIcon(p, box, icon, ink())) {
-                if (id == "system")
-                    p.drawImage(box, QImage(":/desktop/finder.png"));
-                else if (id == "battery")
-                    batteryGlyph(p, box, state.hasBattery ? state.battery : -1);
-                else
-                    glyph(p, box, id);
+            if (id == "search" || id == "control") {
+                drawReferenceIcon(p, box, id, ink());
+            } else {
+                QColor color = ink();
+                if ((id == "bluetooth" && !state.bluetoothOn) || (id == "display" && !state.brightnessAvailable))
+                    color = mutedInk();
+                if (id == "bluetooth" && state.bluetoothConnecting)
+                    color = ShellPreferences::instance()->accent();
+                if (id == "battery" && state.energySaverActive && !state.charging && !state.acPower)
+                    color = ShellAppearance::color("bar.batterySaver", darkModeEnabled());
+                paintStatusSymbol(p, box, statusSymbol(id, state, focus, playing, m_wifiScanFrame), color);
             }
             if (showPercent)
-                label(p, r.adjusted(iconSize + pad / 2, 0, 0, 0), percentage, textSize());
+                label(p, QRectF(groupLeft, r.top(), percentageWidth, r.height()),
+                      percentage, textSize(), false, {}, Qt::AlignCenter);
         }
     }
 }
 void MenuBarWindow::showMenu(const QString &name, const QPoint &point) {
+    const auto active = m_windows->activeWindow();
+    if (auto item = m_applicationMenuHits.constFind(name); item != m_applicationMenuHits.cend()) {
+        if (item->enabled && active.id == m_applicationMenuWindow &&
+            active.process == m_applicationMenuProcess && ApplicationMenu::hasForeground(active.id, active.process))
+            (void)QtConcurrent::run(ApplicationMenu::trigger, active.id, active.process, *item);
+        return;
+    }
+    if (name != "system" && (active.process != QCoreApplication::applicationPid() ||
+        active.executable != "builtin:finder" || !menuOrder().contains(name)))
+        return;
     ++m_menuTrackingRevision;
     if (!m_menu) {
         m_menu = new LiquidGlassMenu(font(), this, LiquidGlassMenu::Presentation::MenuBar);
@@ -773,11 +941,11 @@ void MenuBarWindow::showMenu(const QString &name, const QPoint &point) {
     }
     const QSize minimum = m_menu->minimumSize();
     const QSize maximum = m_menu->maximumSize();
-    const auto active = m_windows->activeWindow();
     bool replacing = false;
     const auto resetMenu = [&] {
         replacing = m_menu->isVisible();
         if (replacing) {
+            m_menu->fadeCurrentContents();
             // QMenu can resize after each QAction is removed or inserted.
             m_menu->setUpdatesEnabled(false);
             m_menu->setFixedSize(m_menu->size());
@@ -806,7 +974,7 @@ void MenuBarWindow::showMenu(const QString &name, const QPoint &point) {
         connect(a, &QAction::triggered, m_menu, [this, command] { m_action(command); });
         return a;
     };
-    if (active.executable == QStringLiteral("builtin:finder") && name != QStringLiteral("system")) {
+    if (name != "system") {
         QPointer<QQuickWindow> owner;
         for (auto *candidate : QGuiApplication::allWindows())
             if (candidate->isVisible() && candidate->winId() == WId(active.id)) { owner = qobject_cast<QQuickWindow*>(candidate); break; }
@@ -836,115 +1004,47 @@ void MenuBarWindow::showMenu(const QString &name, const QPoint &point) {
                     });
                 }, m_windows->canRestoreTile(active.id));
                 presentMenu();
-                return;
             }
         }
+        return;
     }
     resetMenu();
     m_menu->setHostWindow(nullptr);
-    if (name == "system") {
-        add(QStringLiteral("关于本机"), "aboutComputer");
-        add(QStringLiteral("系统信息"), "systemInformation");
-        m_menu->addSeparator();
-        add(QStringLiteral("系统设置…"), "settings");
-        add(QStringLiteral("Microsoft Store…"), "store");
-        auto *recent = new LiquidGlassMenu(font(), m_menu, LiquidGlassMenu::Presentation::MenuBar);
-        recent->setTitle(QStringLiteral("最近使用的项目"));
-        m_menu->addMenu(recent);
-        m_menu->addSeparator();
-        const int maximum = ShellPreferences::instance()->value("shell/recentCount", 2).toInt() * 5;
-        int count = 0;
-        for (const QString &id :
-             ShellPreferences::instance()->value("shell/recent").toStringList()) {
-            if (count++ >= maximum)
-                break;
-            const auto app = m_apps->application(id);
-            if (app.id.isEmpty())
-                continue;
-            auto *a = recent->addAction(app.name);
-            connect(a, &QAction::triggered, recent, [this, id] { m_apps->launch(id); });
-        }
-        if (recent->isEmpty()) {
-            auto *a = recent->addAction(QStringLiteral("无最近项目"));
-            a->setEnabled(false);
-        }
-        add(QStringLiteral("强制退出…\t⌥⌘⎋"), "taskmanager");
-        m_menu->addSeparator();
-        add(QStringLiteral("睡眠"), "power:sleep");
-        add(QStringLiteral("重启…"), "power:restart");
-        add(QStringLiteral("关机…"), "power:shutdown");
-        m_menu->addSeparator();
-        add(QStringLiteral("锁屏\t⌃⌘Q"), "power:lock");
-        const auto account = qEnvironmentVariable("USERNAME");
-        add(account.isEmpty() ? QStringLiteral("退出登录…\t⇧⌘Q")
-                              : QStringLiteral("退出登录“%1”…\t⇧⌘Q").arg(account), "power:signout");
-    } else if (name == "app") {
-        auto *title = add(m_application, "");
-        title->setEnabled(false);
-        m_menu->addSeparator();
-        const auto active = m_windows->activeWindow();
-        add(QStringLiteral("显示所有窗口"), "overview:" + active.executable);
-        add(QStringLiteral("隐藏 ") + m_application, "hideApp");
-        add(QStringLiteral("隐藏其他"), "hideOthers");
-        add(QStringLiteral("显示全部"), "showAll");
-        add(QStringLiteral("在资源管理器中显示"), "revealActive");
-        m_menu->addSeparator();
-        add(QStringLiteral("关闭窗口"), "closeActive");
-    } else if (name == "file") {
-        add(QStringLiteral("新建访达窗口"), "finder:new");
-        add(QStringLiteral("打开应用程序…"), "launchpad");
-        m_menu->addSeparator();
-        add(QStringLiteral("显示活动应用的位置"), "revealActive");
-        add(QStringLiteral("关闭活动窗口"), "closeActive");
-    } else if (name == "go") {
-        for (const auto &location : QList<QPair<QString, QString>>{{"个人", "home"},
-                                                                   {"桌面", "desktop"},
-                                                                   {"文稿", "documents"},
-                                                                   {"下载", "downloads"},
-                                                                   {"图片", "pictures"},
-                                                                   {"音乐", "music"},
-                                                                   {"影片", "videos"},
-                                                                   {"应用程序", "applications"}})
-            add(location.first, "location:" + location.second);
-        m_menu->addSeparator();
-        add(QStringLiteral("电脑"), "location:computer");
-        add(QStringLiteral("网络"), "location:network");
-        add(QStringLiteral("废纸篓"), "location:trash");
-    } else if (name == "edit") {
-        for (const auto &pair : QList<QPair<QString, QString>>{{"撤销", "undo"},
-                                                               {"重做", "redo"},
-                                                               {"剪切", "cut"},
-                                                               {"复制", "copy"},
-                                                               {"粘贴", "paste"},
-                                                               {"全选", "all"}})
-            add(pair.first, "edit:" + pair.second);
-    } else if (name == "view") {
-        add(QStringLiteral("显示桌面"), "showDesktop");
-        add(QStringLiteral("调度中心"), "overview");
-        add(QStringLiteral("聚焦搜索"), "search");
-        add(QStringLiteral("添加小组件…"), "library");
-        m_menu->addSeparator();
-        auto *stage = add(QStringLiteral("台前调度"), "toggleStage");
-        stage->setCheckable(true);
-        stage->setChecked(m_windows->stageEnabled());
-    } else if (name == "window") {
-        for (const auto &pair : QList<QPair<QString, QString>>{{"最小化", "minimize"},
-                                                               {"缩放", "maximize"},
-                                                               {"还原", "restore"},
-                                                               {"平铺左半屏", "left"},
-                                                               {"平铺右半屏", "right"}})
-            add(pair.first, "window:" + pair.second);
-        m_menu->addSeparator();
-        for (const auto &w : m_windows->windows()) {
-            auto *a = m_menu->addAction(w.title);
-            a->setCheckable(true);
-            a->setChecked(w.active);
-            connect(a, &QAction::triggered, m_menu, [this, id = w.id] { m_windows->activate(id); });
-        }
-    } else if (name == "help") {
-        add(QStringLiteral("macdowsOS Desktop 帮助"), "help");
-        add(QStringLiteral("关于 macdowsOS Desktop"), "settings:About");
+    add(QStringLiteral("关于本机"), "aboutComputer");
+    add(QStringLiteral("系统信息"), "systemInformation");
+    m_menu->addSeparator();
+    add(QStringLiteral("系统设置…"), "settings");
+    add(QStringLiteral("Microsoft Store…"), "store");
+    auto *recent = new LiquidGlassMenu(font(), m_menu, LiquidGlassMenu::Presentation::MenuBar);
+    recent->setTitle(QStringLiteral("最近使用的项目"));
+    m_menu->addMenu(recent);
+    m_menu->addSeparator();
+    const int recentLimit = ShellPreferences::instance()->value("shell/recentCount", 2).toInt() * 5;
+    int count = 0;
+    for (const QString &id :
+         ShellPreferences::instance()->value("shell/recent").toStringList()) {
+        if (count++ >= recentLimit)
+            break;
+        const auto app = m_apps->application(id);
+        if (app.id.isEmpty())
+            continue;
+        auto *a = recent->addAction(app.name);
+        connect(a, &QAction::triggered, recent, [this, id] { m_apps->launch(id); });
     }
+    if (recent->isEmpty()) {
+        auto *a = recent->addAction(QStringLiteral("无最近项目"));
+        a->setEnabled(false);
+    }
+    add(QStringLiteral("强制退出…\t⌥⌘⎋"), "taskmanager");
+    m_menu->addSeparator();
+    add(QStringLiteral("睡眠"), "power:sleep");
+    add(QStringLiteral("重启…"), "power:restart");
+    add(QStringLiteral("关机…"), "power:shutdown");
+    m_menu->addSeparator();
+    add(QStringLiteral("锁屏\t⌃⌘Q"), "power:lock");
+    const auto account = qEnvironmentVariable("USERNAME");
+    add(account.isEmpty() ? QStringLiteral("退出登录…\t⇧⌘Q")
+                          : QStringLiteral("退出登录“%1”…\t⇧⌘Q").arg(account), "power:signout");
     presentMenu();
 }
 bool MenuBarWindow::eventFilter(QObject *target, QEvent *event) {

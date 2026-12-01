@@ -25,6 +25,7 @@
 #include <QPainterPath>
 #include <QScreen>
 #include <QStandardPaths>
+#include <QTransform>
 #include <QUrl>
 #include <QtMath>
 #include <algorithm>
@@ -171,6 +172,17 @@ DockWindow::DockWindow(ApplicationCatalog *apps, WindowModel *windows,
     setAcceptDrops(true);
     m_tick.setTimerType(Qt::PreciseTimer);
     connect(&m_tick, &QTimer::timeout, this, &DockWindow::tick);
+#ifdef Q_OS_WIN
+    m_inputRegionSettle.setSingleShot(true);
+    m_inputRegionSettle.setInterval(120);
+    connect(this, &QtGlassFlowScene::frameRendered, this, [this] {
+        m_renderedInputRegion = m_inputRegion;
+    });
+    connect(this, &QOpenGLWidget::aboutToCompose, this, &DockWindow::coverComposedFrame);
+    connect(&m_inputRegionSettle, &QTimer::timeout, this, [this] {
+        commitInputRegion(m_composedInputRegion);
+    });
+#endif
     m_edgePoll.setInterval(qRound(ShellAppearance::number("dock.edgePollMs")));
     m_edgePoll.setTimerType(Qt::CoarseTimer);
     m_folderSpring.setSingleShot(true);
@@ -636,13 +648,61 @@ void DockWindow::updateWindowMask() {
         }
         footprint &= rect();
     }
-    // Qt treats an empty mask as an unrestricted window.
+    // Keep a fully hidden Dock outside the native input region.
     if (footprint.isEmpty())
         footprint = QRegion(-1, -1, 1, 1);
-    if (mask() != footprint)
-        setMask(footprint);
+    m_inputRegion = footprint;
 #else
     ShellSurface::updateWindowMask();
+#endif
+}
+
+void DockWindow::coverComposedFrame() {
+#ifdef Q_OS_WIN
+    const WId window = internalWinId();
+    if (!window)
+        return;
+    const QRegion next = QTransform::fromScale(devicePixelRatioF(), devicePixelRatioF())
+        .map(m_renderedInputRegion);
+    if (m_inputRegionWindow != window) {
+        m_composedInputRegion = next;
+        commitInputRegion(next);
+    } else if (next != m_composedInputRegion) {
+        m_composedInputRegion = next;
+        // DWM can still be showing the previous frame. Keep its pixels inside
+        // the HWND region while allowing the upcoming frame to extend it.
+        commitInputRegion(m_nativeInputRegion | next);
+        m_inputRegionSettle.start();
+    }
+#endif
+}
+
+void DockWindow::commitInputRegion(const QRegion &nativeRegion) {
+#ifdef Q_OS_WIN
+    const WId window = internalWinId();
+    if (!window || nativeRegion.isEmpty() ||
+        (m_inputRegionWindow == window && m_nativeInputRegion == nativeRegion))
+        return;
+    HRGN region = CreateRectRgn(0, 0, 0, 0);
+    if (!region)
+        return;
+    for (const QRect &rect : nativeRegion) {
+        HRGN part = CreateRectRgn(rect.left(), rect.top(), rect.x() + rect.width(), rect.y() + rect.height());
+        if (!part || CombineRgn(region, region, part, RGN_OR) == ERROR) {
+            if (part) DeleteObject(part);
+            DeleteObject(region);
+            return;
+        }
+        DeleteObject(part);
+    }
+    // Keep the Qt backing store unrestricted. The HWND region determines
+    // cross-process hit testing once the composed layout settles.
+    if (!SetWindowRgn(reinterpret_cast<HWND>(window), region, FALSE)) {
+        DeleteObject(region);
+        return;
+    }
+    m_nativeInputRegion = nativeRegion;
+    m_inputRegionWindow = window;
 #endif
 }
 
@@ -688,8 +748,9 @@ void DockWindow::resetMagnification() {
 
 void DockWindow::tick() {
     const bool motion = ShellMotion::enabled();
+    const bool held = popupHoldsMagnification();
     const bool inside = QRectF(rect()).contains(m_pointer);
-    bool unsettled = updateMagnification(inside);
+    bool unsettled = !held && updateMagnification(inside);
     if (m_itemTransition.isValid()) {
         const qreal progress = motion
             ? qMin(1., m_itemTransition.elapsed() / ShellAppearance::number("dock.itemTransitionMs")) : 1.;
@@ -731,7 +792,7 @@ void DockWindow::tick() {
     setProperty("dockAnimationTicks", property("dockAnimationTicks").toULongLong() + 1);
     setDesktopCaptureEnabled(m_visible > ShellAppearance::number("dock.captureVisibleThreshold"));
     if (!unsettled) {
-        if (!inside)
+        if (!inside && !held)
             m_layoutAnchorValid = false;
         m_tick.stop();
     }
@@ -876,7 +937,7 @@ void DockWindow::trackHover(QPointF local, QPointF global) {
     updateTooltip();
 }
 void DockWindow::mouseMoveEvent(QMouseEvent *event) {
-    if (m_stack && m_stack->isOpen()) { event->accept(); return; }
+    if (popupHoldsMagnification()) { event->accept(); return; }
     trackHover(event->position(), event->globalPosition());
     if (m_pressed >= 0 && (event->buttons() & Qt::LeftButton) && !m_dragging &&
         (event->position().toPoint() - m_press).manhattanLength() >
@@ -954,7 +1015,7 @@ void DockWindow::leaveEvent(QEvent *) {
     // Windows can issue a leave when an animated tile moves out from under
     // an unmoved pointer. Wait for physical movement before releasing hover.
     const QPointF cursor = QCursor::pos();
-    if ((!m_menu || !m_menu->isVisible()) && retainsHoverAt(mapFromGlobal(cursor)))
+    if (popupHoldsMagnification() || retainsHoverAt(mapFromGlobal(cursor)))
         return;
     m_leavePoint = cursor;
     m_hoverInputValid = false;
@@ -970,8 +1031,10 @@ void DockWindow::contextMenuEvent(QContextMenuEvent *event) {
 void DockWindow::menu(int index, const QPoint &position) {
     if (m_tooltip) m_tooltip->hide();
     if (m_stack) m_stack->dismiss();
-    if (!m_menu)
+    if (!m_menu) {
         m_menu = new LiquidGlassMenu(font(), this, LiquidGlassMenu::Presentation::Dock);
+        connect(m_menu, &QMenu::aboutToHide, this, [this] { QTimer::singleShot(0, this, &DockWindow::updateAutoHide); });
+    }
     m_menu->clear();
     auto action = [&](const QString &title, std::function<void()> call) {
         auto *a = m_menu->addAction(title);
@@ -1341,6 +1404,8 @@ void DockWindow::dropEvent(QDropEvent *e) {
     }
 }
 void DockWindow::resizeEvent(QResizeEvent *e) {
+    m_inputRegionSettle.stop();
+    m_inputRegionWindow = 0;
     ShellSurface::resizeEvent(e);
     layoutItems();
 }
@@ -1392,16 +1457,19 @@ void DockWindow::setVisibilityTarget(qreal target) {
 
 void DockWindow::updateAutoHide() {
     const QPoint pos = mapFromGlobal(QCursor::pos());
+    if (!popupHoldsMagnification() && m_layoutAnchorValid && !m_tick.isActive()
+        && !m_dragging && !m_dropActive && !dockContains(pos) && QRectF(rect()).contains(m_pointer))
+        leaveEvent(nullptr);
 #ifdef Q_OS_WIN
     // A stationary pointer can outlive a tile passing beneath it. Clear hover
     // when it moves off the native region, where we no longer get mouse events.
-    if (m_hoverInputValid && !m_dragging && !m_dropActive && !mask().contains(pos)
+    if (m_hoverInputValid && !m_dragging && !m_dropActive && !m_inputRegion.contains(pos)
         && !retainsHoverAt(pos))
         leaveEvent(nullptr);
 #endif
     const bool holdOpen = !ShellPreferences::instance()->value("shell/dock/autoHide").toBool()
         || m_dropOperationPending || m_dragging || m_dropActive
-        || (m_menu && m_menu->isVisible()) || (m_stack && m_stack->isOpen());
+        || popupHoldsMagnification();
     if (holdOpen) {
         setVisibilityTarget(1);
         m_left.invalidate();
@@ -1424,7 +1492,7 @@ bool DockWindow::nativeEvent(const QByteArray &kind, void *message, qintptr *res
 #ifdef Q_OS_WIN
     auto *msg = static_cast<MSG *>(message);
     if (msg->message == WM_MOUSEMOVE && !m_dragging && !m_dropActive
-        && (!m_menu || !m_menu->isVisible()) && (!m_stack || !m_stack->isOpen())) {
+        && !popupHoldsMagnification()) {
         const qreal ratio = devicePixelRatioF();
         const QPointF local(GET_X_LPARAM(msg->lParam) / ratio, GET_Y_LPARAM(msg->lParam) / ratio);
         if (!m_hoverInputValid && dockContains(local))
@@ -1434,7 +1502,7 @@ bool DockWindow::nativeEvent(const QByteArray &kind, void *message, qintptr *res
         POINT pixel{GET_X_LPARAM(msg->lParam), GET_Y_LPARAM(msg->lParam)};
         ScreenToClient(msg->hwnd, &pixel);
         const qreal dpr = devicePixelRatioF();
-        const bool hit = mask().contains(QPoint(qFloor(pixel.x / dpr), qFloor(pixel.y / dpr)));
+        const bool hit = m_inputRegion.contains(QPoint(qFloor(pixel.x / dpr), qFloor(pixel.y / dpr)));
         *result = hit ? HTCLIENT : HTTRANSPARENT;
         return true;
     }
@@ -1446,6 +1514,8 @@ bool DockWindow::nativeEvent(const QByteArray &kind, void *message, qintptr *res
 
 
 void DockWindow::hideEvent(QHideEvent* event) {
+    m_inputRegionSettle.stop();
+    m_inputRegionWindow = 0;
     m_hoverInputValid = false;
     m_layoutAnchorValid = false;
     resetMagnification();
@@ -1499,12 +1569,20 @@ void DockWindow::scheduleFolderSpring(QPointF position,bool external) {
     if (!path.isEmpty() && !(m_stack->isOpen()&&m_stack->rootPath()==path)) m_folderSpring.start();
 }
 
+bool DockWindow::popupHoldsMagnification() const {
+    return (m_menu && m_menu->isVisible()) || (m_stack && m_stack->isOpen());
+}
+
 QRect DockWindow::folderStackAnchor(int index) {
-    m_pointer=QPointF(-1000,-1000); m_hovered=-1; m_layoutAnchorValid=false;
-    m_hoverInputValid = false;
-    resetMagnification();
-    layoutItems(); update();
-    if (index<0||index>=m_items.size()) return {};
-    const auto bounds=m_items[index].rect;
-    return QRect(mapToGlobal(bounds.topLeft().toPoint()),bounds.size().toSize());
+    if (index < 0 || index >= m_items.size()) return {};
+    if (m_magnification > 1 && dockContains(m_pointer)) {
+        m_layoutPointer = m_items[index].restCenter;
+        m_layoutAnchorValid = true;
+        m_zoomLevel = m_zoomTarget = 1;
+        m_zoomClock.invalidate();
+        layoutItems();
+        update();
+    }
+    const auto bounds = m_items[index].rect;
+    return QRect(mapToGlobal(bounds.topLeft().toPoint()), bounds.size().toSize());
 }

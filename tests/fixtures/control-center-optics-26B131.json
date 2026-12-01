@@ -1,0 +1,18 @@
+{
+  "macOS": "27.2.1 (26B131)",
+  "source": "native offscreen NSGlassEffectView variant 9; CAFilter inputs, no capture",
+  "material": "controlCenter",
+  "pixelLength": 0.5,
+  "deviceScale": 2,
+  "specular": {
+    "inputKeyFillHighlightHeight": 0.5,
+    "inputKeyFillHighlightEffectOffset": -0.5,
+    "inputKeyFillHighlightSpread": 1.3089969389957472,
+    "inputKeyFillHighlightSpreadSDR": 1.3089969389957472,
+    "inputKeyFillHighlightAmount": 0.4,
+    "inputKeyFillHighlightColorBias": -0.3,
+    "inputKeyFillHighlightAngle": 1.5707963267948966
+  },
+  "sourceFile": "artifacts/control-center-optics/native-glass-offscreen.json",
+  "nativeMath": "glass_background_sdf_all_lpf SSA 31-106, 827-853"
+}

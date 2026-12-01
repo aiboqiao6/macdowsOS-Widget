@@ -18,11 +18,12 @@ struct Device {
     bool paired = false;
     QString nativeId;
     bool lowEnergy = false;
+    bool randomAddress = false;
     bool operator==(const Device& other) const {
         return name == other.name && level == other.level && iconKind == other.iconKind
             && id == other.id && bluetoothAddress == other.bluetoothAddress
             && connected == other.connected && paired == other.paired
-            && nativeId == other.nativeId && lowEnergy == other.lowEnergy;
+            && nativeId == other.nativeId && lowEnergy == other.lowEnergy && randomAddress == other.randomAddress;
     }
 };
 struct Status {

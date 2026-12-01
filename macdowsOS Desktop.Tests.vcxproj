@@ -150,6 +150,7 @@ if exist "$(QtToolsPath)\windeployqt.exe" "$(QtToolsPath)\windeployqt.exe" --qml
     <ClInclude Include="src/ui/weathercitydialog.h" />
     <ClCompile Include="src/platform/powerdevices.cpp" />
     <ClCompile Include="src/platform/startupregistration.cpp" />
+    <ClCompile Include="src/platform/visualaccessibility.cpp" />
     <ClInclude Include="src/platform/startupregistration.h" />
     <ClInclude Include="src/platform/powerdevices.h" />
     <ClCompile Include="src/widgets/desktopwidget_power.cpp" />
@@ -219,6 +220,7 @@ if exist "$(QtToolsPath)\windeployqt.exe" "$(QtToolsPath)\windeployqt.exe" --qml
   </ItemGroup>
   <ItemGroup>
     <QtMoc Include="src\rendering\qtglassflowscene.h" />
+    <QtMoc Include="src\platform\visualaccessibility.h" />
     <QtMoc Include="src/network/updatechecker.h" />
     <QtMoc Include="src/media/systemmediasession.h" />
     <QtMoc Include="src/ui/widgetlibrarydialog.h" />
@@ -230,6 +232,7 @@ if exist "$(QtToolsPath)\windeployqt.exe" "$(QtToolsPath)\windeployqt.exe" --qml
     <None Include="src\rendering\shaders\scene_fragment.glsl" />
     <None Include="src\rendering\shaders\blur_vertex.glsl" />
     <None Include="src\rendering\shaders\blur_fragment.glsl" />
+    <None Include="src\rendering\shaders\control_downsample_fragment.glsl" />
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
   <ImportGroup Condition="Exists('$(QtMsBuild)\qt.targets')">
@@ -255,6 +258,7 @@ if exist "$(QtToolsPath)\windeployqt.exe" "$(QtToolsPath)\windeployqt.exe" --qml
     <ClInclude Include="src/shell/controlgallery.h" />
     <ClInclude Include="src/shell/controllayout.h" />
     <ClInclude Include="src/shell/controlmotion.h" />
+    <ClInclude Include="tests/controlcenterglassprobe.h" />
     <ClInclude Include="src/shell/controlcenter.h" />
     <ClCompile Include="src/shell/dockfolderstack.cpp" />
     <ClInclude Include="src/shell/dockfolderstack.h" />
@@ -263,6 +267,8 @@ if exist "$(QtToolsPath)\windeployqt.exe" "$(QtToolsPath)\windeployqt.exe" --qml
     <ClCompile Include="src/shell/dockwindow.cpp" />
     <ClInclude Include="src/shell/dockwindow.h" />
     <ClCompile Include="src/shell/menubarwindow.cpp" />
+    <ClCompile Include="src/shell/applicationmenu.cpp" />
+    <ClInclude Include="src/shell/applicationmenu.h" />
     <ClCompile Include="src/shell/notificationarea.cpp" />
     <ClInclude Include="src/shell/notificationarea.h" />
     <QtMoc Include="src/shell/menubarwindow.h" />

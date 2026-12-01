@@ -1,0 +1,298 @@
+{
+  "assets": {
+    "battery": {
+      "origin": "AppKit SF Symbols",
+      "pixels": [
+        108,
+        51
+      ],
+      "symbol": "battery.100percent",
+      "sha256": "f5de08c9d40ac50be254c529a21a747d1326cf45eef7b222c6216b56d476cefa"
+    },
+    "battery-ac": {
+      "origin": "AppKit SF Symbols + ControlCenter.app/Contents/Resources/Assets.car",
+      "base": "battery.100percent",
+      "layers": [
+        "battery-plug-mask",
+        "battery-plug"
+      ],
+      "pixels": [
+        108,
+        62
+      ],
+      "sha256": "685d63b026524eb4e2d37a876cca81255dbee953a135e6092734c7ca4b3e483a"
+    },
+    "battery-charging": {
+      "origin": "AppKit SF Symbols + ControlCenter.app/Contents/Resources/Assets.car",
+      "base": "battery.100percent",
+      "layers": [
+        "battery-bolt-mask",
+        "battery-bolt"
+      ],
+      "pixels": [
+        108,
+        60
+      ],
+      "sha256": "fc220bd5e619a36e9f4daea773f91543dbd3f04e4a5ff8b618f632418dd709d2"
+    },
+    "battery-empty": {
+      "origin": "AppKit SF Symbols",
+      "pixels": [
+        108,
+        51
+      ],
+      "symbol": "battery.0percent",
+      "sha256": "9dac80187d3c1bdbb084ee61bbf19b33ebd2495253a1283d30729d497ca594f1"
+    },
+    "battery-half": {
+      "origin": "AppKit SF Symbols",
+      "pixels": [
+        108,
+        51
+      ],
+      "symbol": "battery.50percent",
+      "sha256": "553ad4b18b1be82426bdb404afb539ac7c480ab1d2b79973ea4421abdbd5630f"
+    },
+    "battery-high": {
+      "origin": "AppKit SF Symbols",
+      "pixels": [
+        108,
+        51
+      ],
+      "symbol": "battery.75percent",
+      "sha256": "8aae110fac71b47e844f2201233089e16e4c9e662f2df3849dede46cf1c7cbfc"
+    },
+    "battery-low": {
+      "origin": "AppKit SF Symbols",
+      "pixels": [
+        108,
+        51
+      ],
+      "symbol": "battery.25percent",
+      "sha256": "d0e87abf1e045210c48d44286e003f619ce076b071fea30a5f9f47eebdeb38c8"
+    },
+    "battery-unavailable": {
+      "origin": "AppKit SF Symbols + ControlCenter.app/Contents/Resources/Assets.car",
+      "base": "battery.0percent",
+      "layers": [
+        "battery-missing"
+      ],
+      "pixels": [
+        108,
+        51
+      ],
+      "sha256": "aad58bf904efa436c3ebe398f3df907ef613ff532b740771abde5ed3900eee7a"
+    },
+    "bluetooth": {
+      "origin": "AppKit Named Images",
+      "pixels": [
+        60,
+        112
+      ],
+      "symbol": "NSBluetoothTemplate",
+      "sha256": "1422ccf56b0d7c907d65499e5da5380b5f5ceb800ca4f469a1b05eaa927583cb"
+    },
+    "display": {
+      "origin": "AppKit SF Symbols",
+      "pixels": [
+        104,
+        89
+      ],
+      "symbol": "display",
+      "sha256": "cddba069e3e64ecde56efad3fdf481306d65df9d7e464c16532bd3786940414f"
+    },
+    "focus": {
+      "origin": "AppKit SF Symbols",
+      "pixels": [
+        107,
+        107
+      ],
+      "symbol": "moon",
+      "sha256": "2b33e58a82f257307b17a18ce8686a496600b9f10618466251bd519bb59e3527"
+    },
+    "focus-on": {
+      "origin": "AppKit SF Symbols",
+      "pixels": [
+        107,
+        107
+      ],
+      "symbol": "moon.fill",
+      "sha256": "3cf2ce18a0837cf0efffd7bef6afa7176d7d71cbdd251d77c967c54caf0967e8"
+    },
+    "input": {
+      "origin": "AppKit SF Symbols",
+      "pixels": [
+        104,
+        68
+      ],
+      "symbol": "keyboard",
+      "sha256": "ad5410005e541d7ae304689113ef86b76904f7240c82d72799f269e74fefa7ce"
+    },
+    "media": {
+      "origin": "AppKit SF Symbols",
+      "pixels": [
+        108,
+        108
+      ],
+      "symbol": "play.circle.fill",
+      "sha256": "d535a3d1543eed65259764e27bda19b3e753a4da7a14ad8cd84c90beffc998d6"
+    },
+    "media-playing": {
+      "origin": "AppKit SF Symbols",
+      "pixels": [
+        108,
+        108
+      ],
+      "symbol": "pause.circle.fill",
+      "sha256": "d39c09b2a4f2b1bff1e068f9956b803e26456162acd62d65c426580cc4b20d6f"
+    },
+    "mirror": {
+      "origin": "AppKit SF Symbols",
+      "pixels": [
+        104,
+        87
+      ],
+      "symbol": "rectangle.on.rectangle",
+      "sha256": "e5797c256bc45e57d8e86671abd715d471a43f74358c3616e8a3bde387909f18"
+    },
+    "mirror-off": {
+      "origin": "AppKit SF Symbols",
+      "pixels": [
+        105,
+        101
+      ],
+      "symbol": "rectangle.on.rectangle.slash",
+      "sha256": "a9d4cc8fa73fc14e941bceb298b0b3e4deb88e8d2f6d3cccc1c102a8bdbf93e9"
+    },
+    "sound": {
+      "origin": "AppKit SF Symbols",
+      "pixels": [
+        102,
+        76
+      ],
+      "symbol": "speaker.wave.3.fill",
+      "sha256": "f587597cffb62a5a2ac38f73d86940801bcaa851559c8dfb74a83748ff502c22"
+    },
+    "sound-low": {
+      "origin": "AppKit SF Symbols",
+      "pixels": [
+        94,
+        94
+      ],
+      "symbol": "speaker.wave.1.fill",
+      "sha256": "b3146f5a1d6c7b0c069f96c60a06ebba6688fdd3dd7d88a05226c41e20ae46af"
+    },
+    "sound-medium": {
+      "origin": "AppKit SF Symbols",
+      "pixels": [
+        98,
+        80
+      ],
+      "symbol": "speaker.wave.2.fill",
+      "sha256": "7aa952b1885bd62868a1e46f0c00575cf0e6b808d4b7e2c578781d2ad251afe5"
+    },
+    "sound-muted": {
+      "origin": "AppKit SF Symbols",
+      "pixels": [
+        95,
+        96
+      ],
+      "symbol": "speaker.slash.fill",
+      "sha256": "bd073026da989de1cec8f9d6755e52f88ea72b9d7fc341a94feefbc6673d8690"
+    },
+    "system": {
+      "origin": "AppKit SF Symbols",
+      "pixels": [
+        89,
+        108
+      ],
+      "symbol": "apple.logo",
+      "sha256": "9b880190d7e8adfabd03b12c1cad36243479f208dc6b05b39f1c05ffe5fe36ab"
+    },
+    "user": {
+      "origin": "AppKit SF Symbols",
+      "pixels": [
+        108,
+        108
+      ],
+      "symbol": "person.crop.circle",
+      "sha256": "9b77b9b405d5b0851459c2ea877fa3c43c922fb56e06665489ea9e7000e8271a"
+    },
+    "wifi": {
+      "origin": "AppKit SF Symbols",
+      "pixels": [
+        105,
+        77
+      ],
+      "symbol": "wifi",
+      "sha256": "79ecc8c4f0017d8ecc93865f313cad7e40c7cf4de46047aeaa2e28705a8a246d"
+    },
+    "wifi-disconnected": {
+      "origin": "AppKit SF Symbols",
+      "pixels": [
+        105,
+        85
+      ],
+      "symbol": "wifi.exclamationmark",
+      "sha256": "21a28f6916c8170783f38a2572140f24a603eabad0f2420f5e73c61cec812d88"
+    },
+    "wifi-low": {
+      "origin": "AppKit SF Symbols",
+      "pixels": [
+        105,
+        77
+      ],
+      "symbol": "wifi",
+      "value": 0,
+      "sha256": "a24f3802f2918aee7db1ebd66d994f7ed987484be5a35ff1ac6ac810dbcf91f9"
+    },
+    "wifi-medium": {
+      "origin": "AppKit SF Symbols",
+      "pixels": [
+        105,
+        77
+      ],
+      "symbol": "wifi",
+      "value": 0.5,
+      "sha256": "6d0f43e5c4d649b8f9a2a0f2d3c3595bebc8bfdbb4d8d6ed7b1cb3e886453755"
+    },
+    "wifi-off": {
+      "origin": "AppKit SF Symbols",
+      "pixels": [
+        105,
+        89
+      ],
+      "symbol": "wifi.slash",
+      "sha256": "174a328ab58d25dc1d81677013ddc289154116b1f693d65b07c9acf836c9b7eb"
+    },
+    "wifi-scan-first": {
+      "asset": "wifi.menu.scanning.1",
+      "origin": "ControlCenter.app/Contents/Resources/Assets.car",
+      "pixels": [
+        132,
+        96
+      ],
+      "sha256": "39c182be264e374bdb50506c70a9c6c46b0d334bcce8cb538b1f6dd679fac526"
+    },
+    "wifi-scan-second": {
+      "asset": "wifi.menu.scanning.2",
+      "origin": "ControlCenter.app/Contents/Resources/Assets.car",
+      "pixels": [
+        132,
+        96
+      ],
+      "sha256": "8068fca5f935776a2b916e4103c4e6e031e4e245ab5f28b619e2c67b999c1ded"
+    },
+    "wifi-scan-third": {
+      "asset": "wifi.menu.scanning.3",
+      "origin": "ControlCenter.app/Contents/Resources/Assets.car",
+      "pixels": [
+        132,
+        96
+      ],
+      "sha256": "7cc82d40d5bf6d33a2ce1dfdca314247933eb7aa2e4c57c0b3bfd6274f59b607"
+    }
+  },
+  "build": "26B131",
+  "macOS": "27.2.1"
+}

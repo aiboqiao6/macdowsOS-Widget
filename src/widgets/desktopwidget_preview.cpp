@@ -158,5 +158,10 @@ void DesktopWidget::setShellVisibility(bool visible)
 }
 void DesktopWidget::setShellDimmed(bool dimmed)
 {
-    for (auto* widget : desktopInstances()) if (!widget->m_shellHidden) widget->setWindowOpacity(dimmed ? .68 : 1.);
+    for (auto* widget : desktopInstances()) {
+        if (widget->m_shellDimmed == dimmed)
+            continue;
+        widget->m_shellDimmed = dimmed;
+        widget->update();
+    }
 }

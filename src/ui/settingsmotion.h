@@ -33,23 +33,7 @@ inline int state() { return qRound(ShellAppearance::number("motion.settingsState
 inline int scroll() { return qRound(ShellAppearance::number("motion.settingsScrollMs")); }     // shortest wheel glide
 inline int scrollLongest() { return qRound(ShellAppearance::number("motion.settingsScrollLongestMs")); }
 inline qreal scrollPerPixel() { return ShellAppearance::number("motion.settingsScrollPerPixel"); }   // extra glide time per scrolled pixel
-// Select popup. The real-device reference is a spring with an initial velocity,
-// not a tween: the panel is already half way within 40 ms, overshoots the final
-// size by about 2 % around 120 ms and settles by roughly 250 ms. The initial
-// velocity gives the fast attack; both menu paths read the same configurable
-// spring parameters from the desktop theme.
-inline qreal popupScaleFrom() { return ShellAppearance::number("motion.popupScaleFrom"); }
-inline qreal popupStiffnessIn() { return ShellAppearance::number("motion.popupStiffnessIn"); }
-inline qreal popupDampingIn() { return ShellAppearance::number("motion.popupDampingIn"); }
-inline qreal popupInitialVelocity() { return ShellAppearance::number("motion.popupInitialVelocity"); }
-inline qreal popupStiffnessOut() { return ShellAppearance::number("motion.popupStiffnessOut"); }
-inline qreal popupDampingOut() { return ShellAppearance::number("motion.popupDampingOut"); }
-// Bound the integration step by the spring/damper timescale so valid custom
-// parameters cannot destabilize the numerical solver.
-inline qreal popupIntegrationStep(qreal stiffness, qreal damping) {
-    return qMin(ShellAppearance::number("motion.popupIntegrationStepMs") / 1000.0,
-                1.0 / (std::sqrt(stiffness) + damping));
-}
+
 }
 
 inline qreal motionSpeed(const QWidget* window)

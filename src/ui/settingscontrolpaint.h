@@ -118,12 +118,17 @@ inline void paintControl(QWidget* window, QWidget* widget)
         painter.drawPolyline(points);
     };
     const auto textAt = [&](QRectF area, const QString& text, bool rightAligned, const QColor& c) {
-        const QFontMetricsF metrics(painter.font());
-        const QString visible = metrics.elidedText(text, Qt::ElideRight, qMax(qreal(0), area.width()));
-        const qreal x = rightAligned ? area.right() - metrics.horizontalAdvance(visible) : area.left();
-        const QPointF baseline(x, area.center().y() + (metrics.ascent() - metrics.descent()) / 2);
+        if (area.isEmpty())
+            return;
+        QFont face = painter.font();
+        face.setStyleStrategy(QFont::StyleStrategy(face.styleStrategy() | QFont::ContextFontMerging));
+        const QString visible = QFontMetricsF(face).elidedText(text, Qt::ElideRight, area.width());
+        painter.save();
+        painter.setFont(face);
         painter.setPen(c);
-        ClearTypeText::draw(painter, baseline, visible);
+        const auto alignment = rightAligned ? Qt::AlignRight : Qt::AlignLeft;
+        painter.drawText(area, alignment | Qt::AlignVCenter | Qt::TextSingleLine, visible);
+        painter.restore();
     };
     if (kind == QStringLiteral("history")) {
         // Press ink fades with the pointer instead of appearing on the same frame.

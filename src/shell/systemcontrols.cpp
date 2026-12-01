@@ -8,6 +8,7 @@
 #include <utility>
 #include <QDesktopServices>
 #include <QDir>
+#include <QUuid>
 #include <QUrl>
 #include <QPointer>
 #include <QThreadPool>
@@ -49,7 +50,19 @@ public:
 #ifdef Q_OS_WIN
     QHash<QString, winrt::Windows::Devices::Bluetooth::GenericAttributeProfile::GattSession> sessions;
     QHash<QString, winrt::Windows::Devices::Bluetooth::BluetoothLEDevice> devices;
-    QHash<QString, qint64> classicDeadlines;
+    QHash<QString, qint64> connectionDeadlines;
+    void closeLowEnergy(const QString &address) {
+        auto session = sessions.find(address);
+        if (session != sessions.end()) {
+            auto value = session.value(); sessions.erase(session);
+            try { value.MaintainConnection(false); value.Close(); } catch (...) {}
+        }
+        auto device = devices.find(address);
+        if (device != devices.end()) {
+            auto value = device.value(); devices.erase(device);
+            try { value.Close(); } catch (...) {}
+        }
+    }
     ~BluetoothConnections() {
         for (auto &session : sessions) {
             try { session.MaintainConnection(false); session.Close(); } catch (...) {}
@@ -76,6 +89,28 @@ QThreadPool* systemControlPool() {
 }
 #ifdef Q_OS_WIN
 using Microsoft::WRL::ComPtr;
+
+bool activeDisplayClone() {
+    UINT32 pathCount = 0, modeCount = 0;
+    if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &pathCount, &modeCount) != ERROR_SUCCESS
+        || pathCount < 2)
+        return false;
+    QVector<DISPLAYCONFIG_PATH_INFO> paths(pathCount);
+    QVector<DISPLAYCONFIG_MODE_INFO> modes(modeCount);
+    if (QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &pathCount, paths.data(), &modeCount,
+                           modes.data(), nullptr) != ERROR_SUCCESS)
+        return false;
+    for (UINT32 i = 0; i < pathCount; ++i) {
+        const auto &source = paths[i].sourceInfo;
+        for (UINT32 j = 0; j < i; ++j) {
+            const auto &other = paths[j].sourceInfo;
+            if (source.id == other.id && source.adapterId.LowPart == other.adapterId.LowPart
+                && source.adapterId.HighPart == other.adapterId.HighPart)
+                return true;
+        }
+    }
+    return false;
+}
 
 // ABI used by the Windows policy client for system-wide output selection.
 // Reference: File-New-Project/EarTrumpet Interop/MMDeviceAPI/IPolicyConfig.cs.
@@ -215,6 +250,34 @@ void savedWifiProfiles(HANDLE handle, const GUID &adapter, SystemControlSnapshot
     WlanFreeMemory(profiles);
 }
 
+struct WifiScanEvent { GUID adapter; HANDLE complete; };
+void WINAPI wifiScanNotification(PWLAN_NOTIFICATION_DATA data, PVOID context) {
+    const auto scan = static_cast<WifiScanEvent *>(context);
+    if (data && data->NotificationSource == WLAN_NOTIFICATION_SOURCE_ACM && data->InterfaceGuid == scan->adapter
+        && (data->NotificationCode == wlan_notification_acm_scan_complete || data->NotificationCode == wlan_notification_acm_scan_fail))
+        SetEvent(scan->complete);
+}
+void refreshWifiScan(HANDLE handle, const GUID &adapter) {
+    static QMutex mutex;
+    static QHash<QUuid, qint64> scans;
+    const auto now = QDateTime::currentMSecsSinceEpoch();
+    {
+        QMutexLocker lock(&mutex);
+        const QUuid key(adapter);
+        if (scans.contains(key) && now - scans.value(key) < 10000) return;
+        scans.insert(key, now);
+    }
+    WifiScanEvent scan{adapter, CreateEventW(nullptr, FALSE, FALSE, nullptr)};
+    if (!scan.complete) { WlanScan(handle, &adapter, nullptr, nullptr, nullptr); return; }
+    const DWORD registered = WlanRegisterNotification(handle, WLAN_NOTIFICATION_SOURCE_ACM, FALSE,
+        wifiScanNotification, &scan, nullptr, nullptr);
+    if (WlanScan(handle, &adapter, nullptr, nullptr, nullptr) == ERROR_SUCCESS && registered == ERROR_SUCCESS)
+        WaitForSingleObject(scan.complete, 4000); // Native WLAN contract; runs only on the bounded worker pool.
+    if (registered == ERROR_SUCCESS)
+        WlanRegisterNotification(handle, WLAN_NOTIFICATION_SOURCE_NONE, FALSE, nullptr, nullptr, nullptr, nullptr);
+    CloseHandle(scan.complete);
+}
+
 void wifi(SystemControlSnapshot &s, SystemControls::Command command, const QVariant &argument,
           bool readNetworks) {
     HANDLE handle = nullptr;
@@ -243,6 +306,9 @@ void wifi(SystemControlSnapshot &s, SystemControls::Command command, const QVari
             s.wifiAdapter = QString::fromWCharArray(adapterInfo.strInterfaceDescription);
         s.wifiAvailable = true;
         s.wifiConnected |= connected;
+        s.wifiConnecting |= adapterInfo.isState == wlan_interface_state_associating
+            || adapterInfo.isState == wlan_interface_state_discovering
+            || adapterInfo.isState == wlan_interface_state_authenticating;
         s.wifiOn |= connected;
         DWORD size = 0;
         PVOID state = nullptr;
@@ -280,8 +346,16 @@ void wifi(SystemControlSnapshot &s, SystemControls::Command command, const QVari
                     radios->PhyRadioState[i].dot11HardwareRadioState == dot11_radio_state_on;
             WlanFreeMemory(state);
         }
+        if (connected && s.wifiSignal < 0 &&
+            WlanQueryInterface(handle, &adapterInfo.InterfaceGuid, wlan_intf_opcode_current_connection,
+                               nullptr, &size, &state, nullptr) == ERROR_SUCCESS) {
+            const auto *connection = static_cast<const WLAN_CONNECTION_ATTRIBUTES *>(state);
+            s.wifiSignal = int(connection->wlanAssociationAttributes.wlanSignalQuality);
+            WlanFreeMemory(state);
+        }
         if (!readNetworks)
             continue;
+        if (s.wifiOn) refreshWifiScan(handle, adapterInfo.InterfaceGuid);
         PWLAN_AVAILABLE_NETWORK_LIST list = nullptr;
         error = WlanGetAvailableNetworkList(
             handle, &adapterInfo.InterfaceGuid,
@@ -341,7 +415,7 @@ void wifi(SystemControlSnapshot &s, SystemControls::Command command, const QVari
 }
 template <typename Operation>
 auto bluetoothResult(Operation operation) {
-    if (operation.wait_for(std::chrono::seconds(5)) != winrt::Windows::Foundation::AsyncStatus::Completed) {
+    if (operation.wait_for(std::chrono::seconds(5)) == winrt::Windows::Foundation::AsyncStatus::Started) {
         operation.Cancel();
         winrt::throw_hresult(HRESULT_FROM_WIN32(ERROR_TIMEOUT));
     }
@@ -383,7 +457,9 @@ DWORD connectClassicBluetooth(ULONGLONG address) {
                 for (DWORD i = 0; i < qMin(count, DWORD(std::size(services))); ++i) {
                     // Reconnect only device profiles; do not enable PAN, object transfer or arbitrary services.
                     const DWORD profile = services[i].Data1;
-                    if (profile != 0x1108 && profile != 0x110a && profile != 0x110b && profile != 0x111e && profile != 0x1124) continue;
+                    const GUID standard{profile, 0x0000, 0x1000, {0x80,0x00,0x00,0x80,0x5f,0x9b,0x34,0xfb}};
+                    if (services[i] != standard || (profile != 0x1108 && profile != 0x110a && profile != 0x110b
+                        && profile != 0x111e && profile != 0x1124)) continue;
                     // Rebind an installed profile only while this paired device is disconnected.
                     BluetoothSetServiceState(radio, &info, &services[i], BLUETOOTH_SERVICE_DISABLE);
                     const DWORD enabled = BluetoothSetServiceState(radio, &info, &services[i], BLUETOOTH_SERVICE_ENABLE);
@@ -415,31 +491,30 @@ void changeBluetoothDevice(SystemControlSnapshot &state, SystemControls::Command
     if (!valid) { state.bluetoothError = QStringLiteral("蓝牙设备地址无效"); return; }
     try {
         if (command == SystemControls::Command::DisconnectBluetooth) {
-            connections.classicDeadlines.remove(address);
-            if (connections.sessions.contains(address)) {
-                auto session = connections.sessions.take(address);
-                session.MaintainConnection(false); session.Close();
-            }
-            if (connections.devices.contains(address)) connections.devices.take(address).Close();
+            connections.connectionDeadlines.remove(address);
+            connections.closeLowEnergy(address);
             const DWORD result = disconnectBluetoothLink(numeric);
             if (result != ERROR_SUCCESS && result != ERROR_NOT_CONNECTED && result != ERROR_CONNECTION_INVALID && found->connected)
                 state.bluetoothError = QStringLiteral("无法断开%1：%2").arg(found->name, windowsError(result));
         } else if (found->lowEnergy) {
             using namespace winrt::Windows::Devices::Bluetooth;
             using namespace winrt::Windows::Devices::Bluetooth::GenericAttributeProfile;
-            auto device = bluetoothResult(BluetoothLEDevice::FromBluetoothAddressAsync(numeric));
+            const auto addressType = found->randomAddress ? BluetoothAddressType::Random : BluetoothAddressType::Public;
+            auto device = bluetoothResult(BluetoothLEDevice::FromBluetoothAddressAsync(numeric, addressType));
             if (!device) { state.bluetoothError = QStringLiteral("无法访问%1").arg(found->name); return; }
             auto session = bluetoothResult(GattSession::FromDeviceIdAsync(device.BluetoothDeviceId()));
             if (!session || !session.CanMaintainConnection()) {
                 device.Close(); state.bluetoothError = QStringLiteral("此设备未提供可连接的蓝牙 LE 会话"); return;
             }
+            connections.closeLowEnergy(address);
             session.MaintainConnection(true);
             connections.devices.insert(address, device);
             connections.sessions.insert(address, session);
+            connections.connectionDeadlines.insert(address, QDateTime::currentMSecsSinceEpoch() + 10000);
         } else {
             const DWORD result = connectClassicBluetooth(numeric);
             if (result == ERROR_SUCCESS && !found->connected)
-                connections.classicDeadlines.insert(address, QDateTime::currentMSecsSinceEpoch() + 10000);
+                connections.connectionDeadlines.insert(address, QDateTime::currentMSecsSinceEpoch() + 10000);
             else if (result != ERROR_SUCCESS)
                 state.bluetoothError = QStringLiteral("无法连接%1：%2").arg(found->name, windowsError(result));
         }
@@ -515,22 +590,34 @@ void bluetooth(SystemControlSnapshot &s, SystemControls::Command command,
     for (auto &device : s.devices) {
         const auto address = PowerDevices::normalizedBluetoothAddress(device.id);
         if (connections.devices.contains(address)) {
-            const bool live = connections.devices.value(address).ConnectionStatus()
+            const bool live = connections.devices.constFind(address).value().ConnectionStatus()
                 == winrt::Windows::Devices::Bluetooth::BluetoothConnectionStatus::Connected;
             device.connected = live;
-            device.connecting = !live && connections.sessions.contains(address);
+            if (!live && connections.sessions.contains(address) && !connections.connectionDeadlines.contains(address))
+                connections.connectionDeadlines.insert(address, QDateTime::currentMSecsSinceEpoch() + 10000);
         }
-        if (connections.classicDeadlines.contains(address)) {
-            if (device.connected) connections.classicDeadlines.remove(address);
-            else if (connections.classicDeadlines.value(address) > QDateTime::currentMSecsSinceEpoch()) device.connecting = true;
-            else {
-                connections.classicDeadlines.remove(address);
-                s.bluetoothError = QStringLiteral("%1未响应连接请求，请确认设备已打开且在附近。").arg(device.name);
-            }
+    }
+    // Bound both classic and LE requests, including devices removed during a connection attempt.
+    const auto now = QDateTime::currentMSecsSinceEpoch();
+    const auto pendingAddresses = connections.connectionDeadlines.keys();
+    for (const auto &address : pendingAddresses) {
+        auto device = std::find_if(s.devices.begin(), s.devices.end(), [&address](const auto &entry) {
+            return PowerDevices::normalizedBluetoothAddress(entry.id) == address;
+        });
+        if (device != s.devices.end() && device->connected) {
+            connections.connectionDeadlines.remove(address);
+        } else if (connections.connectionDeadlines.value(address) > now) {
+            if (device != s.devices.end()) device->connecting = true;
+        } else {
+            connections.connectionDeadlines.remove(address);
+            connections.closeLowEnergy(address);
+            if (s.bluetoothOn && s.bluetoothError.isEmpty())
+                s.bluetoothError = QStringLiteral("%1未响应连接请求，请确认设备已打开且在附近。")
+                    .arg(device == s.devices.end() ? address : device->name);
         }
     }
     if (!s.bluetoothOn) {
-        connections.classicDeadlines.clear();
+        connections.connectionDeadlines.clear();
         for (auto &session : connections.sessions) { try { session.MaintainConnection(false); session.Close(); } catch (...) {} }
         connections.sessions.clear();
         for (auto &device : connections.devices) { try { device.Close(); } catch (...) {} }
@@ -904,6 +991,7 @@ SystemControlSnapshot SystemControls::perform(
     state.charging = state.hasBattery && (power.BatteryFlag & 8);
     state.acPowerKnown = powerAvailable && power.ACLineStatus <= 1;
     state.acPower = state.acPowerKnown && power.ACLineStatus == 1;
+    state.displayMirroring = activeDisplayClone();
     state.energySaverKnown = powerAvailable && power.SystemStatusFlag <= 1;
     state.energySaverActive = state.energySaverKnown && power.SystemStatusFlag == 1;
     state.remainingMinutes = state.hasBattery && state.acPowerKnown && !state.acPower
@@ -918,12 +1006,19 @@ SystemControlSnapshot SystemControls::perform(
         if (cancelled()) return state;
         if (request.fields & 1) {
             state.wifiAvailable = state.wifiOn = state.wifiConnected = state.wifiConnectionKnown = false;
+            state.wifiConnecting = false;
+            state.wifiSignal = -1;
             state.wifiName.clear();
             state.wifiAdapter.clear();
             state.networkError.clear();
-            state.wifiScanLimited = false;
-            state.networks.clear();
+            if (request.readWifiNetworks) {
+                state.wifiScanLimited = false;
+                state.networks.clear();
+            } else {
+                for (auto &network : state.networks) network.connected = false;
+            }
             wifi(state, request.command, request.argument, request.readWifiNetworks);
+            if (!state.wifiOn) state.networks.clear();
         }
         if (cancelled()) return state;
         if (request.fields & 2) {
@@ -951,6 +1046,7 @@ SystemControlSnapshot SystemControls::perform(
     } catch (...) {
         state.error = QStringLiteral("系统服务暂时不可用");
     }
+    state.bluetoothConnecting = !connections->connectionDeadlines.isEmpty();
 #endif
     state.initialized = true;
     return state;
@@ -1082,6 +1178,7 @@ SystemControls::SystemControls(QObject *parent, Backend backend, PowerSource pow
         if (m_activeCommand == Command::Bluetooth && m_activeRadioGeneration == m_radioGeneration)
             m_radioRequestPending = false;
         if (m_powerSource) m_state.mergeDevicePower(m_devicePower);
+        synchronizePolling();
         const QPointer<SystemControls> owner(this);
         const QString error = m_state.error;
         emit changed();
@@ -1119,13 +1216,20 @@ SystemControls::~SystemControls() {
     m_watcher.disconnect(this);
     m_powerWatcher.disconnect(this);
 }
+void SystemControls::synchronizePolling() {
+    const bool connecting = m_state.wifiConnecting || m_state.bluetoothConnecting
+        || std::any_of(m_state.devices.cbegin(), m_state.devices.cend(), [](const auto &device) {
+        return device.connecting;
+    });
+    m_poll.setInterval(m_details || connecting ? 1000 : 15000);
+    m_poll.setTimerType(m_details || connecting ? Qt::CoarseTimer : Qt::VeryCoarseTimer);
+    if (m_shellEnabled || m_details || connecting) {
+        if (!m_poll.isActive()) startPolling();
+    } else m_poll.stop();
+}
 void SystemControls::setEnabled(bool enabled) {
     m_shellEnabled = enabled;
-    if (enabled || m_details) {
-        if (!m_poll.isActive())
-            startPolling();
-    } else
-        m_poll.stop();
+    synchronizePolling();
 }
 void SystemControls::setDetailsVisible(bool visible, const QString &control,
                                       const QString &brightnessScreen) {
@@ -1140,12 +1244,9 @@ void SystemControls::setDetailsVisible(bool visible, const QString &control,
     }
     m_details = visible;
     m_detail = control;
-    m_poll.setInterval(visible ? 1000 : 15000);
-    m_poll.setTimerType(visible ? Qt::CoarseTimer : Qt::VeryCoarseTimer);
-    if (visible)
-        startPolling();
-    else if (!m_shellEnabled)
-        m_poll.stop();
+    const bool wasPolling = m_poll.isActive();
+    synchronizePolling();
+    if (visible && wasPolling) request();
 }
 void SystemControls::startPolling() {
     m_poll.start();
@@ -1202,11 +1303,12 @@ void SystemControls::start(Request request) {
     const bool first = !m_state.initialized;
     request.readWifiNetworks = m_details && m_detail == "wifi";
     if (first || !m_lastNetwork.isValid() || m_lastNetwork.elapsed() > 15000 ||
-        request.readWifiNetworks || request.command == Command::Wifi ||
+        request.readWifiNetworks || m_state.wifiConnecting || request.command == Command::Wifi ||
         request.command == Command::ConnectWifi || request.command == Command::DisconnectWifi)
         request.fields |= 1;
     if (first || !m_lastBluetooth.isValid() || m_lastBluetooth.elapsed() > 60000 ||
-        (m_details && m_detail == "bluetooth") || request.command == Command::Bluetooth || bluetoothDeviceCommand(request.command))
+        (m_details && m_detail == "bluetooth") || m_state.bluetoothConnecting || std::any_of(m_state.devices.cbegin(), m_state.devices.cend(),
+            [](const auto &device) { return device.connecting; }) || request.command == Command::Bluetooth || bluetoothDeviceCommand(request.command))
         request.fields |= 2;
     if (first || m_brightnessNeedsRefresh || (m_details && (m_detail.isEmpty() || m_detail == "display")) ||
         request.command == Command::Brightness) {

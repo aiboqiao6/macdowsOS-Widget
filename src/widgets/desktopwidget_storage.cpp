@@ -90,8 +90,7 @@ void DesktopWidget::saveAllConfigurations()
         existing.close();
     }
     root.insert(QStringLiteral("version"), 4);
-    root.insert(QStringLiteral("scale"), s_instances.isEmpty()
-        ? AppSettings().value("appearance/scale", 1.0).toDouble() : s_instances.first()->m_widgetScale);
+    root.insert(QStringLiteral("scale"), userScale(AppSettings().value("appearance/scale", 1.0).toDouble()));
     root.insert(QStringLiteral("widgets"), widgets);
     QSaveFile file(path);
     if (file.open(QIODevice::WriteOnly)) {
@@ -190,7 +189,7 @@ QList<DesktopWidget*> DesktopWidget::restoreWidgets(bool* validConfiguration)
             if (!targetScreen)
                 targetScreen = QGuiApplication::primaryScreen();
             if (targetScreen) {
-                const int cell = qMax(1, qRound(gridBaseCell() * widget->m_widgetScale));
+                const int cell = gridCellForScale(widget->m_widgetScale);
                 const QRect targetArea = targetScreen->availableGeometry();
                 const int gap = gridGapForArea(targetArea, widget->m_widgetScale);
                 const int pitch = cell + gap;
@@ -204,7 +203,7 @@ QList<DesktopWidget*> DesktopWidget::restoreWidgets(bool* validConfiguration)
             restoredTarget = nearestGridRect(kind, widget->m_cardVariant,
                                              restoredPosition, widget->m_widgetScale, widget);
         } else {
-            const int cell = qMax(1, qRound(gridBaseCell() * widget->m_widgetScale));
+            const int cell = gridCellForScale(widget->m_widgetScale);
             QScreen* screen = nullptr;
             int bestOverlap = 0;
             // 显示器变更后保存中心可能位于所有屏幕之外，需要重新选择目标屏幕。
@@ -233,6 +232,12 @@ QList<DesktopWidget*> DesktopWidget::restoreWidgets(bool* validConfiguration)
                     qMax(area.top(), area.bottom() - size.height() + 1)));
             }
             restoredTarget = QRect(restoredPosition, size);
+            if (overlapsVisibleWidget(restoredTarget, widget)) {
+                const QRect nearby = nearbyWidgetRect(kind, widget->m_cardVariant,
+                                                      restoredPosition, widget->m_widgetScale, widget);
+                if (nearby.isValid())
+                    restoredTarget = nearby;
+            }
         }
         if (!restoredTarget.isValid()) {
             delete widget;

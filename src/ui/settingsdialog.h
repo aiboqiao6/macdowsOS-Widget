@@ -14,7 +14,6 @@ class QStackedWidget;
 class UpdateChecker;
 class SettingsFrameClock;
 class SettingsPageCurtain;
-namespace SettingsAppearance { class SelectorGlassSurface; class SelectorPopup; }
 
 class SettingsDialog final : public QDialog
 {
@@ -48,7 +47,6 @@ private:
     void animateNavigation(QPushButton* button, bool selected);
     void beginPageTransition();
     void finishPageTransition();
-    SettingsAppearance::SelectorPopup* selectorPopup(QObject* object) const;
     void closeSelectorPopups();
     void navigateHistory(int offset);
     void filterPages(const QString& query);
@@ -67,8 +65,6 @@ private:
     QVector<QVBoxLayout*> m_pages;
     QVector<QPushButton*> m_navigation;
     QVector<QPointer<QWidget>> m_rowControls;
-    SettingsAppearance::SelectorGlassSurface* m_selectorGlass = nullptr;
-    QVector<QPointer<QWidget>> m_selectorPopups;
     QVector<int> m_pageHistory;
     int m_historyPosition = -1;
     bool m_dark = false;

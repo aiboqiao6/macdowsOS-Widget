@@ -7,6 +7,7 @@
 #include <QRegularExpression>
 #include <QUuid>
 #include <chrono>
+#include <iterator>
 #include <QtConcurrent/QtConcurrentRun>
 #ifdef Q_OS_WIN
 #  ifndef NOMINMAX
@@ -15,6 +16,9 @@
 #  include <windows.h>
 #  include <bluetoothapis.h>
 #  include <bthdef.h>
+#  include <setupapi.h>
+#  include <devpropdef.h>
+#pragma comment(lib, "setupapi.lib")
 #  include <functiondiscovery.h>
 #  include <functiondiscoverycategories.h>
 #  include <propkey.h>
@@ -207,6 +211,50 @@ int iconKindForBluetoothDevice(const QString& name, ULONG classOfDevice)
         return 5;
     return 4;
 }
+// Read paired PnP roots directly when the Windows AEP broker is slow/unavailable.
+// bthguid.h DEVPKEY_Bluetooth_DeviceFlags (pid 3) uses bthdef.h BDIF_* bits.
+QVector<Device> pairedBluetoothPnpDevices()
+{
+    QVector<Device> devices;
+    const DEVPROPKEY flagsKey{{0x2bd67d8b,0x8beb,0x48d5,{0x87,0xe0,0x6c,0xda,0x34,0x28,0x04,0x0a}},3};
+    for (const auto enumerator : {L"BTHENUM", L"BTHLE"}) {
+        const HDEVINFO set = SetupDiGetClassDevsW(nullptr, enumerator, nullptr, DIGCF_ALLCLASSES | DIGCF_PRESENT);
+        if (set == INVALID_HANDLE_VALUE) continue;
+        SP_DEVINFO_DATA info{}; info.cbSize = sizeof(info);
+        for (DWORD index = 0; devices.size() < 64 && SetupDiEnumDeviceInfo(set, index, &info); ++index) {
+            wchar_t instance[512]{};
+            if (!SetupDiGetDeviceInstanceIdW(set, &info, instance, DWORD(std::size(instance)), nullptr)) continue;
+            const QString nativeId = QString::fromWCharArray(instance);
+            const QString address = bluetoothAddressForDevice({}, {}, nativeId);
+            if (address.isEmpty()) continue; // Skip service children and unrelated PnP devices.
+            ULONG flags = 0; DEVPROPTYPE type = 0;
+            if (!SetupDiGetDevicePropertyW(set, &info, &flagsKey, &type,
+                reinterpret_cast<PBYTE>(&flags), sizeof(flags), nullptr, 0) || type != DEVPROP_TYPE_UINT32) continue;
+            const bool lowEnergy = nativeId.startsWith(QStringLiteral("BTHLE\\"), Qt::CaseInsensitive);
+            const ULONG pairedMask = lowEnergy ? BDIF_LE_PAIRED | BDIF_LE_SECURE_CONNECTION_PAIRED
+                                              : BDIF_PAIRED | BDIF_SSP_PAIRED | BDIF_BR_SECURE_CONNECTION_PAIRED;
+            if (!(flags & pairedMask)) continue;
+            wchar_t name[512]{};
+            if (!SetupDiGetDeviceRegistryPropertyW(set, &info, SPDRP_FRIENDLYNAME, nullptr,
+                reinterpret_cast<PBYTE>(name), sizeof(name), nullptr) || name[0] == L'\0')
+                SetupDiGetDeviceRegistryPropertyW(set, &info, SPDRP_DEVICEDESC, nullptr,
+                    reinterpret_cast<PBYTE>(name), sizeof(name), nullptr);
+            Device device;
+            device.name = QString::fromWCharArray(name).trimmed();
+            if (device.name.isEmpty()) device.name = QStringLiteral("蓝牙设备");
+            device.id = QStringLiteral("bluetooth:") + address;
+            device.bluetoothAddress = address; device.nativeId = nativeId;
+            device.lowEnergy = lowEnergy; device.paired = true;
+            device.randomAddress = lowEnergy && (flags & BDIF_LE_RANDOM_ADDRESS_TYPE);
+            device.connected = (flags & (lowEnergy ? BDIF_LE_CONNECTED : BDIF_CONNECTED)) != 0;
+            device.iconKind = iconKindForBluetoothDevice(device.name, 0);
+            devices.append(std::move(device));
+        }
+        SetupDiDestroyDeviceInfoList(set);
+    }
+    return devices;
+}
+
 QVector<Device> pairedBluetoothEndpoints()
 {
     QVector<Device> devices;
@@ -224,7 +272,7 @@ QVector<Device> pairedBluetoothEndpoints()
             L"System.Devices.Aep.IsPaired:=System.StructuredQueryType.Boolean#True";
         const auto properties = winrt::single_threaded_vector<winrt::hstring>({
             L"System.Devices.Aep.DeviceAddress", L"System.Devices.Aep.ProtocolId",
-            L"System.Devices.Aep.IsConnected", L"System.Devices.BatteryLife"});
+            L"System.Devices.Aep.IsConnected", L"System.Devices.BatteryLife", L"System.Devices.Aep.Bluetooth.Le.AddressType"});
         auto query = DeviceInformation::FindAllAsync(selector, properties,
                                                     DeviceInformationKind::AssociationEndpoint);
         if (query.wait_for(std::chrono::seconds(2)) != AsyncStatus::Completed) {
@@ -244,7 +292,9 @@ QVector<Device> pairedBluetoothEndpoints()
                 if (device.name.isEmpty()) continue;
                 auto protocol = property(L"System.Devices.Aep.ProtocolId").try_as<IPropertyValue>();
                 const QString type = protocol && protocol.Type() == PropertyType::Guid
-                    ? QString::fromWCharArray(winrt::to_hstring(protocol.GetGuid()).c_str()) : QString();
+                    ? QString::fromWCharArray(winrt::to_hstring(protocol.GetGuid()).c_str())
+                    : protocol && protocol.Type() == PropertyType::String
+                        ? QString::fromWCharArray(protocol.GetString().c_str()) : QString();
                 const auto address = winrt::unbox_value_or<winrt::hstring>(
                     property(L"System.Devices.Aep.DeviceAddress"), L"");
                 device.bluetoothAddress = bluetoothAddressForDevice(
@@ -256,6 +306,12 @@ QVector<Device> pairedBluetoothEndpoints()
                 device.paired = true;
                 device.nativeId = QString::fromWCharArray(endpoint.Id().c_str());
                 device.lowEnergy = type.contains(QStringLiteral("bb7bb05e"), Qt::CaseInsensitive);
+                const auto addressType = property(L"System.Devices.Aep.Bluetooth.Le.AddressType").try_as<IPropertyValue>();
+                if (addressType) {
+                    if (addressType.Type() == PropertyType::UInt8) device.randomAddress = addressType.GetUInt8() == 1;
+                    else if (addressType.Type() == PropertyType::UInt32) device.randomAddress = addressType.GetUInt32() == 1;
+                    else if (addressType.Type() == PropertyType::Int32) device.randomAddress = addressType.GetInt32() == 1;
+                }
                 device.iconKind = iconKindForBluetoothDevice(device.name, 0);
                 const auto battery = property(L"System.Devices.BatteryLife").try_as<IPropertyValue>();
                 if (battery) {
@@ -372,6 +428,7 @@ QVector<Device> mergeDeviceReadings(const QVector<Device>& readings, int limit, 
             if (current.nativeId.isEmpty() || device.lowEnergy) {
                 current.nativeId = device.nativeId;
                 current.lowEnergy = device.lowEnergy;
+                current.randomAddress = device.randomAddress;
             }
             if (current.iconKind == 4) current.iconKind = device.iconKind;
             if (!conflictingLevels.contains(identity)) {
@@ -396,7 +453,8 @@ QVector<Device> mergeDeviceReadings(const QVector<Device>& readings, int limit, 
 QVector<Device> pairedBluetoothDevices()
 {
 #ifdef Q_OS_WIN
-    return pairedBluetoothEndpoints();
+    auto devices = pairedBluetoothPnpDevices();
+    return devices.isEmpty() ? pairedBluetoothEndpoints() : devices;
 #else
     return {};
 #endif
@@ -421,6 +479,7 @@ QVector<Device> deviceSnapshot()
         device.connected = property.connected;
         readings.append(device);
     }
+    readings += pairedBluetoothPnpDevices();
     readings += pairedBluetoothEndpoints();
     BLUETOOTH_DEVICE_SEARCH_PARAMS search{};
     search.dwSize = sizeof(search);

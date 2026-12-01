@@ -98,6 +98,96 @@ QString s_sharedWallpaperSignature;
 QString s_sharedWallpaperScreenName;
 QSize s_sharedWallpaperPixelSize;
 
+QSize wallpaperCanvasSize(QScreen* screen, qreal renderScale)
+{
+    const qreal dpr = screen->devicePixelRatio();
+    const QSize nativeSize(qMax(1, qRound(screen->size().width() * dpr)),
+                           qMax(1, qRound(screen->size().height() * dpr)));
+    // 超采样画质使用相应分辨率的壁纸源，避免仅放大低分辨率图像。
+    const int kBackdropMaxDimension = qRound(2560 * qMax<qreal>(1.0, renderScale));
+    const qreal canvasScale = qMin<qreal>(1.0,
+        kBackdropMaxDimension / qreal(qMax(nativeSize.width(), nativeSize.height())));
+    return QSize(qMax(1, qRound(nativeSize.width() * canvasScale)),
+                 qMax(1, qRound(nativeSize.height() * canvasScale)));
+}
+
+QImage sharedWallpaperCanvas(QScreen* screen, const DesktopWallpaper& setting, const QSize& pixelSize)
+{
+    if (!s_sharedWallpaperCanvas.isNull() && setting.signature == s_sharedWallpaperSignature
+        && screen->name() == s_sharedWallpaperScreenName && pixelSize == s_sharedWallpaperPixelSize)
+        return s_sharedWallpaperCanvas;
+
+    const QString& path = setting.path;
+    const QString& style = setting.style;
+    const QString& background = setting.background;
+    const bool tiled = setting.tiled;
+    QColor backgroundColor(Qt::black);
+    const QStringList components = background.split(QChar(' '), Qt::SkipEmptyParts);
+    if (components.size() >= 3)
+        backgroundColor = QColor(components[0].toInt(), components[1].toInt(),
+                                 components[2].toInt());
+
+    QImage canvas(pixelSize, QImage::Format_RGBA8888);
+    canvas.fill(backgroundColor);
+    const QImage wallpaper = path.isEmpty() ? QImage() : QImage(path);
+    if (!wallpaper.isNull()) {
+        QPainter painter(&canvas);
+        painter.setRenderHint(QPainter::SmoothPixmapTransform, true);
+        const QRectF bounds(QPointF(0, 0), QSizeF(pixelSize));
+
+        if (tiled) {
+            painter.drawTiledPixmap(bounds.toRect(), QPixmap::fromImage(wallpaper));
+        } else if (style == QStringLiteral("2") || style == QStringLiteral("22")) {
+            // 拉伸与跨屏壁纸；单显示器下跨屏等同于拉伸。
+            painter.drawImage(bounds, wallpaper);
+        } else if (style == QStringLiteral("0")) {
+            const QPointF topLeft((pixelSize.width() - wallpaper.width()) * .5,
+                                  (pixelSize.height() - wallpaper.height()) * .5);
+            painter.drawImage(topLeft, wallpaper);
+        } else {
+            const bool fill = style == QStringLiteral("10");
+            const qreal sx = pixelSize.width() / qreal(wallpaper.width());
+            const qreal sy = pixelSize.height() / qreal(wallpaper.height());
+            const qreal scale = fill ? qMax(sx, sy) : qMin(sx, sy);
+            const QSizeF scaled(wallpaper.width() * scale, wallpaper.height() * scale);
+            const QRectF target((pixelSize.width() - scaled.width()) * .5,
+                                (pixelSize.height() - scaled.height()) * .5,
+                                scaled.width(), scaled.height());
+            painter.drawImage(target, wallpaper);
+        }
+    }
+
+    s_sharedWallpaperCanvas = canvas;
+    s_sharedWallpaperSignature = setting.signature;
+    s_sharedWallpaperScreenName = screen->name();
+    s_sharedWallpaperPixelSize = pixelSize;
+    return s_sharedWallpaperCanvas;
+}
+
+QImage cropWallpaper(const QRect& area, qreal scale,
+                     const std::function<QImage(QScreen*)>& canvasForScreen)
+{
+    QImage result(QSize(qMax(1, qRound(area.width() * scale)), qMax(1, qRound(area.height() * scale))),
+                   QImage::Format_RGB32);
+    result.fill(Qt::black);
+    QPainter painter(&result);
+    // 超采样壁纸使用平滑缩放，避免最近邻放大产生重复像素块。
+    painter.setRenderHint(QPainter::SmoothPixmapTransform, true);
+    for (QScreen* screen : QGuiApplication::screens()) {
+        const QRect part = area.intersected(screen->geometry());
+        if (part.isEmpty())
+            continue;
+        const QImage canvas = canvasForScreen(screen);
+        const qreal sx = canvas.width() / qreal(screen->geometry().width());
+        const qreal sy = canvas.height() / qreal(screen->geometry().height());
+        painter.drawImage(QRectF((part.x() - area.x()) * scale, (part.y() - area.y()) * scale,
+                                 part.width() * scale, part.height() * scale), canvas,
+                          QRectF((part.x() - screen->geometry().x()) * sx,
+                                 (part.y() - screen->geometry().y()) * sy,
+                                 part.width() * sx, part.height() * sy));
+    }
+    return result;
+}
 
 QList<LiquidGlassWidget*> s_liveGlassWidgets;
 QPointer<QTimer> s_compositeRefreshTimer;
@@ -121,6 +211,12 @@ LiquidGlassWidget::LiquidGlassWidget(QWidget* parent)
     setAttribute(Qt::WA_TranslucentBackground);
     setAttribute(Qt::WA_ShowWithoutActivating);
     setAttribute(Qt::WA_OpaquePaintEvent, false);
+    connect(this, &QtGlassFlowScene::materialAccessibilityChanged, this, [this] {
+        ++m_captureGeneration;
+        m_compositeCaptureClock.invalidate();
+        updateRefreshRate();
+        if (isVisible()) captureDesktopBackdrop();
+    });
     setMouseTracking(true);
     setFixedSize(390, 238);
 
@@ -214,7 +310,8 @@ QImage LiquidGlassWidget::captureDesktopComposite(QScreen* screen, const QRect& 
 }
 
 void LiquidGlassWidget::requestDesktopComposite(const QRect& area,
-                                                 std::function<void(QImage)> completed)
+                                                 std::function<void(QImage)> completed,
+                                                 bool targetMayMove)
 {
     QScreen* screen = QGuiApplication::screenAt(area.center());
     if (!screen)
@@ -224,7 +321,7 @@ void LiquidGlassWidget::requestDesktopComposite(const QRect& area,
         return;
     }
     const qreal scale = screen->devicePixelRatio() * renderScale();
-    // 稳定面板只捕获当前矩形，无需为拖动预留额外背景区域。
+    // Only sample real screen pixels within the requested backdrop canvas.
     const QRect captureArea = area.intersected(screen->geometry());
     DesktopCapture::request(captureArea, scale, winId(), this,
         [this, area, captureArea, scale,
@@ -244,7 +341,7 @@ void LiquidGlassWidget::requestDesktopComposite(const QRect& area,
                 image = image.copy(crop.intersected(image.rect()));
             }
             completed(std::move(image));
-        });
+        }, 0, true, targetMayMove);
 }
 
 void LiquidGlassWidget::compositeDesktopGlass(QImage& image, const QRect& area, WId target)
@@ -254,9 +351,13 @@ void LiquidGlassWidget::compositeDesktopGlass(QImage& image, const QRect& area, 
 
 QImage LiquidGlassWidget::desktopWallpaper(const QRect& area, qreal scale)
 {
-    if (s_liveGlassWidgets.isEmpty() || area.isEmpty())
+    if (area.isEmpty())
         return {};
-    return s_liveGlassWidgets.first()->wallpaperBackdrop(area, scale);
+    const DesktopWallpaper setting = readDesktopWallpaper();
+    return cropWallpaper(area, scale, [&setting, scale](QScreen* screen) {
+        return sharedWallpaperCanvas(screen, setting,
+                                     wallpaperCanvasSize(screen, scale / screen->devicePixelRatio()));
+    });
 }
 
 void LiquidGlassWidget::compositeGlassWindows(QImage& image, const QRect& area,
@@ -455,7 +556,7 @@ void LiquidGlassWidget::updateRefreshRate()
     observeFrames = isVisible() && !isMinimized() && m_desktopCaptureEnabled && m_liveBackdropEnabled
                     && !lowPower && !wallpaperOnlyWhenIdle() && !desktopDrag
                     && !m_dragging && !m_systemCaptureActive && !occluded
-                    && m_frameNotificationsEnabled;
+                    && m_frameNotificationsEnabled && !centerUsesOpaqueMaterial();
 #endif
     if (m_frameListenerActive != observeFrames) {
         m_frameListenerActive = observeFrames;
@@ -587,80 +688,13 @@ void LiquidGlassWidget::moveToDesktopCorner(int margin)
 bool LiquidGlassWidget::rebuildWallpaperCanvas(QScreen* screen)
 {
     const DesktopWallpaper setting = readDesktopWallpaper();
-    const QString& path = setting.path;
-    const QString& style = setting.style;
-    const bool tiled = setting.tiled;
-    const QString& background = setting.background;
-
-    const qreal dpr = screen->devicePixelRatio();
-    const QSize nativeSize(qMax(1, qRound(screen->size().width() * dpr)),
-                           qMax(1, qRound(screen->size().height() * dpr)));
-    // 超采样画质使用相应分辨率的壁纸源，避免仅放大低分辨率图像。
-    const int kBackdropMaxDimension = qRound(2560 * qMax<qreal>(1.0, renderScale()));
-    const qreal canvasScale = qMin<qreal>(1.0,
-        kBackdropMaxDimension / qreal(qMax(nativeSize.width(), nativeSize.height())));
-    const QSize pixelSize(qMax(1, qRound(nativeSize.width() * canvasScale)),
-                          qMax(1, qRound(nativeSize.height() * canvasScale)));
-    const QString signature = setting.signature;
-    if (!m_wallpaperCanvas.isNull() && signature == m_wallpaperSignature
-        && screen->name() == m_wallpaperScreenName
-        && pixelSize == m_wallpaperPixelSize) {
+    const QSize pixelSize = wallpaperCanvasSize(screen, renderScale());
+    if (!m_wallpaperCanvas.isNull() && setting.signature == m_wallpaperSignature
+        && screen->name() == m_wallpaperScreenName && pixelSize == m_wallpaperPixelSize)
         return false;
-    }
 
-    if (!s_sharedWallpaperCanvas.isNull()
-        && signature == s_sharedWallpaperSignature
-        && screen->name() == s_sharedWallpaperScreenName
-        && pixelSize == s_sharedWallpaperPixelSize) {
-        m_wallpaperCanvas = s_sharedWallpaperCanvas;
-        m_wallpaperSignature = s_sharedWallpaperSignature;
-        m_wallpaperScreenName = s_sharedWallpaperScreenName;
-        m_wallpaperPixelSize = s_sharedWallpaperPixelSize;
-        return true;
-    }
-
-    QColor backgroundColor(Qt::black);
-    const QStringList components = background.split(QChar(' '), Qt::SkipEmptyParts);
-    if (components.size() >= 3)
-        backgroundColor = QColor(components[0].toInt(), components[1].toInt(),
-                                 components[2].toInt());
-
-    QImage canvas(pixelSize, QImage::Format_RGBA8888);
-    canvas.fill(backgroundColor);
-    const QImage wallpaper = path.isEmpty() ? QImage() : QImage(path);
-    if (!wallpaper.isNull()) {
-        QPainter painter(&canvas);
-        painter.setRenderHint(QPainter::SmoothPixmapTransform, true);
-        const QRectF bounds(QPointF(0, 0), QSizeF(pixelSize));
-
-        if (tiled) {
-            painter.drawTiledPixmap(bounds.toRect(), QPixmap::fromImage(wallpaper));
-        } else if (style == QStringLiteral("2") || style == QStringLiteral("22")) {
-            // 拉伸与跨屏壁纸；单显示器下跨屏等同于拉伸。
-            painter.drawImage(bounds, wallpaper);
-        } else if (style == QStringLiteral("0")) {
-            const QPointF topLeft((pixelSize.width() - wallpaper.width()) * .5,
-                                  (pixelSize.height() - wallpaper.height()) * .5);
-            painter.drawImage(topLeft, wallpaper);
-        } else {
-            const bool fill = style == QStringLiteral("10");
-            const qreal sx = pixelSize.width() / qreal(wallpaper.width());
-            const qreal sy = pixelSize.height() / qreal(wallpaper.height());
-            const qreal scale = fill ? qMax(sx, sy) : qMin(sx, sy);
-            const QSizeF scaled(wallpaper.width() * scale, wallpaper.height() * scale);
-            const QRectF target((pixelSize.width() - scaled.width()) * .5,
-                                (pixelSize.height() - scaled.height()) * .5,
-                                scaled.width(), scaled.height());
-            painter.drawImage(target, wallpaper);
-        }
-    }
-
-    s_sharedWallpaperCanvas = canvas;
-    s_sharedWallpaperSignature = signature;
-    s_sharedWallpaperScreenName = screen->name();
-    s_sharedWallpaperPixelSize = pixelSize;
-    m_wallpaperCanvas = s_sharedWallpaperCanvas;
-    m_wallpaperSignature = signature;
+    m_wallpaperCanvas = sharedWallpaperCanvas(screen, setting, pixelSize);
+    m_wallpaperSignature = setting.signature;
     m_wallpaperScreenName = screen->name();
     m_wallpaperPixelSize = pixelSize;
     return true;
@@ -945,7 +979,8 @@ void LiquidGlassWidget::updateCompositeCrop()
 
 void LiquidGlassWidget::captureDesktopBackdrop()
 {
-    if (!m_desktopCaptureEnabled || !isVisible() || isMinimized() || m_systemCaptureActive)
+    if (!m_desktopCaptureEnabled || !isVisible() || isMinimized() || m_systemCaptureActive
+        || centerUsesOpaqueMaterial())
         return;
     // 换壁纸不会产生窗口层级事件，先确认下方壁纸是否还是同一张。
     const quint64 epoch = wallpaperEpoch();
@@ -1000,30 +1035,14 @@ void LiquidGlassWidget::captureDesktopBackdrop()
 
 QImage LiquidGlassWidget::wallpaperBackdrop(const QRect& area, qreal scale)
 {
-    QImage result(QSize(qMax(1, qRound(area.width() * scale)), qMax(1, qRound(area.height() * scale))),
-                   QImage::Format_RGB32);
-    result.fill(Qt::black);
-    QPainter painter(&result);
-    // 超采样壁纸使用平滑缩放，避免最近邻放大产生重复像素块。
-    painter.setRenderHint(QPainter::SmoothPixmapTransform, true);
-    for (QScreen* screen : QGuiApplication::screens()) {
-        const QRect part = area.intersected(screen->geometry());
-        if (part.isEmpty())
-            continue;
+    return cropWallpaper(area, scale, [this](QScreen* screen) {
         if (screen->name() != m_wallpaperScreenName || m_wallpaperCanvas.isNull()
             || !m_wallpaperRefreshClock.isValid() || m_wallpaperRefreshClock.elapsed() >= 1000) {
             rebuildWallpaperCanvas(screen);
             m_wallpaperRefreshClock.restart();
         }
-        const qreal sx = m_wallpaperCanvas.width() / qreal(screen->geometry().width());
-        const qreal sy = m_wallpaperCanvas.height() / qreal(screen->geometry().height());
-        painter.drawImage(QRectF((part.x() - area.x()) * scale, (part.y() - area.y()) * scale,
-                                 part.width() * scale, part.height() * scale), m_wallpaperCanvas,
-                          QRectF((part.x() - screen->geometry().x()) * sx,
-                                 (part.y() - screen->geometry().y()) * sy,
-                                 part.width() * sx, part.height() * sy));
-    }
-    return result;
+        return m_wallpaperCanvas;
+    });
 }
 
 void LiquidGlassWidget::resizeEvent(QResizeEvent* event)

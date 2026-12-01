@@ -34,6 +34,7 @@ class ShellSurface : public LiquidGlassWidget {
                 bool enabled = true);
     int hitAt(const QPointF &point) const;
     void setHoveredHit(int index);
+    void cancelPressedHit() { m_pressedId.clear(); }
     void label(QPainter &p, const QRectF &rect, const QString &text, int pixels = 14,
                bool bold = false, const QColor &color = {},
                int flags = Qt::AlignLeft | Qt::AlignVCenter) const;

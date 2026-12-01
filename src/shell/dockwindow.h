@@ -3,6 +3,7 @@
 #include "shellsurface.h"
 #include <QElapsedTimer>
 #include <QPointer>
+#include <QRegion>
 #include <QTimer>
 class WindowModel;
 class LiquidGlassMenu;
@@ -52,10 +53,13 @@ class DockWindow final : public ShellSurface {
         int group = 0;
     };
     void layoutItems();
+    void coverComposedFrame();
+    void commitInputRegion(const QRegion &nativeRegion);
     bool updateMagnification(bool inside);
     void resetMagnification();
     qreal scaledMetric(const char *key) const;
     QRect folderStackAnchor(int index);
+    bool popupHoldsMagnification() const;
     void updateTooltip();
     void animate();
     void tick();
@@ -88,13 +92,15 @@ class DockWindow final : public ShellSurface {
     QVector<Item> m_items, m_retiringItems;
     QVector<QRectF> m_separators, m_separatorOrigins;
     QRectF m_shelfOrigin;
-    QTimer m_tick, m_edgePoll, m_folderSpring;
+    QTimer m_tick, m_edgePoll, m_folderSpring, m_inputRegionSettle;
     QString m_dropFolder, m_reorderId, m_reorderBefore, m_draggedId;
     QElapsedTimer m_left, m_itemTransition, m_visibilityClock, m_zoomClock;
     qreal m_base = 0, m_magnification = 1, m_visible = 1, m_visibilityTarget = 1;
     qreal m_visibilityStart = 1, m_visibilityDurationMs = 0;
     int m_position = 0, m_hovered = -1, m_pressed = -1;
     QRectF m_shelf, m_restShelf;
+    QRegion m_inputRegion, m_renderedInputRegion, m_composedInputRegion, m_nativeInputRegion;
+    WId m_inputRegionWindow = 0;
     qreal m_shelfRadius = 0;
     qreal m_layoutPointer = 0, m_zoomLevel = 0, m_itemProgress = 1;
     bool m_hoverInputValid = false;

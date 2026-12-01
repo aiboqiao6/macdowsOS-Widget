@@ -36,6 +36,8 @@ struct Sample {
     int bottom = -1;
     int runs = 0;
     int nonBackgroundRows = 0;
+    int nonBackgroundTop = -1;
+    int nonBackgroundBottom = -1;
     int heartbeat = -1;
     bool dwmTimingValid = false;
     quint64 dwmFrame = 0;
@@ -114,8 +116,13 @@ void readFrame(State &state, const capture::Direct3D11CaptureFrame &frame) {
                 g += row[x * 4 + 1];
                 r += row[x * 4 + 2];
             }
-            if (std::abs(r / 3 - 16) > 8 || std::abs(g / 3 - 208) > 8 || std::abs(b / 3 - 160) > 8)
+            if (std::abs(r / 3 - 16) > 8 || std::abs(g / 3 - 208) > 8 || std::abs(b / 3 - 160) > 8) {
+                const int desktopY = state.desktopTop + state.top + y;
+                if (sample.nonBackgroundRows == 0)
+                    sample.nonBackgroundTop = desktopY;
                 ++sample.nonBackgroundRows;
+                sample.nonBackgroundBottom = desktopY;
+            }
             if (state.heartbeatY >= 0 && state.desktopTop + state.top + y == state.heartbeatY &&
                 std::max({r, g, b}) - std::min({r, g, b}) <= 9)
                 sample.heartbeat = (r + g + b) / 9;
@@ -236,7 +243,9 @@ int captureColumn(const QStringList &arguments) {
         for (const auto &s : state->samples)
             samples.append(QJsonObject{{"qpc100ns", QString::number(s.stamp)},
                 {"markerTop", s.top}, {"markerBottom", s.bottom}, {"runs", s.runs},
-                {"nonBackgroundRows", s.nonBackgroundRows}, {"heartbeat", s.heartbeat}, {"copyMs", s.copyMs},
+                {"nonBackgroundRows", s.nonBackgroundRows}, {"nonBackgroundTop", s.nonBackgroundTop},
+                {"nonBackgroundBottom", s.nonBackgroundBottom},
+                {"heartbeat", s.heartbeat}, {"copyMs", s.copyMs},
                 {"dwmTimingValid", s.dwmTimingValid}, {"dwmFrame",QString::number(s.dwmFrame)},
                 {"dwmRefresh",QString::number(s.dwmRefresh)}, {"dwmComposeQpc100ns",QString::number(s.dwmCompose100ns)},
                 {"timingQueryMs",s.timingQueryMs}});

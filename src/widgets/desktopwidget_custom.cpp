@@ -92,7 +92,8 @@ bool DesktopWidget::saveCustomDefinition(const CustomWidgets::Definition& defini
         QScreen* screen = QGuiApplication::screenAt(widget->geometry().center());
         if (!screen) screen = QGuiApplication::primaryScreen();
         const QRect area = screen ? screen->availableGeometry() : QRect();
-        const QRect requested(widget->pos(), cardSize(CardKind::Custom, checked.variant, widget->m_widgetScale, area));
+        const QRect requested(widget->pos(), cardSize(CardKind::Custom, checked.variant,
+                                                       widget->m_widgetScale, area, true));
         const QRect target = area.contains(requested) && !overlapsVisibleWidget(requested, widget) ? requested
             : nearestGridRect(CardKind::Custom, checked.variant, widget->pos(), widget->m_widgetScale, widget);
         if (!target.isValid()) {

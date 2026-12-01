@@ -3,6 +3,7 @@
 #include "shellpreferences.h"
 #include <QApplication>
 #include <QFile>
+#include <QHash>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -13,11 +14,13 @@
 #include <QtConcurrent/QtConcurrentRun>
 #ifdef Q_OS_WIN
 #include <qt_windows.h>
+#include <shobjidl.h>
 #include <wtsapi32.h>
 #pragma comment(lib, "Wtsapi32.lib")
 #include <winrt/Windows.ApplicationModel.h>
 #include <winrt/Windows.Foundation.Collections.h>
 #include <winrt/Windows.Foundation.h>
+#include <winrt/Windows.Storage.Streams.h>
 #include <winrt/Windows.UI.Notifications.Management.h>
 #include <winrt/Windows.UI.Notifications.h>
 #endif
@@ -132,6 +135,30 @@ NotificationStore::~NotificationStore() {
 bool NotificationStore::showsPreviews() const {
     const int mode = ShellPreferences::instance()->value(previewSetting, Always).toInt();
     return mode == Always || (mode == WhenUnlocked && m_sessionUnlocked);
+}
+
+bool NotificationStore::localAlertsMuted() {
+    return ShellPreferences::instance()->value(muteUntilSetting).toLongLong()
+        > QDateTime::currentMSecsSinceEpoch();
+}
+
+bool NotificationStore::openSource(const DesktopNotification &notice) {
+#ifdef Q_OS_WIN
+    if (!notice.system || notice.appId.isEmpty())
+        return false;
+    IApplicationActivationManager *manager = nullptr;
+    if (FAILED(CoCreateInstance(CLSID_ApplicationActivationManager, nullptr, CLSCTX_LOCAL_SERVER,
+                                IID_PPV_ARGS(&manager))))
+        return false;
+    DWORD process = 0;
+    const auto appId = notice.appId.toStdWString();
+    const HRESULT result = manager->ActivateApplication(appId.c_str(), nullptr, AO_NONE, &process);
+    manager->Release();
+    return SUCCEEDED(result);
+#else
+    Q_UNUSED(notice);
+    return false;
+#endif
 }
 
 void NotificationStore::setSessionUnlocked(bool unlocked) {
@@ -273,6 +300,7 @@ NotificationStore::Read NotificationStore::readSystem(
         }
         if (cancelled()) return {};
         const auto items = listener.GetNotificationsAsync(NotificationKinds::Toast).get();
+        QHash<QString, QImage> icons;
         for (auto item : items) {
             if (cancelled()) return {};
             if (result.items.size() >= 100)
@@ -280,10 +308,33 @@ NotificationStore::Read NotificationStore::readSystem(
             DesktopNotification n;
             n.id = "system:" + QString::number(item.Id());
             n.system = true;
-            n.app = QString::fromWCharArray(item.AppInfo().DisplayInfo().DisplayName().c_str());
-            n.appId = QString::fromWCharArray(item.AppInfo().AppUserModelId().c_str());
+            const auto app = item.AppInfo();
+            const auto display = app.DisplayInfo();
+            n.app = QString::fromWCharArray(display.DisplayName().c_str());
+            n.appId = QString::fromWCharArray(app.AppUserModelId().c_str());
             n.time = QDateTime::fromSecsSinceEpoch(winrt::clock::to_time_t(item.CreationTime()));
-            n.icon = QImage(":/desktop/application.png");
+            auto icon = icons.constFind(n.appId);
+            if (icon == icons.cend()) {
+                QImage image;
+                try {
+                    constexpr float logoPixels = 64.f;
+                    if (const auto logo = display.GetLogo({logoPixels, logoPixels})) {
+                        const auto stream = logo.OpenReadAsync().get();
+                        if (stream.Size() > 0 && stream.Size() <= 1024 * 1024) {
+                            winrt::Windows::Storage::Streams::DataReader reader(stream.GetInputStreamAt(0));
+                            const auto size = reader.LoadAsync(uint32_t(stream.Size())).get();
+                            QByteArray bytes(int(size), Qt::Uninitialized);
+                            auto *data = reinterpret_cast<uint8_t*>(bytes.data());
+                            reader.ReadBytes(winrt::array_view<uint8_t>(data, data + size));
+                            image = QImage::fromData(bytes);
+                        }
+                    }
+                } catch (const winrt::hresult_error &) {
+                    // Desktop senders may publish a toast without an accessible app logo.
+                }
+                icon = icons.insert(n.appId, image.isNull() ? QImage(":/desktop/application.png") : image);
+            }
+            n.icon = *icon;
             auto binding =
                 item.Notification().Visual().GetBinding(KnownNotificationBindings::ToastGeneric());
             if (binding) {

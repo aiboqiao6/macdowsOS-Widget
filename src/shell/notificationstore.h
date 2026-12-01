@@ -24,9 +24,12 @@ class NotificationStore final : public QObject {
     explicit NotificationStore(QObject *parent = nullptr);
     ~NotificationStore() override;
     static constexpr auto previewSetting = "shell/notifications/previews";
+    static constexpr auto muteUntilSetting = "shell/notifications/muteUntil";
     enum PreviewMode { Always = 0, WhenUnlocked = 1, Never = 2 };
     QVector<DesktopNotification> notifications() const;
     bool showsPreviews() const;
+    static bool localAlertsMuted();
+    static bool openSource(const DesktopNotification &);
     void post(const QString &title, const QString &body, const QString &threadId = {});
     void clear(const QString &id);
     void clearNotifications(const QSet<QString> &ids);

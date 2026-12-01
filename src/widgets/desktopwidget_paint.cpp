@@ -58,5 +58,12 @@ void DesktopWidget::paintOverlay(QPainter& painter)
     }
     }
     CardInk::setDark(previousInk);
+    if (m_shellDimmed) {
+        // Lowering native opacity exposes bright wallpaper and washes out the
+        // card. Darken the completed RGB while preserving its existing alpha.
+        painter.setOpacity(1);
+        painter.setCompositionMode(QPainter::CompositionMode_SourceAtop);
+        painter.fillPath(cardClip, QColor(0, 0, 0, 82));
+    }
     painter.restore();
 }

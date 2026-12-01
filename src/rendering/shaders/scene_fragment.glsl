@@ -15,6 +15,7 @@ uniform vec2 u_objCenter;     // 标准化设备坐标，范围为负一到一�
 uniform vec2 u_objHalfSize;   // 标准化设备坐标下的半尺寸。
 uniform vec2 u_objHalfSizePx; // 原生像素半尺寸。
 uniform float u_cornerRadiusPx;
+uniform float u_bottomCornerRadiusPx;
 uniform bool u_squareCorners;
 uniform float u_powerFactor;
 uniform vec2 u_objectRotation; // cos/sin of clockwise widget-space angle
@@ -51,6 +52,11 @@ uniform float u_milk;         // 亮色模式把表面抬成白色磨砂的强�
 uniform bool u_lightSurface;  // 允许当前宿主使用亮色底板
 
 uniform vec4 u_userTint;
+uniform vec3 u_desktopClearTone; // luminance gain, neutral lift, chroma gain
+uniform float u_desktopDarkSideReflectionReduction;
+uniform vec4 u_desktopDarkOuterReflection;
+uniform vec4 u_galleryDarkClearUpperTint;
+uniform vec4 u_galleryDarkClearLowerTint;
 uniform bool u_wallpaperTintEnabled;
 vec4 applyUserStyle(vec4 color) {
     if (!u_wallpaperTintEnabled) {
@@ -62,6 +68,57 @@ vec4 applyUserStyle(vec4 color) {
         color.rgb=mix(color.rgb, u_userTint.rgb*(0.22+light*0.85), u_userTint.a);
     }
     return color;
+}
+
+vec3 decodeSrgb(vec3 rgb) {
+    return mix(rgb / 12.92, pow((rgb + 0.055) / 1.055, vec3(2.4)), step(vec3(0.04045), rgb));
+}
+vec3 encodeSrgb(vec3 linear) {
+    linear = clamp(linear, 0.0, 1.0);
+    return mix(linear * 12.92, 1.055 * pow(linear, vec3(1.0 / 2.4)) - 0.055,
+               step(vec3(0.0031308), linear));
+}
+vec3 desktopClearTransmission(vec3 srgb) {
+    // D65 linear RGB primary conversion. The measured tone transform runs on
+    // encoded Display P3, so clipping belongs inside that working color space.
+    const mat3 srgbToP3 = mat3(0.822462, 0.033194, 0.017083,
+                               0.177538, 0.966806, 0.072397,
+                               0.000000, 0.000000, 0.910520);
+    const mat3 p3ToSrgb = mat3(1.224940, -0.042057, -0.019638,
+                             -0.224940,  1.042057, -0.078636,
+                              0.000000,  0.000000,  1.098274);
+    vec3 p3 = encodeSrgb(srgbToP3 * decodeSrgb(srgb));
+    float luma = dot(p3, vec3(0.2126, 0.7152, 0.0722));
+    vec3 transmitted = vec3(luma * u_desktopClearTone.x + u_desktopClearTone.y)
+                      + (p3 - vec3(luma)) * u_desktopClearTone.z;
+    return encodeSrgb(p3ToSrgb * decodeSrgb(clamp(transmitted, 0.0, 1.0)));
+}
+
+vec3 desktopFrostedTransmission(vec3 backdrop) {
+    const vec3 weights = vec3(0.2126, 0.7152, 0.0722);
+    float luma = dot(backdrop, weights);
+    vec3 chroma = backdrop - vec3(luma);
+    vec3 color = u_darkMode
+        ? chroma * 0.65 + vec3(luma * 0.30) + vec3(0.010, 0.012, 0.017)
+        : chroma * 0.99 + vec3(luma * 0.60) + vec3(0.145, 0.145, 0.154);
+    float knee = u_darkMode ? 40.0 : 105.0;
+    float range = u_darkMode ? 28.0 : 70.0;
+    float rolloff = smoothstep(knee / 255.0, (knee + range) / 255.0, dot(color, weights));
+    vec3 tint = u_darkMode ? vec3(0.0, 1.0, 1.0) : vec3(-2.0, 1.0, 1.0);
+    vec3 compression = u_darkMode ? vec3(2.0, 4.0, 5.0) : vec3(6.0);
+    color += (tint - compression * rolloff) / 255.0;
+    float level = dot(color, weights) * 255.0;
+    float coolChroma = max(0.0, level - color.r * 255.0);
+    float lightLevel = clamp((level - (u_darkMode ? 15.0 : 61.0))
+                             / (u_darkMode ? 38.0 : 94.0), 0.0, 1.0);
+    vec3 correction = u_darkMode
+        ? mix(vec3(-3.7, 1.3, 1.8), vec3(-5.0, -2.3, -2.2), lightLevel)
+            + vec3(0.19, 0.0, -0.04) * coolChroma
+        : mix(vec3(0.4, 4.9, 4.1), vec3(-5.8, -5.9, -7.4), lightLevel);
+    float highlightRetention = u_darkMode ? smoothstep(42.0, 66.0, level)
+                                          : smoothstep(105.0, 152.0, level);
+    vec3 midtoneTint = u_darkMode ? vec3(0.0, -3.0, -4.6) : vec3(-1.0, -5.7, -7.5);
+    return color + (correction + midtoneTint * (1.0 - highlightRetention)) / 255.0;
 }
 
 // 超椭圆 SDF —— 形状基础
@@ -93,9 +150,81 @@ vec3 dockSampleColor(vec3 rgb) {
 
 #ifdef CONTEXT_MENU
 uniform bool u_controlCenterComposition;
+uniform bool u_notificationComposition;
+uniform bool u_centerOpaque;
+uniform vec4 u_centerOpaqueColor;
+uniform bool u_notificationCard;
+uniform vec4 u_notificationFace; // Black, white, tint opacity, blur-fill opacity.
+uniform float u_notificationBlurFillRadius;
+uniform vec4 u_notificationTint;
+uniform vec4 u_notificationRim;
+uniform vec2 u_notificationOptics;
+uniform float u_notificationSubdued;
+uniform vec4 u_menuMaterialRim;
+uniform float u_menuMaterialRimWidth;
 uniform vec4 u_controlRefraction;
 uniform vec4 u_controlRefractionMix;
 uniform vec4 u_controlYcc;
+uniform vec4 u_controlContrastInk;
+uniform float u_controlContrastWidth;
+uniform vec4 u_controlSpecular; // height/effect offset in physical pixels, cos(spread), amount
+uniform float u_controlSpecularBias;
+uniform sampler2D u_controlOriginalTex;
+uniform bool u_controlOriginalFlipY;
+uniform bool u_controlMipsEnabled;
+uniform sampler2D u_controlMips[7]; // levels 1..7, level 0 remains u_blurredTex
+uniform float u_controlMaxLod;
+uniform float u_controlBlurRadius; // source texels, including backdrop scale and DPR once
+uniform vec4 u_controlBlurAlpha; // opacity0, then three adjacent opacity differences
+uniform vec4 u_controlBlurDistances; // signed contour distances in physical pixels
+float controlBlurRamp(float distance, float begin, float end) {
+    // Constant native profiles contain coincident thresholds; never multiply zero by a NaN.
+    if (abs(end - begin) < .000001) return step(begin, distance);
+    return clamp((distance - begin) / (end - begin), 0.0, 1.0);
+}
+vec4 controlMip(vec2 uv, float level) {
+    // Constant sampler indices keep the native LOD operation available on OpenGL 2.1.
+    if (level < .5) return texture2D(u_blurredTex, uv);
+    if (level < 1.5) return texture2D(u_controlMips[0], uv);
+    if (level < 2.5) return texture2D(u_controlMips[1], uv);
+    if (level < 3.5) return texture2D(u_controlMips[2], uv);
+    if (level < 4.5) return texture2D(u_controlMips[3], uv);
+    if (level < 5.5) return texture2D(u_controlMips[4], uv);
+    if (level < 6.5) return texture2D(u_controlMips[5], uv);
+    return texture2D(u_controlMips[6], uv);
+}
+vec4 glassSampleRadius(vec2 ndc, float radius) {
+    vec2 uv = backdropUV(ndc);
+    if (!u_controlMipsEnabled) return texture2D(u_blurredTex, uv);
+    float lod = clamp(log2(radius < 2.0 ? 1.0 + .5 * radius : radius), 0.0, u_controlMaxLod);
+    float low = floor(lod);
+    return mix(controlMip(uv, low), controlMip(uv, min(low + 1.0, u_controlMaxLod)), lod - low);
+}
+vec4 controlBlurredSample(vec2 ndc, float refractedDistance) {
+    // Native AIR SSA 313-370 / 513-535: resolve the profile at each refracted position.
+    vec3 ramps = vec3(controlBlurRamp(refractedDistance, u_controlBlurDistances.x, u_controlBlurDistances.y),
+        controlBlurRamp(refractedDistance, u_controlBlurDistances.y, u_controlBlurDistances.z),
+        controlBlurRamp(refractedDistance, u_controlBlurDistances.z, u_controlBlurDistances.w));
+    float radius = max(0.0, u_controlBlurRadius * (u_controlBlurAlpha.x - dot(u_controlBlurAlpha.yzw, ramps)));
+    return glassSampleRadius(ndc, radius);
+}
+
+// QuartzCore glass_background_sdf_all_lpf, key/fill weight SSA 31-106.
+float controlSpecularWeight(float signedDistance, float pixelWidth, vec2 normal) {
+    float height = max(.000001, u_controlSpecular.x);
+    float shifted = signedDistance + u_controlSpecular.y;
+    float outsideDepth = -shifted;
+    if (shifted >= pixelWidth * .5 || outsideDepth >= height + pixelWidth * .5) return 0.0;
+    float ramp = 1.0 - clamp(outsideDepth / height, 0.0, 1.0);
+    float profile = mix(ramp > 0.0 ? 1.0 : 0.0, ramp, .75);
+    profile *= clamp((shifted + height) / pixelWidth + .5, 0.0, 1.0)
+        * clamp(outsideDepth / pixelWidth + .5, 0.0, 1.0);
+    // The native sin/cos conversion maps pi/2 to (1,0); opposite lobes use +/- dot.
+    vec2 lobes = clamp((vec2(normal.x, -normal.x) - u_controlSpecular.z)
+        / max(.000001, 1.0 - u_controlSpecular.z), 0.0, 1.0) * profile;
+    lobes /= 1.0 + u_controlSpecular.w * (1.0 - lobes);
+    return lobes.x + lobes.y;
+}
 uniform bool u_appKitMenuComposition;
 uniform vec4 u_menuBackdropFill;
 uniform float u_menuBackdropSaturation;
@@ -255,12 +384,19 @@ void main() {
         return;
     }
 #endif
-    if (coverage <= 0.0)
-        discard;
+#ifdef CONTEXT_MENU
+    if (coverage <= 0.0 && !(u_controlCenterComposition && u_materialStyle == 0)) discard;
+#else
+    if (coverage <= 0.0) discard;
+#endif
 
 #ifdef CONTEXT_MENU
-    if (u_controlCenterComposition && u_materialStyle == 0) {
-        // ControlCenterRecipe (macOS 26B131), resolved native two-lobe refraction.
+    if (u_centerOpaque) {
+        gl_FragColor = vec4(u_centerOpaqueColor.rgb, coverage * u_opacity);
+        return;
+    }
+    if ((u_controlCenterComposition || u_notificationComposition) && u_materialStyle == 0) {
+        // QuartzCore two-lobe geometry, shared by Control Center and notification cards.
         vec3 contour = continuousRoundedBox(localPx, u_objHalfSizePx, u_cornerRadiusPx);
         vec2 outward = contour.yz;
         if (u_objectRotation.x != 1.0 || u_objectRotation.y != 0.0)
@@ -268,17 +404,62 @@ void main() {
                            u_objectRotation.x * outward.y - u_objectRotation.y * outward.x);
         vec2 normalNdc = outward * u_objHalfSize / u_objHalfSizePx;
         vec2 t = clamp(distPx / max(u_controlRefraction.xy, vec2(.0001)), 0.0, 1.0);
-        vec2 displacement = u_controlRefraction.zw * (1.0 - sqrt(t * (2.0 - t)));
+        vec2 displacement = u_controlRefraction.zw * (1.0 - sqrt(t * (2.0 - t)))
+            * step(vec2(.000001), u_controlRefraction.xy);
         vec2 base = objectWorld(localP);
-        vec3 inner = texture2D(u_blurredTex, backdropUV(base + normalNdc * displacement.x)).rgb;
+        vec4 inner = controlBlurredSample(base + normalNdc * displacement.x, -distPx + displacement.x);
+        // Native AIR SSA 421-430: undo premultiplication for the inner refraction only.
+        inner = vec4(inner.rgb / max(inner.a, .000001), 1.0);
         float weight = u_controlRefractionMix.z * clamp((-distPx - u_controlRefractionMix.x)
             / max(.0001, u_controlRefractionMix.y - u_controlRefractionMix.x), 0.0, 1.0);
-        vec3 outer = texture2D(u_blurredTex, backdropUV(base + normalNdc * displacement.y)).rgb;
-        vec3 source = mix(inner, outer, weight);
-        float luma = dot(source, vec3(.2126, .7152, .0722));
-        vec3 saturated = mix(vec3(luma), source, u_controlYcc.z);
+        vec4 outer = controlBlurredSample(base + normalNdc * displacement.y, -distPx + displacement.y);
+        vec4 source = mix(inner, outer, weight);
+        if (u_notificationComposition) {
+            if (u_notificationCard) {
+                vec4 blurFill = glassSampleRadius(base, u_notificationBlurFillRadius);
+                vec3 face = source.rgb / max(source.a, .000001);
+                vec3 fill = blurFill.rgb / max(blurFill.a, .000001);
+                vec3 transmitted = mix(face, u_darkMode ? min(face, fill) : max(face, fill), u_notificationFace.w);
+                vec3 color = mix(vec3(u_notificationFace.x), vec3(u_notificationFace.y), transmitted);
+                color = mix(color, vec3(1.0), u_notificationFace.z);
+                float specular = controlSpecularWeight(-distPx, nativeWidth, outward);
+                color *= 1.0 + u_controlSpecularBias * specular * (3.0 - 2.0 * color);
+                gl_FragColor = applyUserStyle(vec4(clamp(color, 0.0, 1.0), coverage * source.a * u_opacity));
+                return;
+            }
+            source = controlBlurredSample(base, -distPx);
+            source.rgb /= max(source.a, .000001);
+            float luminance = dot(source.rgb, vec3(.2126, .7152, .0722));
+            float saturation = mix(u_notificationOptics.y, 1.0, u_notificationSubdued);
+            vec3 transmitted = mix(vec3(luminance), source.rgb, saturation);
+            vec3 color = mix(transmitted, u_notificationTint.rgb, u_notificationTint.a);
+            float depth = max(distPx, 0.0) / max(u_devicePixelRatio, 1.0);
+            float rim = 1.0 - smoothstep(0.0, u_notificationOptics.x, depth);
+            float direction = mix(0.55, 1.0, max(outward.y, 0.0));
+            color = mix(color, u_notificationRim.rgb,
+                        rim * direction * u_notificationRim.a * (1.0 - u_notificationSubdued));
+            gl_FragColor = applyUserStyle(vec4(color, coverage * source.a * u_opacity));
+            return;
+        }
+        float luma = dot(source.rgb, vec3(.2126, .7152, .0722));
+        vec3 saturated = mix(vec3(luma), source.rgb, u_controlYcc.z);
         vec3 color = clamp(vec3(u_controlYcc.x) + saturated * (u_controlYcc.y - u_controlYcc.x), 0.0, 1.0);
-        gl_FragColor = applyUserStyle(vec4(color, coverage * u_opacity));
+        float specular = controlSpecularWeight(-distPx, nativeWidth, outward);
+        float faceAlpha = coverage * source.a;
+        float alpha = faceAlpha + (1.0 - faceAlpha) * specular;
+        if (alpha <= .000001) discard;
+        // Native SSA 827-853: shade the composited edge, then recover straight RGB for Qt blending.
+        vec2 originalUV = backdropUV(base);
+        if (u_controlOriginalFlipY) originalUV.y = 1.0 - originalUV.y;
+        vec3 original = texture2D(u_controlOriginalTex, originalUV).rgb;
+        vec3 composite = original * (1.0 - faceAlpha) + color * coverage;
+        vec3 biased = composite * (1.0 + u_controlSpecularBias * specular * (3.0 - 2.0 * composite));
+        color = clamp((biased - (1.0 - alpha) * original) / alpha, 0.0, 1.0);
+        if (u_controlContrastWidth > 0.0) {
+            float border = coverage * (1.0 - clamp(.5 + (distPx - u_controlContrastWidth) / nativeWidth, 0.0, 1.0));
+            color = mix(color, u_controlContrastInk.rgb, border);
+        }
+        gl_FragColor = applyUserStyle(vec4(color, alpha * u_opacity));
         return;
     }
     if (u_appKitMenuComposition && u_materialStyle == 0) {
@@ -297,6 +478,9 @@ void main() {
         vec3 color = mix(saturated, u_menuBackdropFill.rgb, u_menuBackdropFill.a);
         color = u_darkMode ? max(color, vec3(u_menuBackdropLimit))
                            : min(color, vec3(u_menuBackdropLimit));
+        float rim = u_menuMaterialRimWidth > 0.0
+            ? 1.0 - smoothstep(0.0, max(nativeWidth, u_menuMaterialRimWidth), max(0.0, distPx)) : 0.0;
+        color = mix(color, u_menuMaterialRim.rgb, rim * u_menuMaterialRim.a);
         gl_FragColor = applyUserStyle(vec4(color, coverage * u_opacity));
         return;
     }
@@ -375,7 +559,8 @@ void main() {
     if (boxContour) {
         float scalePx = max(min(u_objHalfSizePx.x, u_objHalfSizePx.y), 1.0);
         vec2 localPx = localP * u_objHalfSizePx;
-        d = sdObject(localPx, sdRoundedBox(localPx, u_objHalfSizePx, u_cornerRadiusPx)) / scalePx;
+        float radius = localPx.y < 0.0 ? u_bottomCornerRadiusPx : u_cornerRadiusPx;
+        d = sdObject(localPx, sdRoundedBox(localPx, u_objHalfSizePx, radius)) / scalePx;
     } else {
         d = sdSuperellipse(localP, u_powerFactor, 1.0);
     }
@@ -544,59 +729,20 @@ void main() {
     if (desktopCard || gallery) {
         float frost = 1.0 - u_liquidGlassTransparency;
         if (desktopCard) {
-            float luma = dot(color.rgb, vec3(0.2126, 0.7152, 0.0722));
-            // 独立校准亮度与色差，保留背景里的橙黄和青蓝，而不把透光颜色洗成灰色。
-            vec3 chroma = color.rgb - vec3(luma);
-            if (u_darkMode) {
-                vec3 lift = mix(vec3(0.014, 0.017, 0.021), vec3(0.010, 0.012, 0.017), frost);
-                color.rgb = chroma * mix(0.63, 0.65, frost) + vec3(luma * 0.30) + lift;
-            } else {
-                vec3 lift = mix(vec3(0.148, 0.152, 0.159), vec3(0.145, 0.145, 0.154), frost);
-                color.rgb = chroma * mix(0.97, 0.99, frost) + vec3(luma * 0.60) + lift;
-            }
-            // 透光亮部略微收敛，保留参考材质在浅色壁纸上的暖色倾向。
-            float transmittedLuma = dot(color.rgb, vec3(0.2126, 0.7152, 0.0722));
-            float knee = u_darkMode ? 40.0 : 105.0;
-            float range = u_darkMode ? 28.0 : 70.0;
-            float rolloff = smoothstep(knee / 255.0, (knee + range) / 255.0, transmittedLuma);
-            vec3 tint = mix(vec3(-1.0, -2.0, 0.0),
-                            u_darkMode ? vec3(0.0, 1.0, 1.0) : vec3(-2.0, 1.0, 1.0), frost);
-            vec3 compression = mix(vec3(1.0, 2.0, 5.0),
-                                   u_darkMode ? vec3(2.0, 4.0, 5.0) : vec3(6.0), frost);
-            color.rgb += (tint - compression * rolloff) / 255.0;
-
-            // 参考色转换到 sRGB 后，透明端的冷色暗部需要保留更明显的青红色差。
-            vec3 transmitted = color.rgb * 255.0;
-            float level = dot(transmitted, vec3(0.2126, 0.7152, 0.0722));
-            float coolChroma = max(0.0, level - transmitted.r);
-            float lightLevel = clamp((level - (u_darkMode ? 15.0 : 61.0))
-                                     / (u_darkMode ? 38.0 : 94.0), 0.0, 1.0);
-            vec3 clearCorrection = u_darkMode
-                ? mix(vec3(4.0, -1.0, -3.5), vec3(1.0, -0.25, -2.5), lightLevel)
-                    - vec3(0.55, -0.16, -0.28) * coolChroma
-                : mix(vec3(-16.0, -3.0, -6.0), vec3(-1.0, -0.7, -4.4), lightLevel)
-                    + vec3(0.10, 0.16, 0.29) * coolChroma;
-            vec3 frostedCorrection = u_darkMode
-                ? mix(vec3(-3.7, 1.3, 1.8), vec3(-5.0, -2.3, -2.2), lightLevel)
-                    + vec3(0.19, 0.0, -0.04) * coolChroma
-                : mix(vec3(0.4, 4.9, 4.1), vec3(-5.8, -5.9, -7.4), lightLevel);
-            // 用同帧壁纸校准中间调，亮部保留透光层原有的中性色。
-            float highlightRetention = u_darkMode ? smoothstep(42.0, 66.0, level)
-                                                   : smoothstep(105.0, 152.0, level);
-            vec3 midtoneTint = u_darkMode ? vec3(0.0, -3.0, -4.6) : vec3(-1.0, -5.7, -7.5);
-            color.rgb += (mix(clearCorrection, frostedCorrection, frost)
-                         + midtoneTint * (1.0 - highlightRetention)) / 255.0;
+            vec3 backdrop = color.rgb;
+            color.rgb = desktopClearTransmission(backdrop);
+            if (frost > 0.0)
+                color.rgb = mix(color.rgb, desktopFrostedTransmission(backdrop), frost);
         } else {
             // 图库需要更强的洗色，使搜索、分类与按钮在不同壁纸下保持可读。
-            vec3 tint = u_darkMode
-                ? mix(vec3(0.22, 0.36, 0.35), vec3(0.20, 0.24, 0.22), frost)
-                : mix(vec3(0.80, 0.91, 0.87), vec3(0.885, 0.945, 0.900), frost);
-            float wash = u_darkMode ? mix(0.30, 0.71, frost) : mix(0.53, 0.86, frost);
-            // 透明底板下半部的洗色略暖，逐渐过渡到顶部保留的壁纸色。
+            const vec3 lightClearTint = vec3(0.80, 0.91, 0.87);
             float lowerPanel = smoothstep(-0.45, 0.12, -localP.y);
-            vec3 lowerTint = u_darkMode ? vec3(0.045, 0.076, 0.039)
-                                       : vec3(0.073, 0.052, -0.018);
-            tint += lowerTint * lowerPanel * u_liquidGlassTransparency;
+            vec3 clearTint = u_darkMode
+                ? mix(u_galleryDarkClearUpperTint.rgb, u_galleryDarkClearLowerTint.rgb, lowerPanel)
+                : lightClearTint + vec3(0.073, 0.052, -0.018) * lowerPanel;
+            vec3 frostedTint = u_darkMode ? vec3(0.20, 0.24, 0.22) : vec3(0.885, 0.945, 0.900);
+            vec3 tint = mix(clearTint, frostedTint, frost);
+            float wash = u_darkMode ? mix(0.30, 0.71, frost) : mix(0.53, 0.86, frost);
             if (u_darkMode) {
                 float luma = dot(color.rgb, vec3(0.2126, 0.7152, 0.0722));
                 color.rgb *= 1.0 - 0.38 * smoothstep(0.28, 1.0, luma);
@@ -646,7 +792,10 @@ void main() {
             color.rgb += (color.rgb - vec3(rimLuma)) * rimChroma;
             // 按每个通道剩余的亮度空间叠加反光，避免高光把亮色纹理截成同一颜色。
             vec3 channel = clamp(color.rgb, 0.0, 1.0);
-            vec3 glintHeadroom = vec3(1.0) - channel * channel * u_liquidGlassTransparency;
+            // The light transmission expands chroma. Use linear headroom so a
+            // bright reflection preserves separation between saturated colors.
+            vec3 reflectance = u_darkMode ? channel * channel : channel;
+            vec3 glintHeadroom = vec3(1.0) - reflectance * u_liquidGlassTransparency;
             vec3 glintTint = mix(vec3(0.84, 0.96, 0.92), vec3(0.84, 0.96, 1.0), frost);
             color.rgb += glintHeadroom * glintTint * horizontalRim * glintLevel;
 
@@ -690,7 +839,15 @@ void main() {
         }
         float hairline = 1.0 - smoothstep(0.35, 1.35, depthPx);
         // 保留边缘后方的颜色对比，描边只增加窄带反光。
+        if (desktopCard && u_darkMode)
+            hairline *= 1.0 - u_desktopDarkSideReflectionReduction * u_liquidGlassTransparency * (1.0 - horizontalRim);
         color.rgb += hairline * (u_darkMode ? vec3(0.09, 0.13, 0.14) : vec3(0.04, 0.07, 0.08));
+        if (desktopCard && u_darkMode) {
+            // The native outermost horizontal reflection rolls off within two backing pixels.
+            float outerReflection = 1.0 - smoothstep(0.0, u_desktopDarkOuterReflection.w, depthPx);
+            color.rgb -= u_desktopDarkOuterReflection.rgb
+                * (u_liquidGlassTransparency * horizontalRim * outerReflection);
+        }
         color.rgb += (rand(gl_FragCoord.xy) - 0.5) * u_noise;
         // 透明长边的轮廓更锐利，磨砂边缘和圆角保留较宽的抗锯齿过渡。
         float coverageWidth = desktopCard

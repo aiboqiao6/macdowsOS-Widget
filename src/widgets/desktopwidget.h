@@ -47,6 +47,7 @@ public:
     QString instanceId() const { return m_instanceId; }
     CardKind cardKind() const { return m_cardKind; }
     int cardVariant() const { return m_cardVariant; }
+    QVector<int> cardSizeVariants() const;
     bool setCardVariant(int variant);
     bool placeAtDesktopPoint(const QPoint& point);
     void saveConfiguration() const;
@@ -73,7 +74,7 @@ public:
                                 qreal devicePixelRatio = 1.0,
                                 PreviewSurface surface = PreviewSurface::Solid);
     // 向导、设置和桌面共用尺寸计算，返回逻辑像素，屏幕 DPR 由 Qt 处理。
-    static QSize cardSize(CardKind kind, int variant, qreal scale, const QRect& workArea);
+    static QSize cardSize(CardKind kind, int variant, qreal scale, const QRect& workArea, bool desktop = false);
     // 统一注册内置苹方字体，应用、测试与图库共用同一字体族。
     static QString pingFangFontFamily();
     // 统一字体模式：0 关闭，1 标准灰阶，2 清晰灰阶，3 原生像素灰阶，4 ClearType（默认）。
@@ -151,6 +152,8 @@ private:
     void drawDigitalClock(QPainter& painter, const QRectF& rect, const QDateTime& now) const;
     QRectF drawWeatherIcon(QPainter& painter, const QRectF& rect, bool night,
                            int weatherCode = -1) const;
+    static int gridCellForScale(qreal scale, bool previewOnly = false);
+    static int gridGapForArea(const QRect& area, qreal scale, bool previewOnly = false);
     static void arrangeGroup();
     void syncGroupSettings(qreal scale, bool mouseThrough, bool lowPower,
                            bool liveBackdrop, qreal renderQuality, int fontSmoothing,
@@ -193,6 +196,7 @@ private:
     bool m_customSizeOverride = false;
     bool m_previewOnly = false;
     bool m_shellHidden = false;
+    bool m_shellDimmed = false;
     bool m_beforeShellVisible = false;
     PreviewSurface m_previewSurface = PreviewSurface::Solid;
     CountdownCard::Event m_countdown;

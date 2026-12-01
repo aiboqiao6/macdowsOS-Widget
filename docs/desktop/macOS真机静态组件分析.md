@@ -711,3 +711,41 @@ Windows 实机以公开系统接口核对了两条读取路径。连接配置接
 - 定向探针使用完整生产着色器、实际参数头文件和由原生组件／ARM 指令重建的参考数据。32 组颜色参考值在 4 档 DPR、中心与近边缘两点上共 256 个用例通过，最大 RGB 误差为 `0.000000119209`。非均匀合成纹理使意外折射可被检查到。已有 44 组原生 AIR 几何／覆盖参考及三个生产着色器分支也通过；日志为 `windows-menu-background-composition-numeric.log`。该结果验证所接入的颜色运算，不代表整条 macOS 渲染管线的最终像素已一致。
 - 尚未关闭的差异包括中间渲染缓冲格式及钳制位置、原生高斯核与 radius 到 sigma 的映射、1/8 采样路径、CAChameleonLayer 的桌面色调绑定、最终菜单遮罩，以及其他桌面表面的专用光学配方。持续目标保持进行中。
 - Windows Release x64 应用构建通过，日志为 `windows-menu-background-composition-build.log`。本次验证范围、未完成项、源文件与原生证据哈希记录在 `windows-menu-background-composition-verification.json`。
+
+
+## 控制中心后续接入
+
+本轮已进一步核对 ControlCenterRecipe 的 mac 修饰、Spec 字段偏移和 spring 参数，并接入独立控制中心材质分支、合法尺寸族及原生图标模板。上表中“控制中心仍共用菜单材质”的描述为此前状态；当前参数、代码映射、未完成阶段和无截图验证结果见 [控制中心原生细节核对](控制中心原生细节核对.md)。
+
+
+原生 SDF 边缘和独立高光层已有进一步静态追踪及离屏属性取证，详见 [控制中心光学与连接续修](控制中心光学与连接续修.md)。本次没有新的屏幕捕获。
+
+## 控制中心分层滤波续修
+
+继续依据已归档 QuartzCore AIR 移植 13 点降采样、分段模糊层级选择和预乘色还原；来源哈希、数值检查及交付结果见 [控制中心分层玻璃材质](控制中心分层玻璃材质.md)。本轮不采集屏幕。
+
+## 控制中心合成与无障碍
+
+新增 18 个基础状态与 6 个着色状态的离屏原生属性探针，核对独立高光／identity 内容层和无障碍修饰器。只替换辅助进程中的 getter，不改持久设置；详见 [控制中心合成与无障碍补齐](控制中心合成与无障碍补齐.md)。
+
+
+### 通知中心侧栏、动作与玻璃状态（26B131）
+
+本轮以实体机上的 ARM64e Mach-O、Swift 反射段、文件中的常量和指令为依据。LLDB 仅加载目标文件并读取文件地址。
+
+| 对象 | 静态证据 | 当前实现 |
+| --- | --- | --- |
+| 小组件网格与拖动 | `WidgetsGridView` 描述符 `0x10030b540` 包含 `widgetViewModels` 与 `_dragState`。`WidgetViewPlacement` 描述符 `0x10030db90` 保存 `frame` 与 `scale`。`0x1000a855c` 将 16.0 点传给 `0x1000a856c` 的 `LazyVGrid` 构造器。 | 紧凑卡片每行两个，宽和大卡片占两列，编辑入口随内容滚动。拖动更新侧栏顺序与持久化设置，沿用本项目的小组件实例。 |
+| 面板与动作按钮 | `0x100004454` 是按显示器切换入口，Dock 的关闭入口 `0x1001759dc` 调用 `0x100175964`。小组件添加页独立调用 AppKit 的 SwiftUI 动画桥接。`NotificationsListGroupHeaderView` 持有 `_clearAll`，动作按钮样式有 `mouseInside` 字段，列表控制状态包括 `_lastItemShowingHoverButtons`。 | 面板从右侧滑入并淡入，关闭时反向，进行中可反转。删除按钮随悬停淡变。清除时取消已删除项的命中，玻璃与内容一起退场，小组件随后上移。 |
+| 面板动效的数值 | `0x1002cda80`、`0x1002cdaa0`、`0x1002ce450` 分别保存 0.10、0.15、0.35 秒，均被 `easeInOut(duration:)` 调用链引用。`0x1000a8f18` 调用 `AnyTransition.opacity`。这些常量与每个按钮、清除方式和 AppKit 窗口动画的完整绑定尚未确认。 | 当前入退场、按钮和清除时长是独立的可调主题参数。减少动态效果时直接提交布局。 |
+| 通知玻璃 | `0x10011a4f8` 取得 `_Glass.notificationCenter`，`0x10011a504` 以 `isObscured` 调用 `forceSubdued`。`0x10005f994` 是强制 subdued 的另一处调用。DesignLibrary 以 `0x40` 标记通知中心变体。 | 通知专用 shader 为堆叠后的玻璃单独插值饱和度和描边强度，形状继续使用 20 点连续圆角。私有合成器最终滤镜的系数仍待解析。 |
+
+本轮静态输出位于 `artifacts/macos-static/26B131/executables/`，文件名以 `NotificationCenter-sidebar-` 开头。空通知时移除通知标题、清除按钮和通知占位的行为按本次需求实现。
+
+#### 侧栏调用归属复核
+
+- 网格列构造在 `0x1000f2f58` 和 `0x1000f2fa4` 调用 `GridItem.init`；第一个列项使用 16 点间距，尺寸参数来自 `0x1002d5430` 的 (164, 344)，第二个列项的尺寸参数为 (0, 164)。与 `WidgetsGridView` 的 16 点行间距一起，Windows 在首选面板宽度下排出 164 点单列和 344 点跨列卡片。376 点是 Windows 面板用 344 点内容加两个 16 点内边距得到的尺寸，窗口外框宽度仍待从原生窗口路径核对。窄屏沿用可用区域约束。
+- `0x1000a8f10–0x1000a8f28` 构造小组件网格的非对称过渡，插入使用 identity，移除使用 opacity。`0x100130b38` 等多处提交类型 3，枚举分支将其解析为 `addRemoveNotification`。这证明通知增删走队列事务。Windows 删除按钮在命中区移除后仍继续绘制退场帧，控件和卡片可一起淡出。
+- `0x100070010` 的 150 毫秒动画在组标题动作检测到确认绑定后运行，动画闭包将该绑定重置为 false。100 毫秒的 `0x1000dca7c`、`0x1000e68a4`、`0x1000e6a84`、`0x10021c71c` 分属添加页、引导横幅和小组件预览。SwiftUICore 的 `0x19111e8fc` 证实 `easeInOut` 控制点为 (0.42, 0) 和 (0.58, 1)。这些绑定仍不足以确定侧栏或普通删除按钮的实际持续时间，现有可调主题参数继续用于 Windows 动画。
+- SwiftUICore `_Glass.notificationCenter` 构造 `0x8000000000000050`，`forceSubdued` 在两组选项位掩码之间转移 `0x20`。DesignLibrary 的通知中心配置入口 `0x195e5b50c` 使用 `0x40`，并存在独立的 `NotificationCenterRecipe`，描述符位于 `0x195fc0d0c`，协议见证表位于 `0x1eec7a608`。还需解析它的渲染配方如何展开为亮暗模式、遮挡状态的滤镜和着色参数。Windows 现有光学配方仍为近似实现。
+- 上述复核只读取本地归档的 Mach-O 和 dyld cache 原始字节。指令片段、常量及哈希见 `artifacts/macos-static/26B131/executables/NotificationCenter-sidebar-state-trace.txt`。

@@ -22,6 +22,7 @@ using Stack = QVector<Window>;
 struct HiddenWindow {
     WId id = 0;
     bool maximized = false;
+    quintptr token = 0;
 };
 using HiddenWindows = QVector<HiddenWindow>;
 Stack snapshot();
@@ -38,6 +39,8 @@ bool isCaptureCandidate(WId id);
 bool isSystemCaptureActive();
 // 临时隐藏可见且未最小化的应用窗口，保留指定组件和系统桌面宿主。
 HiddenWindows hideApplicationWindows(const QSet<WId>& preservedWindows);
+bool isApplicationWindowHidden(WId id);
+bool restoreApplicationWindow(WId id);
 void restoreApplicationWindows(const HiddenWindows& windows);
 void placeDesktop(WId id);
 WId desktopInsertAfter(WId id);

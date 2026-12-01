@@ -1,4 +1,5 @@
 #include "shellsurface.h"
+#include "platform/visualaccessibility.h"
 #include "shellappearance.h"
 #include <QStyleHints>
 #include "app/appsettings.h"
@@ -69,8 +70,14 @@ void ShellSurface::setSurfaceRect(const QRectF &rect, qreal radius) {
     setGlassObjectGeometry(0, rect.topLeft(), rect.size());
     setGlassObjectCornerRadius(0, float(radius));
 }
-QColor ShellSurface::ink() const { return ShellAppearance::color("ink", darkModeEnabled()); }
-QColor ShellSurface::mutedInk() const { return ShellAppearance::color("mutedInk", darkModeEnabled()); }
+QColor ShellSurface::ink() const {
+    const auto &access=VisualAccessibility::instance()->state();
+    return centerCompositionEnabled() && materialStyle() == LiquidGlassStyle::Style::LiquidGlass && access.highContrastTheme ? access.ink : ShellAppearance::color("ink", darkModeEnabled());
+}
+QColor ShellSurface::mutedInk() const {
+    const auto &access=VisualAccessibility::instance()->state();
+    return centerCompositionEnabled() && materialStyle() == LiquidGlassStyle::Style::LiquidGlass && access.increasedContrast ? ink() : ShellAppearance::color("mutedInk", darkModeEnabled());
+}
 void ShellSurface::label(QPainter &p, const QRectF &rect, const QString &text, int pixels,
                          bool bold, const QColor &color, int flags) const {
     QFont f = font();

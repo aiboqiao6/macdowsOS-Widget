@@ -27,6 +27,22 @@ bool s_enabled = true;
 thread_local Renderer* s_activeRenderer = nullptr;
 thread_local quint64 s_rasterDraws = 0;
 
+struct OutlineKey {
+    QRawFont face;
+    quint32 glyph;
+    int weight;
+    bool italic;
+
+    bool operator==(const OutlineKey& other) const {
+        return face == other.face && glyph == other.glyph && weight == other.weight
+            && italic == other.italic;
+    }
+};
+
+size_t qHash(const OutlineKey& key, size_t seed = 0) noexcept {
+    return qHashMulti(seed, key.face, key.glyph, key.weight, key.italic);
+}
+
 const QImage& metricDevice()
 {
     static thread_local const QImage device = [] {
@@ -110,13 +126,10 @@ QPainterPath textOutline(const QFont& font, const QString& text, bool phonetic =
         stroke.setJoinStyle(Qt::RoundJoin);
         const auto indexes = run.glyphIndexes();
         const auto positions = run.positions();
-        static thread_local QCache<QString, QPainterPath> outlines(2 * 1024);
-        const QString face = raw.familyName() + QChar('|') + raw.styleName()
-            + QChar('|') + QString::number(raw.pixelSize(), 'g', 12)
-            + QChar('|') + QString::number(font.weight()) + QChar('|')
-            + QString::number(font.italic()) + QChar('|');
+        static thread_local QCache<OutlineKey, QPainterPath> outlines(2 * 1024);
         for (qsizetype i = 0; i < indexes.size(); ++i) {
-            const QString key = face + QString::number(indexes[i]);
+            // Glyph indexes are local to an actual face, including Qt's fallback runs.
+            const OutlineKey key{raw, indexes[i], font.weight(), font.italic()};
             QPainterPath glyph;
             if (const auto* cached = outlines.object(key)) glyph = *cached;
             else {
@@ -130,7 +143,7 @@ QPainterPath textOutline(const QFont& font, const QString& text, bool phonetic =
                 if (embolden > 0 && !glyph.isEmpty())
                     glyph = glyph.united(stroke.createStroke(glyph));
                 const int cost = qMax(1, int((glyph.elementCount() * sizeof(QPainterPath::Element)
-                    + key.size() * sizeof(QChar) + 1023) / 1024));
+                    + sizeof(OutlineKey) + 1023) / 1024));
                 if (cost <= outlines.maxCost()) outlines.insert(key, new QPainterPath(glyph), cost);
             }
             glyph.translate(positions[i] - QPointF(0, line.ascent()));

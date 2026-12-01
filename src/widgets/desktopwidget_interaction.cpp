@@ -199,8 +199,7 @@ void DesktopWidget::contextMenuEvent(QContextMenuEvent* event)
         });
     };
     menu.addAction(QStringLiteral("尺寸"))->setEnabled(false);
-    for (const int variant : WidgetGeometry::sizeVariants(
-             m_cardKind, m_cardVariant, m_dictionaryCompactVariant)) {
+    for (const int variant : cardSizeVariants()) {
         auto* action = menu.addAction(WidgetGeometry::sizeLabel(m_cardKind, variant));
         action->setCheckable(true);
         action->setChecked(variant == m_cardVariant);
@@ -230,6 +229,11 @@ void DesktopWidget::contextMenuEvent(QContextMenuEvent* event)
          [](DesktopWidget* widget) { widget->showWidgetLibrary(); });
     menu.popup(event->globalPos());
     event->accept();
+}
+
+QVector<int> DesktopWidget::cardSizeVariants() const
+{
+    return WidgetGeometry::sizeVariants(m_cardKind, m_cardVariant, m_dictionaryCompactVariant);
 }
 
 void DesktopWidget::removeFromDesktop()

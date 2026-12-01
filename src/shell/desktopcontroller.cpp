@@ -11,6 +11,7 @@
 #include "scrollpolicy.h"
 #include "searchpanel.h"
 #include "shellpreferences.h"
+#include "shellappearance.h"
 #include "systemcontrols.h"
 #include "ui/settingsdialog.h"
 #include "ui/macdialog.h"
@@ -30,6 +31,10 @@
 #include <QScrollBar>
 #include <QSettings>
 #include <QStyle>
+#include <QStorageInfo>
+#include <QFontMetricsF>
+#include <QCursor>
+#include <QtMath>
 #include <QStyleHints>
 #include <QStyleOptionSlider>
 #include <QSysInfo>
@@ -91,54 +96,210 @@ class NotificationBanner final : public ShellSurface {
     std::function<void()> m_open;
 };
 
+qreal aboutMetric(const char *key) {
+    return ShellAppearance::number(key);
+}
+
+#ifdef Q_OS_WIN
+QString systemSerialNumber() {
+    constexpr DWORD provider = 'RSMB';
+    constexpr int headerSize = 8;
+    const auto size = GetSystemFirmwareTable(provider, 0, nullptr, 0);
+    if (size <= headerSize)
+        return {};
+    QByteArray data(size, Qt::Uninitialized);
+    if (GetSystemFirmwareTable(provider, 0, data.data(), size) != size)
+        return {};
+    const QByteArray terminator(2, '\0');
+    for (qsizetype offset = headerSize; offset + 4 <= data.size();) {
+        const int length = uchar(data[offset + 1]);
+        if (length < 4 || offset + length >= data.size())
+            break;
+        const qsizetype strings = offset + length;
+        const qsizetype tail = data.indexOf(terminator, strings);
+        if (tail < 0)
+            break;
+        if (data[offset] == 1 && length > 7) {
+            int index = uchar(data[offset + 7]);
+            for (qsizetype cursor = strings; index > 0 && cursor < tail; --index) {
+                const qsizetype next = data.indexOf('\0', cursor);
+                if (index == 1)
+                    return QString::fromLatin1(data.constData() + cursor, next - cursor).trimmed();
+                cursor = next + 1;
+            }
+            break;
+        }
+        offset = tail + terminator.size();
+    }
+    return {};
+}
+#endif
+
 class ComputerPanel final : public ShellSurface {
   public:
     explicit ComputerPanel() : ShellSurface("desktopComputerInfo", true) {
+        setWindowTitle(QStringLiteral("关于本机"));
+        setAccessibleName(windowTitle());
         setDismissOnOutside(false);
-        m_cpu = QSysInfo::currentCpuArchitecture();
+        setGlassRenderingEnabled(false);
+        setDesktopCaptureEnabled(false);
+
+        QString cpu = QSysInfo::currentCpuArchitecture();
+        QString ram, serial;
+        m_model = QSysInfo::machineHostName();
+        m_subtitle = QSysInfo::currentCpuArchitecture();
 #ifdef Q_OS_WIN
-        QSettings cpu("HKEY_LOCAL_"
-                      "MACHINE\\HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0",
-                      QSettings::NativeFormat);
-        m_cpu = cpu.value("ProcessorNameString", m_cpu).toString().trimmed();
+        QSettings processor(QStringLiteral("HKEY_LOCAL_MACHINE\\HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0"),
+                            QSettings::NativeFormat);
+        cpu = processor.value("ProcessorNameString", cpu).toString().simplified();
+        QSettings bios(QStringLiteral("HKEY_LOCAL_MACHINE\\HARDWARE\\DESCRIPTION\\System\\BIOS"),
+                       QSettings::NativeFormat);
+        const QString product = bios.value("SystemProductName").toString().trimmed();
+        if (!product.isEmpty() && product.compare(QStringLiteral("System Product Name"), Qt::CaseInsensitive) != 0)
+            m_model = product;
+        const QString family = bios.value("SystemFamily").toString().trimmed();
+        if (!family.isEmpty() && family != m_model && family.compare(QStringLiteral("To be filled by O.E.M."), Qt::CaseInsensitive) != 0)
+            m_subtitle = family;
         MEMORYSTATUSEX memory{sizeof(memory)};
         if (GlobalMemoryStatusEx(&memory))
-            m_ram = QStringLiteral("%1 GB").arg(memory.ullTotalPhys / 1073741824., 0, 'f', 0);
+            ram = QStringLiteral("%1 GB").arg(memory.ullTotalPhys / 1073741824., 0, 'f', 0);
+        serial = systemSerialNumber();
 #endif
+        const QString drive = qEnvironmentVariable("SystemDrive");
+        const QStorageInfo boot(drive.isEmpty() ? QDir::rootPath() : drive + QLatin1Char('/'));
+        m_details = {{QStringLiteral("芯片"), cpu},
+                     {QStringLiteral("内存"), ram},
+                     {QStringLiteral("启动磁盘"), boot.displayName()},
+                     {QStringLiteral("序列号"), serial},
+                     {QStringLiteral("系统"), QSysInfo::prettyProductName()}};
     }
+
+    static QSize referenceSize() {
+        return QSize(qRound(aboutMetric("about.width")), qRound(aboutMetric("about.height")));
+    }
+
+  protected:
+    void mousePressEvent(QMouseEvent *event) override {
+        if (event->button() == Qt::LeftButton && event->position().y() < m_titlebarHeight
+            && hitAt(event->position()) < 0 && windowHandle() && windowHandle()->startSystemMove()) {
+            event->accept();
+            return;
+        }
+        ShellSurface::mousePressEvent(event);
+    }
+
     void paintOverlay(QPainter &p) override {
         m_hits.clear();
+        const QSize design = referenceSize();
+        const qreal scale = qMin(width() / qreal(design.width()), height() / qreal(design.height()));
+        const QRectF frame(0, 0, design.width(), design.height());
+        const qreal radius = aboutMetric("about.radius");
+        const bool dark = darkModeEnabled();
+        const auto color = [dark](const char *key) { return ShellAppearance::color(key, dark); };
+        const QColor text = color("about.ink");
+        const QColor muted = color("about.secondary");
+        const qreal titlebar = aboutMetric("about.titlebarHeight");
+        m_titlebarHeight = titlebar * scale;
+        p.save();
+        p.setRenderHint(QPainter::Antialiasing, true);
+        p.setRenderHint(QPainter::SmoothPixmapTransform, true);
+        p.scale(scale, scale);
+        const QTransform inputTransform = QTransform::fromScale(scale, scale);
+        p.setBrush(color("about.background"));
+        p.setPen(QPen(color("about.border"), 1. / (scale * devicePixelRatioF())));
+        const qreal stroke = p.pen().widthF() / 2;
+        p.drawRoundedRect(frame.adjusted(stroke, stroke, -stroke, -stroke), radius, radius);
+
+        const qreal dot = aboutMetric("about.trafficDiameter");
+        const qreal trafficX = aboutMetric("about.trafficX");
+        const qreal step = aboutMetric("about.trafficGap");
+        const QPointF closeCenter(trafficX, titlebar / 2);
+        const QRectF closeBounds(closeCenter - QPointF(step / 2, step / 2), QSizeF(step, step));
+        const QRectF closeHit = inputTransform.mapRect(closeBounds);
+        addHit(closeHit, "closeInfo", QStringLiteral("关闭"), [this] { hide(); });
+        const bool hoverClose = closeHit.contains(mapFromGlobal(QCursor::pos()));
         p.setPen(Qt::NoPen);
-        p.setBrush(QColor("#ff6058"));
-        p.drawEllipse(QPointF(25, 22), 7, 7);
-        addHit(QRectF(13, 10, 24, 24), "closeInfo", QStringLiteral("关闭"), [this] { hide(); });
-        p.drawImage(QRectF(width() / 2. - 100, 74, 200, 165), QImage(":/desktop/computer.png"));
-        label(p, QRectF(20, 265, width() - 40, 45), QSysInfo::machineHostName(), 27, true, {},
-              Qt::AlignCenter);
-        label(p, QRectF(20, 315, width() - 40, 26), QStringLiteral("这台 Windows 电脑"), 14, false,
-              mutedInk(), Qt::AlignCenter);
-        int y = 366;
-        for (const auto &pair :
-             QList<QPair<QString, QString>>{{"处理器", m_cpu},
-                                            {"内存", m_ram},
-                                            {"系统", QSysInfo::prettyProductName()},
-                                            {"内核版本", QSysInfo::kernelVersion()},
-                                            {"架构", QSysInfo::currentCpuArchitecture()},
-                                            {"启动磁盘", qEnvironmentVariable("SystemDrive")}}) {
-            label(p, QRectF(20, y, 88, 34), pair.first, 13, true, {},
-                  Qt::AlignRight | Qt::AlignVCenter);
-            label(p, QRectF(124, y, width() - 146, 34), pair.second, 13, false, mutedInk(),
-                  Qt::AlignLeft | Qt::AlignVCenter);
-            y += 36;
+        p.setBrush(ShellAppearance::sourceColor("about.trafficClose"));
+        p.drawEllipse(closeCenter, dot / 2, dot / 2);
+        p.setBrush(color("about.trafficInactive"));
+        for (int index = 1; index <= 2; ++index)
+            p.drawEllipse(closeCenter + QPointF(step * index, 0), dot / 2, dot / 2);
+        if (hoverClose)
+            glyph(p, QRectF(closeCenter - QPointF(dot / 2, dot / 2), QSizeF(dot, dot)),
+                  QStringLiteral("close"), ShellAppearance::sourceColor("about.trafficCloseInk"));
+
+        const qreal inset = aboutMetric("about.contentInset");
+        const qreal artWidth = aboutMetric("about.deviceWidth");
+        const qreal artHeight = aboutMetric("about.deviceHeight");
+        const QRectF art((frame.width() - artWidth) / 2, aboutMetric("about.deviceTop"), artWidth, artHeight);
+        const QSizeF deviceSize = QSizeF(m_device.size()).scaled(art.size(), Qt::KeepAspectRatio);
+        p.drawImage(QRectF(art.center() - QPointF(deviceSize.width(), deviceSize.height()) / 2,
+                           deviceSize), m_device);
+        const auto centeredText = [&](const char *top, qreal height) {
+            return QRectF(inset, aboutMetric(top), design.width() - 2 * inset, height);
+        };
+        const int titleSize = qRound(aboutMetric("about.titleFont"));
+        const int bodySize = qRound(aboutMetric("about.bodyFont"));
+        const int noteSize = qRound(aboutMetric("about.noteFont"));
+        const auto clipped = [&](const QString &value, qreal available, int size, bool bold = false) {
+            QFont display = font();
+            display.setPixelSize(size);
+            display.setWeight(bold ? QFont::DemiBold : QFont::Normal);
+            return QFontMetrics(display).elidedText(value, Qt::ElideRight, qFloor(available));
+        };
+        const qreal line = aboutMetric("about.lineHeight");
+        const QRectF title = centeredText("about.titleTop", titleSize + line / 2);
+        label(p, title, clipped(m_model, title.width(), titleSize, true), titleSize, true, text, Qt::AlignCenter);
+        const auto subtitle = centeredText("about.subtitleTop", line);
+        label(p, subtitle, clipped(m_subtitle, subtitle.width(), noteSize), noteSize, false, muted, Qt::AlignCenter);
+
+        const qreal axis = frame.width() * aboutMetric("about.detailsAxis");
+        const qreal halfGap = aboutMetric("about.detailsGap") / 2;
+        qreal y = aboutMetric("about.detailsTop");
+        for (const auto &pair : m_details) {
+            const QRectF name(inset, y, axis - halfGap - inset, line);
+            const QRectF value(axis + halfGap, y, frame.width() - axis - halfGap - inset, line);
+            label(p, name, pair.first, bodySize, true, text, Qt::AlignRight | Qt::AlignVCenter);
+            label(p, value, clipped(pair.second.isEmpty() ? QStringLiteral("—") : pair.second,
+                                    value.width(), bodySize), bodySize, false, muted);
+            y += line;
         }
-        button(p, QRectF(width() / 2. - 82, height() - 78, 164, 36), QStringLiteral("更多信息…"));
-        addHit(QRectF(width() / 2. - 82, height() - 78, 164, 36), "moreInfo",
-               QStringLiteral("Windows 设备信息"),
+
+        const qreal buttonWidth = aboutMetric("about.buttonWidth");
+        const QRectF more((frame.width() - buttonWidth) / 2, aboutMetric("about.buttonTop"),
+                          buttonWidth, aboutMetric("about.buttonHeight"));
+        const QRectF moreHit = inputTransform.mapRect(more);
+        p.setPen(Qt::NoPen);
+        p.setBrush(color(moreHit.contains(mapFromGlobal(QCursor::pos()))
+                             ? "about.buttonHover" : "about.button"));
+        const qreal buttonRadius = aboutMetric("about.buttonRadius");
+        p.drawRoundedRect(more, buttonRadius, buttonRadius);
+        label(p, more, QStringLiteral("更多信息…"), bodySize, true, text, Qt::AlignCenter);
+        addHit(moreHit, "moreInfo", QStringLiteral("更多信息…"),
                [] { QDesktopServices::openUrl(QUrl("ms-settings:about")); });
+
+        const QRectF report = centeredText("about.reportTop", line);
+        const QString reportText = QStringLiteral("系统报告");
+        QFont reportFont = font();
+        reportFont.setPixelSize(noteSize);
+        const qreal reportWidth = QFontMetricsF(reportFont).horizontalAdvance(reportText);
+        const QRectF reportLink(report.center().x() - reportWidth / 2, report.y(), reportWidth, report.height());
+        label(p, reportLink, reportText, noteSize, false, muted, Qt::AlignCenter);
+        p.setPen(muted);
+        p.drawLine(reportLink.left(), reportLink.bottom() - stroke, reportLink.right(), reportLink.bottom() - stroke);
+        addHit(inputTransform.mapRect(reportLink), "systemReport", reportText,
+               [] { QProcess::startDetached("msinfo32.exe", {}); });
+        label(p, centeredText("about.noticeTop", line * 2),
+              QStringLiteral("© Microsoft Corporation\n保留所有权利。"), noteSize,
+              false, muted, Qt::AlignCenter);
+        p.restore();
     }
 
   private:
-    QString m_cpu, m_ram = QStringLiteral("不可用");
+    QImage m_device{QStringLiteral(":/desktop/about-computer.png")};
+    QList<QPair<QString, QString>> m_details;
+    QString m_model, m_subtitle;
+    qreal m_titlebarHeight = 0;
 };
 } // namespace
 DesktopController::DesktopController(QObject *parent, bool registerInput) : QObject(parent) {
@@ -161,6 +322,8 @@ DesktopController::DesktopController(QObject *parent, bool registerInput) : QObj
     connect(m_notices, &NotificationStore::posted, this,
             [this](const QString &title, const QString &body) {
                 auto *prefs = ShellPreferences::instance();
+                if (NotificationStore::localAlertsMuted())
+                    return;
                 if (prefs->value("shell/notifications/sound").toBool())
                     QApplication::beep();
                 if (!prefs->value("shell/notifications/banner", true).toBool())
@@ -186,7 +349,6 @@ DesktopController::DesktopController(QObject *parent, bool registerInput) : QObj
             [this](const QString &error) { m_notices->post(QStringLiteral("系统控制"), error); });
     connect(ShellPreferences::instance(), &ShellPreferences::changed, this,
             &DesktopController::apply);
-    connect(m_windows, &WindowModel::activeChanged, this, [this] { applyWidgets(); });
     connect(qApp, &QGuiApplication::screenAdded, this, [this](QScreen *screen) {
         connect(screen, &QScreen::geometryChanged, this, [this] { apply("shell/display"); });
         connect(screen, &QScreen::availableGeometryChanged, this,
@@ -303,7 +465,8 @@ void DesktopController::apply(const QString &key) {
         if (m_toast) {
             if (prefs->value("shell/focus").toBool() ||
                 !prefs->value("shell/notifications/enabled", true).toBool() ||
-                !prefs->value("shell/notifications/banner", true).toBool()) {
+                !prefs->value("shell/notifications/banner", true).toBool() ||
+                NotificationStore::localAlertsMuted()) {
                 m_toast->hide();
                 m_toast->deleteLater();
             } else
@@ -329,22 +492,14 @@ void DesktopController::applyWidgets() {
         p->value("shell/widgets/desktop", true).toBool() &&
         (!m_windows->stageEnabled() || p->value("shell/widgets/stage", true).toBool());
     DesktopWidget::setShellVisibility(visible);
-    const int policy = p->value("shell/widgets/dim", 1).toInt();
-    const auto active = m_windows->activeWindow();
-    bool ownForeground = false;
-#ifdef Q_OS_WIN
-    DWORD process = 0;
-    GetWindowThreadProcessId(GetForegroundWindow(), &process);
-    ownForeground = process == GetCurrentProcessId();
-#endif
-    const bool dim =
-        policy == 2 || (policy == 1 && !ownForeground && active.id && !active.minimized);
-    DesktopWidget::setShellDimmed(dim);
+    DesktopWidget::setShellDimmed(p->value("shell/widgets/alwaysDim", false).toBool());
 }
 void DesktopController::closePanels(QWidget *except) {
     if (m_search && m_search != except)
         m_search->dismiss();
-    for (QWidget *panel : QList<QWidget *>{m_control, m_notificationPanel, m_overview})
+    if (m_notificationPanel && m_notificationPanel != except)
+        m_notificationPanel->dismiss();
+    for (QWidget *panel : QList<QWidget *>{m_control, m_overview})
         if (panel && panel != except)
             panel->hide();
 }
@@ -395,8 +550,8 @@ void DesktopController::dispatch(const QString &action) {
     if (action == "notifications") {
         if (!m_notificationPanel)
             m_notificationPanel = new NotificationPanel(m_notices, callback, m_bar);
-        if (m_notificationPanel->isVisible()) {
-            m_notificationPanel->hide();
+        if (m_notificationPanel->isVisible() && !m_notificationPanel->isClosing()) {
+            m_notificationPanel->dismiss();
             return;
         }
         closePanels(m_notificationPanel);
@@ -620,9 +775,16 @@ void DesktopController::dispatch(const QString &action) {
     if (action == "aboutComputer") {
         if (!m_about)
             m_about = new ComputerPanel;
-        const QRect area = targetScreen()->availableGeometry();
-        QSize size(qMin(440, area.width() - 40), qMin(710, area.height() - 60));
-        m_about->present(QRect(area.center() - QPoint(size.width() / 2, size.height() / 2), size));
+        auto *screen = targetScreen();
+        if (!screen)
+            return;
+        const QRect area = screen->availableGeometry();
+        QSize size = ComputerPanel::referenceSize();
+        if (size.width() > area.width() || size.height() > area.height())
+            size.scale(area.size(), Qt::KeepAspectRatio);
+        const int x = area.left() + (area.width() - size.width()) / 2;
+        const int y = area.top() + qRound((area.height() - size.height()) * aboutMetric("about.verticalPosition"));
+        m_about->present(QRect(QPoint(x, y), size));
         return;
     }
     if (action == "help") {
@@ -725,15 +887,6 @@ void DesktopController::power(const QString &command) {
 #endif
 }
 bool DesktopController::eventFilter(QObject *object, QEvent *event) {
-    if (event->type() == QEvent::WindowActivate || event->type() == QEvent::WindowDeactivate) {
-        if (!m_widgetsPending) {
-            m_widgetsPending = true;
-            QTimer::singleShot(0, this, [this] {
-                m_widgetsPending = false;
-                applyWidgets();
-            });
-        }
-    }
     if (event->type() == QEvent::Show) {
         if (auto *area = qobject_cast<QScrollArea *>(object))
             DesktopScrollPolicy::configure(area);

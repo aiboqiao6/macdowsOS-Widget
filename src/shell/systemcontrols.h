@@ -36,7 +36,10 @@ struct DesktopAudioOutput {
 };
 struct SystemControlSnapshot {
     bool wifiAvailable = false, wifiOn = false, bluetoothAvailable = false, bluetoothOn = false;
-    bool wifiConnected = false, wifiConnectionKnown = false;
+    // A pending connection can outlive the device's presence in the current enumeration.
+    bool bluetoothConnecting = false;
+    bool wifiConnected = false, wifiConnectionKnown = false, wifiConnecting = false;
+    int wifiSignal = -1;
     QString wifiName, wifiAdapter, networkError, bluetoothError;
     bool wifiScanLimited = false;
     QString wifiStatus() const;
@@ -52,7 +55,7 @@ struct SystemControlSnapshot {
     bool energySaverKnown = false, energySaverActive = false;
     int battery = -1, remainingMinutes = -1;
     QString batteryPercentage() const;
-    bool brightnessAvailable = false;
+    bool brightnessAvailable = false, displayMirroring = false;
     int brightness = 0;
     QString brightnessId, displayError;
     QString error;
@@ -111,6 +114,7 @@ class SystemControls final : public QObject {
     void enqueue(Request request);
     void start(Request request);
     void startPolling();
+    void synchronizePolling();
     void refreshDevicePower();
 #ifdef Q_OS_WIN
     class AudioOutputNotifications;
