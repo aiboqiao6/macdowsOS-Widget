@@ -212,9 +212,7 @@
     "source": "0x195ef6d34-0x195ef6da4"
   },
   "windowsMapping": {
-    "reduceTransparency": "opaque system palette; no background sampling",
-    "increasedContrast": "native mac color endpoint adjustment; platform contrast outline",
-    "reduceMotion": "settle transitions and stop gallery introduction"
+    "increasedContrast": "native mac color endpoint adjustment; platform contrast outline"
   },
   "sources": {
     "native-accessibility.swift": "12b4ab8b32704bdc4c559da7cc135161089862526dce9920a8d10001ad3fc4e2",

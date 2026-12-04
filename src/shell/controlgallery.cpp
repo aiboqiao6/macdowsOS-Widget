@@ -12,7 +12,6 @@
 #include <QMovie>
 #include <QTimer>
 #include <QShowEvent>
-#include <QSignalBlocker>
 #include <QHideEvent>
 #include <QMouseEvent>
 #include <QPainter>
@@ -57,7 +56,6 @@ ControlGallery::ControlGallery(QWidget *owner, std::function<void(const QString 
                              0, qRound(metrics.averageCharWidth()), 0);
     connect(m_search, &QLineEdit::textChanged, this, [this] { m_scroll = 0; update(); });
     connect(ShellPreferences::instance(), &ShellPreferences::changed, this, [this](const QString &key) {
-        if (key == "shell/motion") synchronizeMotion();
         if (key == "shell/theme") { layoutSearch(); update(); }
         if (key == "shell/controls/suggestions") { m_scroll = 0; update(); }
     });
@@ -83,7 +81,7 @@ void ControlGallery::open(const QRect &area, const QRect &controls) {
     const int x = qBound(left, roomOnLeft >= left ? qMin(centered, roomOnLeft) : centered,
                          qMax(left, area.right() + 1 - width - margin));
     m_search->clear(); m_scroll = m_categoryScroll = 0;
-    if (!isVisible()) setWindowOpacity(ShellMotion::enabled() ? 0 : 1);
+    if (!isVisible()) setWindowOpacity(0);
     m_closing = false;
     present(QRect(x, top, width, height));
     animateVisibility(true);
@@ -98,22 +96,9 @@ void ControlGallery::animateVisibility(bool opening) {
     const qreal end = opening ? 1. : 0.;
     const int duration = ShellMotion::duration(
         opening ? "motion.controlEditEnterMs" : "motion.controlEditExitMs", qAbs(end - start));
-    m_visibility.stop();
     m_closing = !opening;
     setAttribute(Qt::WA_TransparentForMouseEvents, m_closing);
-    if (!duration) {
-        if (opening) setWindowOpacity(end);
-        else hide();
-        return;
-    }
-    {
-        const QSignalBlocker blocker(&m_visibility);
-        m_visibility.setDuration(duration);
-        m_visibility.setStartValue(start);
-        m_visibility.setEndValue(end);
-        m_visibility.setCurrentTime(0);
-    }
-    m_visibility.start();
+    m_visibility.begin(this, end, duration, ShellMotion::curve("out"));
 }
 
 void ControlGallery::layoutSearch() {
@@ -272,19 +257,15 @@ bool ControlGallery::event(QEvent *event) {
     }
     return ShellSurface::event(event);
 }
-void ControlGallery::synchronizeMotion() {
-    if (!ShellMotion::enabled() && m_visibility.state() == QAbstractAnimation::Running)
-        animateVisibility(!m_closing);
-    if (isVisible() && ShellMotion::enabled()) m_intro->start();
-    else {m_intro->stop();m_intro->jumpToFrame(0);}
+void ControlGallery::showEvent(QShowEvent *event) {
+    ShellSurface::showEvent(event);
+    m_intro->start();
     update();
 }
-void ControlGallery::showEvent(QShowEvent *event) { ShellSurface::showEvent(event); synchronizeMotion(); }
 void ControlGallery::hideEvent(QHideEvent *event) {
     m_visibility.stop();
     m_closing = false;
     setAttribute(Qt::WA_TransparentForMouseEvents, false);
-    setWindowOpacity(1);
     m_intro->stop();
     ShellSurface::hideEvent(event);
 }

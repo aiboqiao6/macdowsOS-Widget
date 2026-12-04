@@ -27,6 +27,7 @@ public:
     ~DockFolderStack() override;
     void openFolder(const QString& path, const QRect& anchor, int dockPosition, bool forDrop = false);
     bool isOpen() const;
+    bool showsExpandedTile(const QString& path) const;
     void dismiss() override { closeStack(); }
     bool consumeAnchorDismissal();
     QString rootPath() const { return m_root; }
@@ -38,7 +39,9 @@ public:
     static void populatePreferences(LiquidGlassMenu* menu, const QString& path,
                                     const std::function<void()>& changed);
 protected:
+    bool event(QEvent*) override;
     void paintOverlay(QPainter&) override;
+    void showEvent(QShowEvent*) override;
     void resizeEvent(QResizeEvent*) override;
     void hideEvent(QHideEvent*) override;
     void mousePressEvent(QMouseEvent*) override;
@@ -54,6 +57,7 @@ protected:
     bool nativeEvent(const QByteArray&, void*, qintptr*) override;
     bool eventFilter(QObject*, QEvent*) override;
     bool containsPopupPress(const QPoint& point) const override;
+    QRegion popupInkFootprint() const override;
 private:
     friend class WidgetRegression;
     struct Entry { QString path, name, kind; QDateTime modified, created; bool directory = false; QImage image; };
@@ -75,6 +79,13 @@ private:
     void startNextPreview();
     void buildHits();
     void activate(int index);
+    void startEntryDrag(int index);
+    qreal gridRowHeight() const;
+    qreal maximumScroll() const;
+    void setScrollOffset(qreal offset);
+    void stopGridGesture();
+    void startGridMotion(qreal velocity);
+    void advanceGridMotion();
     void openInFinder(const QString& path);
     void navigate(const QString& path);
     bool handleTypeAhead(const QKeyEvent& event, int capacity);
@@ -105,9 +116,19 @@ private:
     QStringList m_history;
     QRect m_anchor, m_popupBounds;
     int m_dockPosition = 0, m_columns = 1, m_rows = 1;
-    qreal m_wheelRemainder = 0, m_scrollGrab = 0;
+    qreal m_scrollOffset = 0, m_wheelRemainder = 0, m_scrollGrab = 0;
     bool m_scrollDragging = false, m_scrollPressed = false;
-    int m_firstRow = 0, m_selected = -1, m_pressedEntry = -1, m_dropEntry = -1;
+    int m_selected = -1, m_pressedEntry = -1, m_dropEntry = -1;
+    enum class GridTouch { Idle, Pressed, Scrolling, Held };
+    GridTouch m_gridTouch = GridTouch::Idle;
+    int m_gridTouchEntry = -1;
+    QPointF m_gridTouchStart, m_gridTouchLast, m_gridHoldOrigin;
+    struct ScrollSample { qreal time, delta; };
+    QList<ScrollSample> m_gridSamples;
+    QElapsedTimer m_gridTouchClock, m_gridMotionClock;
+    QTimer m_gridHold, m_gridMotion;
+    qreal m_touchScroll = 0, m_gridVelocity = 0, m_gridLastFrame = 0;
+    qreal m_gridSpringStart = 0, m_gridSpringBoundary = 0;
     QPoint m_press;
     QPointF m_lastPointer;
     Preferences m_preferences;

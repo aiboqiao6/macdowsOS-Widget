@@ -1,6 +1,8 @@
 #pragma once
 
 #include "settingsappearance.h"
+#include "rendering/qtglassflowscene.h"
+#include <QResizeEvent>
 #include <QImage>
 #include <QFutureWatcher>
 #include <QPainter>
@@ -14,8 +16,7 @@
 #include <utility>
 #include <vector>
 
-// Settings uses a plain separable blur, independent of the widget glass material.
-// No refraction, noise, lighting or shader rim is applied to these pixels.
+// The settings sidebar uses the shared frosted material when selected.
 class SettingsBackdrop final : public QWidget
 {
 public:
@@ -39,14 +40,62 @@ public:
         });
     }
 
-    void setCornerRadius(qreal radius) { if (m_corner != radius) { m_corner = radius; update(); } }
-    QSize backdropPixelSize() const { return m_image.size(); }
+    void setCornerRadius(qreal radius)
+    {
+        if (m_corner == radius) return;
+        m_corner = radius;
+        if (m_frosted) m_frosted->setGlassObjectCornerRadius(0, float(m_corner));
+        update();
+    }
+    qreal cornerRadius() const { return m_corner; }
+    void seedTransition(const SettingsBackdrop& source)
+    {
+        if (source.usesFrostedMaterial() && !source.m_frostedInput.isNull())
+            setBackdrop(source.m_frostedInput, SettingsAppearance::px(this, "sidebarBlurRadius"));
+        else {
+            m_image = source.m_image;
+            update();
+        }
+    }
+
+    bool usesFrostedMaterial() const { return m_frosted && !m_frosted->isHidden(); }
+    QSize backdropPixelSize() const { return usesFrostedMaterial() ? m_frostedSize : m_image.size(); }
     bool hasPendingBackdrop() const { return !m_pending.isNull(); }
     std::function<void()> presented;
 
     void setBackdrop(const QImage& source, qreal radius)
     {
         if (source.isNull()) return;
+        const bool dark = parentWidget() && parentWidget()->property("settingsDark").toBool();
+        const auto material = QtGlassFlowScene::savedMaterialConfiguration(dark);
+        if (material.style == LiquidGlassStyle::Style::Ios18Blur) {
+            if (!usesFrostedMaterial()) {
+                clearPending();
+                if (!m_frosted) {
+                    m_frosted = new QtGlassFlowScene(this);
+                    m_frosted->setAttribute(Qt::WA_TransparentForMouseEvents);
+                    m_frosted->setFocusPolicy(Qt::NoFocus);
+                    m_frosted->addGlassObject({}, size());
+                    m_frosted->setGlassObjectCornerRadius(0, float(m_corner));
+                    connect(m_frosted, &QtGlassFlowScene::frameRendered, this, [this] {
+                        if (presented) presented();
+                    });
+                }
+                m_frosted->setGeometry(rect());
+                m_frosted->show();
+            }
+            m_frosted->setDarkModeEnabled(dark);
+            m_frosted->applyMaterialConfiguration(material);
+            m_frostedInput = source;
+            m_frosted->setRenderScale(float(SettingsAppearance::number(this, "sidebarRenderScale")));
+            m_frosted->setBackgroundImage(source);
+            m_frostedSize = source.size();
+            return;
+        }
+        if (usesFrostedMaterial()) {
+            m_frosted->hide();
+            m_frosted->setBackgroundImage({});
+        }
         const qreal scale = source.width() / qreal(qMax(1, width()));
         m_pending = source;
         m_pendingRadius = qMax(1, qRound(radius * scale));
@@ -60,6 +109,10 @@ public:
         m_image = {};
         m_releaseBuffers.stop();
         m_buffers.reset();
+        m_frostedSize = {};
+        m_frostedInput = {};
+        if (m_frosted) m_frosted->setBackgroundImage({});
+        update();
     }
 
     // The same six-pass integer blur is used by the worker and pixel regression.
@@ -70,8 +123,18 @@ public:
     }
 
 protected:
+    void resizeEvent(QResizeEvent* event) override
+    {
+        QWidget::resizeEvent(event);
+        if (m_frosted) {
+            m_frosted->setGeometry(rect());
+            m_frosted->setGlassObjectGeometry(0, {}, size());
+        }
+    }
+
     void paintEvent(QPaintEvent*) override
     {
+        if (usesFrostedMaterial()) return;
         QPainter painter(this);
         painter.setRenderHint(QPainter::Antialiasing);
         painter.setRenderHint(QPainter::SmoothPixmapTransform);
@@ -183,6 +246,9 @@ private:
         }
     }
 
+    QtGlassFlowScene* m_frosted = nullptr;
+    QSize m_frostedSize;
+    QImage m_frostedInput;
     QImage m_image;
     QImage m_pending;
     QFutureWatcher<QImage> m_worker;

@@ -1,6 +1,7 @@
 #include "scrollpolicy.h"
 #include "shellmotion.h"
 #include "shellpreferences.h"
+#include "ui/windowtransitions.h"
 #include <QApplication>
 #include <QEvent>
 #include <QGraphicsOpacityEffect>
@@ -20,20 +21,10 @@ class ScrollVisibility final : public QObject {
         m_fade = new QPropertyAnimation(m_effect, "opacity", this);
         m_hide.setSingleShot(true);
         m_hide.setInterval(qRound(ShellAppearance::number("motion.scrollbarIdleMs")));
-        m_fade->setEasingCurve(ShellMotion::curve("out"));
         connect(&m_hide, &QTimer::timeout, this, [this] { fade(0); });
         connect(m_bar, &QScrollBar::valueChanged, this, [this] { reveal(); });
         area->viewport()->installEventFilter(this);
         m_bar->installEventFilter(this);
-        connect(ShellPreferences::instance(), &ShellPreferences::changed, this,
-                [this](const QString& key) {
-                    if (key == "shell/motion" && !ShellMotion::enabled()) {
-                        const qreal target = m_fade->state() == QAbstractAnimation::Running
-                            ? m_fade->endValue().toReal() : m_effect->opacity();
-                        m_fade->stop();
-                        m_effect->setOpacity(target);
-                    }
-                });
         apply();
     }
     void apply() {
@@ -60,11 +51,11 @@ class ScrollVisibility final : public QObject {
     void fade(qreal target) {
         if (!m_effect)
             return;
-        m_fade->stop();
-        m_fade->setStartValue(m_effect->opacity());
-        m_fade->setEndValue(target);
-        m_fade->setDuration(ShellMotion::duration("motion.scrollbarFadeMs"));
-        m_fade->start();
+        if (m_fade->state() == QAbstractAnimation::Running && m_fade->endValue().toReal() == target)
+            return;
+        const qreal opacity = m_effect->opacity();
+        WindowTransitions::startOpacity(*m_fade, opacity, target,
+            ShellMotion::duration("motion.scrollbarFadeMs", qAbs(target - opacity)), ShellMotion::curve("out"));
     }
     void reveal() {
         if (m_policy == 2)

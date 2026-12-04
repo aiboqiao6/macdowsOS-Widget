@@ -7,6 +7,7 @@
 #include <QImage>
 #include <QPoint>
 #include <QRect>
+#include <QChronoTimer>
 #include <QTimer>
 #include <QElapsedTimer>
 #include <QPointer>
@@ -119,7 +120,7 @@ private:
     QElapsedTimer m_motionClock;
     QPropertyAnimation* m_slideAnimation = nullptr;
     QTimer m_renderTimer;
-    QTimer m_liveBackdropTimer;
+    QChronoTimer m_liveBackdropTimer;
     QRect m_backdropRect;
     QRect m_backdropCaptureRect;
     QRect m_lastBackdropGeometry;
@@ -128,9 +129,7 @@ private:
     quint64 m_liveBackdropFrames = 0;
     quint64 m_liveBackdropSamples = 0;
     quint64 m_backdropGeneration = 0;
-    int m_unchangedBackdropSamples = 0;
-    NativeWindows::HiddenWindows m_hiddenApplicationWindows;
-    bool m_desktopPrepared = false;
+    std::shared_ptr<NativeWindows::ExternalWindowHiding> m_windowHiding;
     bool m_initialBackdropPending = false;
     bool m_closing = false;
     bool m_customReloadPending = false;

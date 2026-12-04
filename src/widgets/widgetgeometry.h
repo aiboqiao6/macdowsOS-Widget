@@ -10,6 +10,7 @@ QVector<int> sizeVariants(DesktopWidget::CardKind kind, int current, int compact
 QString sizeLabel(DesktopWidget::CardKind kind, int variant);
 int gridColumnSpan(DesktopWidget::CardKind kind, int variant);
 int gridRowSpan(DesktopWidget::CardKind kind, int variant);
+qreal displayFactor(const QRect& area);
 int gridGapForArea(const QRect& area, qreal scale);
 QSize gridWidgetSize(DesktopWidget::CardKind kind, int variant, int cell, int gap);
 QPoint gridOrigin(const QRect& area, int gap);

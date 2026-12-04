@@ -26,17 +26,18 @@ extern "C" __declspec(dllexport) LRESULT CALLBACK DockMinimize(int code, WPARAM 
     if (!request)
         return next;
 
+    DWORD_PTR accepted = 0;
+    if (!SendMessageTimeoutW(receiver, request, wParam, 0, SMTO_ABORTIFHUNG | SMTO_BLOCK,
+                             100, &accepted) || !accepted)
+        return next;
+
     BOOL disabled = TRUE;
     if (FAILED(DwmSetWindowAttribute(source, DWMWA_TRANSITIONS_FORCEDISABLED, &disabled, sizeof(disabled))))
         return next;
 
-    DWORD_PTR accepted = 0;
-    if (SendMessageTimeoutW(receiver, request, wParam, 0, SMTO_ABORTIFHUNG | SMTO_BLOCK,
-                            100, &accepted) && accepted) {
-        replaying = true;
-        ShowWindow(source, command);
-        replaying = false;
-    }
+    replaying = true;
+    ShowWindow(source, command);
+    replaying = false;
 
     disabled = FALSE;
     DwmSetWindowAttribute(source, DWMWA_TRANSITIONS_FORCEDISABLED, &disabled, sizeof(disabled));

@@ -185,13 +185,9 @@ FirstRunWizard::FirstRunWizard(QWidget* parent)
     qualityHint->setStyleSheet(QStringLiteral("font-size:13px; color:#c9daeb;"));
     controls->addWidget(qualityHint);
     controls->addSpacing(12);
-    m_liveBackdrop = new QCheckBox(QStringLiteral("实时显示小组件背后的窗口"), settingsPanel);
-    m_liveBackdrop->setChecked(initialSettings.value(
-        QStringLiteral("appearance/liveBackdrop")).toBool());
     connect(m_qualityBox, qOverload<int>(&QComboBox::currentIndexChanged), this, [this]() {
         setRenderScale(m_qualityBox->currentData().toFloat());
     });
-    controls->addWidget(m_liveBackdrop);
     qualityLayout->addWidget(settingsPanel);
     qualityLayout->addStretch();
     auto* qualityFooter = new QHBoxLayout;
@@ -292,7 +288,7 @@ bool FirstRunWizard::run()
     if (screen) {
         const QRect area = screen->availableGeometry();
         move(area.center() - QPoint(width() / 2, height() / 2));
-        setBackgroundImage(captureDesktopComposite(screen, geometry(), this, renderScale()));
+        captureOpeningBackdrop();
     }
     QEventLoop loop;
     m_loop = &loop;
@@ -313,7 +309,6 @@ void FirstRunWizard::finish()
     AppSettings settings;
     settings.setValue(QStringLiteral("appearance/scale"), m_scaleSlider->value() / 100.0);
     settings.setValue(QStringLiteral("performance/renderScale"), m_qualityBox->currentData());
-    settings.setValue(QStringLiteral("appearance/liveBackdrop"), m_liveBackdrop->isChecked());
     settings.ensureDefaults();
     settings.sync();
     m_completed = true;

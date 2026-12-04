@@ -7,6 +7,7 @@
 #include <QSignalBlocker>
 #include "applicationcatalog.h"
 #include "finder/FileLocations.h"
+#include "finder/NativeShell.h"
 #include "media/systemmediasession.h"
 #include "shellpreferences.h"
 #include "systemcontrols.h"
@@ -157,6 +158,7 @@ void populateFinderMenu(LiquidGlassMenu *menu, const QVariantList &entries, QWin
             continue;
         }
         auto *action = menu->addAction(shortcut.isEmpty() ? title : title + QLatin1Char('\t') + shortcut);
+        action->setData(command);
         action->setEnabled(enabled);
         action->setCheckable(entry.value("checkable").toBool());
         action->setChecked(entry.value("checked").toBool());
@@ -218,6 +220,16 @@ MenuBarWindow::MenuBarWindow(ApplicationCatalog *apps, WindowModel *windows, Sys
     setProperty("windowTransitionsExcluded", true);
     setGlassRadius(0);
     connect(windows, &WindowModel::changed, this, &MenuBarWindow::rebuild);
+    m_finderMenuRefresh.setInterval(100);
+    connect(&m_finderMenuRefresh, &QTimer::timeout, this, [this] {
+        if (!m_finderMenuWindow || !m_finderMenuWindow->isVisible()) {
+            m_menu->hide();
+            return;
+        }
+        const auto context = finderMenuContext(m_finderMenuWindow, m_openMenu);
+        if (!context.isEmpty() && context != m_finderMenuContext)
+            presentMenu(m_openMenu, m_menu->pos(), context);
+    });
     connect(apps, &ApplicationCatalog::changed, this, &MenuBarWindow::rebuild);
     connect(&m_reveal, &QVariantAnimation::valueChanged, this, [this] {
         const qreal duration = m_reveal.duration();
@@ -233,8 +245,6 @@ MenuBarWindow::MenuBarWindow(ApplicationCatalog *apps, WindowModel *windows, Sys
             &MenuBarWindow::rebuild);
     connect(ShellPreferences::instance(), &ShellPreferences::changed, this,
             [this](const QString &key) {
-                if (key == "shell/motion" && !ShellMotion::enabled())
-                    animateHidden(m_hidden);
                 if (key == "shell/theme")
                     m_trayPoll.setInterval(qRound(ShellAppearance::number("bar.trayPollMs")));
                 if (key.startsWith("shell/bar/") || key.startsWith("shell/clock/") ||
@@ -452,7 +462,7 @@ void MenuBarWindow::rebuild() {
     if (m_applicationMenuWindow != menuWindow || m_applicationMenuProcess != menuProcess) {
         m_applicationMenuWindow = menuWindow;
         m_applicationMenuProcess = menuProcess;
-        m_applicationMenu.clear();
+        m_applicationMenu = ApplicationMenu::readNative(menuWindow, menuProcess);
         ++m_applicationMenuRevision;
         refreshApplicationMenu();
     }
@@ -595,8 +605,7 @@ void MenuBarWindow::rebuild() {
         }
         rightItem(id, title, size);
     }
-    if (isVisible() && m_items.contains("wifi") && state.wifiConnecting && !state.wifiConnected
-        && ShellMotion::enabled()) {
+    if (isVisible() && m_items.contains("wifi") && state.wifiConnecting && !state.wifiConnected) {
         if (!m_wifiScan.isActive())
             m_wifiScan.start(qRound(ShellAppearance::number("bar.wifiScanMs")));
     } else {
@@ -733,6 +742,20 @@ void MenuBarWindow::mousePressEvent(QMouseEvent *event) {
         event->accept();
         return;
     }
+    if (event->button() == Qt::LeftButton) {
+        const int hit = hitAt(event->position());
+        m_menuPressHandled = false;
+        if (hit >= 0 && m_hits[hit].enabled) {
+            const QString id = m_hits[hit].id;
+            if (menuOrder().contains(id) || m_applicationMenuHits.contains(id)) {
+                m_menuPressHandled = true;
+                cancelPressedHit();
+                event->accept();
+                showMenu(id, event->globalPosition().toPoint());
+                return;
+            }
+        }
+    }
     ShellSurface::mousePressEvent(event);
 }
 
@@ -756,6 +779,10 @@ void MenuBarWindow::mouseReleaseEvent(QMouseEvent *event) {
         }
         return;
     }
+    if (event->button() == Qt::LeftButton && std::exchange(m_menuPressHandled, false)) {
+        event->accept();
+        return;
+    }
     ShellSurface::mouseReleaseEvent(event);
 }
 
@@ -774,6 +801,13 @@ void MenuBarWindow::mouseDoubleClickEvent(QMouseEvent *event) {
             event->accept();
             return;
         }
+    }
+    const int hit = hitAt(event->position());
+    if (event->button() == Qt::LeftButton && hit >= 0 && m_hits[hit].enabled
+        && (menuOrder().contains(m_hits[hit].id) || m_applicationMenuHits.contains(m_hits[hit].id))) {
+        m_menuPressHandled = true;
+        event->accept();
+        return;
     }
     ShellSurface::mouseDoubleClickEvent(event);
 }
@@ -918,7 +952,83 @@ void MenuBarWindow::paintOverlay(QPainter &p) {
         }
     }
 }
+void MenuBarWindow::loadFinderMenuDetails(const QString &name, const QString &path, const QPointer<QQuickWindow> &owner,
+                                          const std::function<void(const QString &)> &dispatch) {
+    if (path.isEmpty())
+        return;
+    if (name == "edit") {
+        QHash<QString, QPointer<QAction>> actions;
+        for (auto *action : m_menu->actions()) {
+            const auto command = action->data().toString();
+            if (command == "undo" || command == "redo")
+                actions.insert(command, action);
+        }
+        auto *watcher = new QFutureWatcher<QVariantMap>(m_menu);
+        connect(m_menu, &QMenu::aboutToHide, watcher, &QFutureWatcherBase::cancel);
+        connect(watcher, &QFutureWatcherBase::finished, m_menu, [watcher, owner, actions] {
+            watcher->deleteLater();
+            if (!owner || watcher->isCanceled())
+                return;
+            const auto commands = watcher->result();
+            for (auto it = actions.cbegin(); it != actions.cend(); ++it) {
+                const auto title = commands.value(it.key()).toString();
+                if (auto *action = it.value().data(); action && !title.isEmpty()) {
+                    action->setText(title + QLatin1Char('\t') + action->text().section(QLatin1Char('\t'), 1));
+                    action->setEnabled(true);
+                }
+            }
+        });
+        watcher->setFuture(QtConcurrent::run(NativeShell::readBackgroundMenu, path));
+    } else if (name == "file") {
+        for (auto *action : m_menu->actions()) {
+            auto *submenu = action->menu();
+            if (!action->isEnabled() || !submenu || submenu->actions().isEmpty())
+                continue;
+            const QPointer<QAction> other = submenu->actions().front();
+            if (other->data().toString() != "openWith:")
+                continue;
+            const QPointer<QMenu> child(submenu);
+            auto *watcher = new QFutureWatcher<QVariantList>(m_menu);
+            connect(m_menu, &QMenu::aboutToHide, watcher, &QFutureWatcherBase::cancel);
+            connect(watcher, &QFutureWatcherBase::finished, m_menu, [this, watcher, child, other, owner, dispatch] {
+                watcher->deleteLater();
+                if (!owner || !child || !other || watcher->isCanceled() || !m_menu->actions().contains(child->menuAction()))
+                    return;
+                const auto handlers = watcher->result();
+                for (const auto &item : handlers) {
+                    const auto handler = item.toMap();
+                    auto *option = new QAction(handler.value("name").toString(), child);
+                    child->insertAction(other, option);
+                    const auto command = QStringLiteral("openWith:") + handler.value("id").toString();
+                    connect(option, &QAction::triggered, child, [dispatch, command] { dispatch(command); });
+                }
+                if (!handlers.isEmpty())
+                    child->insertSeparator(other);
+            });
+            watcher->setFuture(QtConcurrent::run(NativeShell::readOpenWithMenu, path));
+            break;
+        }
+    }
+}
+
+QVariantMap MenuBarWindow::finderMenuContext(QQuickWindow *owner, const QString &name) const {
+    QVariant description;
+    if (!owner || !QMetaObject::invokeMethod(owner, "finderTrackedMenu",
+                                             Q_RETURN_ARG(QVariant, description), Q_ARG(QVariant, name)))
+        return {};
+    auto context = description.metaType() == QMetaType::fromType<QJSValue>()
+        ? description.value<QJSValue>().toVariant().toMap() : description.toMap();
+    if (!context.isEmpty())
+        context.insert("canRestoreTile", m_windows->canRestoreTile(owner->winId()));
+    return context;
+}
+
 void MenuBarWindow::showMenu(const QString &name, const QPoint &point) {
+    presentMenu(name, point, {});
+}
+
+void MenuBarWindow::presentMenu(const QString &name, const QPoint &point,
+                                const QVariantMap &updatedFinderContext) {
     const auto active = m_windows->activeWindow();
     if (auto item = m_applicationMenuHits.constFind(name); item != m_applicationMenuHits.cend()) {
         if (item->enabled && active.id == m_applicationMenuWindow &&
@@ -929,11 +1039,16 @@ void MenuBarWindow::showMenu(const QString &name, const QPoint &point) {
     if (name != "system" && (active.process != QCoreApplication::applicationPid() ||
         active.executable != "builtin:finder" || !menuOrder().contains(name)))
         return;
+    if (m_menu && m_menu->isVisible() && m_openMenu == name && updatedFinderContext.isEmpty())
+        return;
     ++m_menuTrackingRevision;
     if (!m_menu) {
         m_menu = new LiquidGlassMenu(font(), this, LiquidGlassMenu::Presentation::MenuBar);
         connect(m_menu, &QMenu::aboutToHide, this, [this] {
             ++m_menuTrackingRevision;
+            m_finderMenuRefresh.stop();
+            m_finderMenuWindow.clear();
+            m_finderMenuContext.clear();
             m_openMenu.clear();
             setHoveredHit(isVisible() ? hitAt(mapFromGlobal(QCursor::pos())) : -1);
             update();
@@ -945,7 +1060,6 @@ void MenuBarWindow::showMenu(const QString &name, const QPoint &point) {
     const auto resetMenu = [&] {
         replacing = m_menu->isVisible();
         if (replacing) {
-            m_menu->fadeCurrentContents();
             // QMenu can resize after each QAction is removed or inserted.
             m_menu->setUpdatesEnabled(false);
             m_menu->setFixedSize(m_menu->size());
@@ -957,17 +1071,17 @@ void MenuBarWindow::showMenu(const QString &name, const QPoint &point) {
         m_menuOwnerProcess = active.process;
         update();
         m_menu->setFont(font());
+        m_menu->setProperty("finderFileMenu", name == QStringLiteral("file"));
         m_menu->clear();
     };
     const auto presentMenu = [&] {
         if (replacing) {
             m_menu->setMinimumSize(minimum);
             m_menu->setMaximumSize(maximum);
-            // The popup repaints its GL surface synchronously at the new geometry.
             m_menu->setUpdatesEnabled(true);
         }
         const QRect anchor = anchorFor(name);
-        m_menu->popup(anchor.isValid() ? QPoint(anchor.left(), anchor.bottom() + 1) : point);
+        m_menu->popup(anchor.isValid() ? QPoint(anchor.left() - 5, frameGeometry().bottom() + 2) : point);
     };
     auto add = [&](const QString &title, const QString &command) {
         auto *a = m_menu->addAction(title);
@@ -978,15 +1092,18 @@ void MenuBarWindow::showMenu(const QString &name, const QPoint &point) {
         QPointer<QQuickWindow> owner;
         for (auto *candidate : QGuiApplication::allWindows())
             if (candidate->isVisible() && candidate->winId() == WId(active.id)) { owner = qobject_cast<QQuickWindow*>(candidate); break; }
-        QVariant description;
-        if (owner && QMetaObject::invokeMethod(owner, "finderMenuEntries", Q_RETURN_ARG(QVariant, description), Q_ARG(QVariant, name))) {
-            const auto entries = description.metaType() == QMetaType::fromType<QJSValue>()
-                ? description.value<QJSValue>().toVariant().toList() : description.toList();
+        const auto context = updatedFinderContext.isEmpty()
+            ? finderMenuContext(owner, name) : updatedFinderContext;
+        if (!context.isEmpty()) {
+            const auto entries = context.value("entries").toList();
             if (owner && owner->isVisible() && !entries.isEmpty()) {
-                // Do not remove the current menu while Finder queries Explorer and the clipboard.
+                const auto *previous = updatedFinderContext.isEmpty() ? nullptr : m_menu->activeAction();
+                const QString activeCommand = previous ? previous->data().toString() : QString{};
                 resetMenu();
+                m_finderMenuWindow = owner;
+                m_finderMenuContext = context;
                 m_menu->setHostWindow(owner);
-                populateFinderMenu(m_menu, entries, owner, [this, owner, id = active.id](const QString &command) {
+                const auto dispatch = [this, owner, id = active.id](const QString &command) {
                     if (!owner || !owner->isVisible() || command.isEmpty())
                         return;
                     const bool external = command.startsWith("shell:");
@@ -1002,12 +1119,27 @@ void MenuBarWindow::showMenu(const QString &name, const QPoint &point) {
                         else
                             QMetaObject::invokeMethod(owner, "performFinderCommand", Q_ARG(QVariant, command));
                     });
-                }, m_windows->canRestoreTile(active.id));
+                };
+                populateFinderMenu(m_menu, entries, owner, dispatch, context.value("canRestoreTile").toBool());
                 presentMenu();
+                if (!activeCommand.isEmpty()) {
+                    for (auto *action : m_menu->actions()) {
+                        if (action->isEnabled() && action->data().toString() == activeCommand) {
+                            m_menu->setActiveAction(action);
+                            break;
+                        }
+                    }
+                }
+                loadFinderMenuDetails(name, context.value("nativeDetailsPath").toString(), owner, dispatch);
+                if (!m_finderMenuRefresh.isActive())
+                    m_finderMenuRefresh.start();
             }
         }
         return;
     }
+    m_finderMenuRefresh.stop();
+    m_finderMenuWindow.clear();
+    m_finderMenuContext.clear();
     resetMenu();
     m_menu->setHostWindow(nullptr);
     add(QStringLiteral("关于本机"), "aboutComputer");
@@ -1048,24 +1180,44 @@ void MenuBarWindow::showMenu(const QString &name, const QPoint &point) {
     presentMenu();
 }
 bool MenuBarWindow::eventFilter(QObject *target, QEvent *event) {
+    if (m_popupTitlePress && qobject_cast<QWidget *>(target)) {
+        if (event->type() == QEvent::MouseButtonRelease
+            && static_cast<QMouseEvent *>(event)->button() == Qt::LeftButton) {
+            m_popupTitlePress.reset();
+            event->accept();
+            return true;
+        }
+        if (event->type() == QEvent::MouseButtonPress || event->type() == QEvent::MouseButtonDblClick) {
+            const auto *mouse = static_cast<QMouseEvent *>(event);
+            if (mouse->button() == Qt::LeftButton && mouse->timestamp() == *m_popupTitlePress) {
+                event->accept();
+                return true;
+            }
+            m_popupTitlePress.reset();
+        }
+    }
     if (isVisible() && m_menu && m_menu->isVisible()) {
         if (event->type() == QEvent::MouseMove) {
-            const auto revision = ++m_menuTrackingRevision;
             const auto *mouse = static_cast<QMouseEvent *>(event);
-            const QPoint position = mouse->globalPosition().toPoint();
-            const int index = hitAt(mapFromGlobal(position));
-            if (index >= 0 && m_hits[index].enabled) {
-                const QString requested = m_hits[index].id;
-                if (requested != m_openMenu && menuOrder().contains(requested)) {
-                    QTimer::singleShot(0, this, [this, revision, requested, position] {
+            m_menuPointer = mouse->globalPosition().toPoint();
+            const int index = hitAt(mapFromGlobal(m_menuPointer));
+            if (index >= 0 && m_hits[index].enabled && menuOrder().contains(m_hits[index].id)) {
+                if (!m_menuMotionQueued) {
+                    m_menuMotionQueued = true;
+                    const auto revision = m_menuTrackingRevision;
+                    QTimer::singleShot(0, this, [this, revision] {
+                        m_menuMotionQueued = false;
                         if (revision != m_menuTrackingRevision || !isVisible() || !m_menu->isVisible())
                             return;
-                        const QRectF item = m_items.value(requested);
-                        if (item.contains(mapFromGlobal(position)))
-                            showMenu(requested, mapToGlobal(item.bottomLeft().toPoint()));
+                        const int hit = hitAt(mapFromGlobal(m_menuPointer));
+                        if (hit < 0 || !m_hits[hit].enabled)
+                            return;
+                        const QString id = m_hits[hit].id;
+                        if (id != m_openMenu && menuOrder().contains(id))
+                            showMenu(id, m_menuPointer);
                     });
-                    return true;
                 }
+                return true;
             }
         } else if (event->type() == QEvent::KeyPress) {
             ++m_menuTrackingRevision;
@@ -1095,8 +1247,34 @@ bool MenuBarWindow::eventFilter(QObject *target, QEvent *event) {
                     }
                 }
             }
-        } else if (event->type() == QEvent::MouseButtonPress) {
+        } else if (qobject_cast<QWidget *>(target) &&
+                   (event->type() == QEvent::MouseButtonPress || event->type() == QEvent::MouseButtonDblClick)) {
             ++m_menuTrackingRevision;
+            const auto *mouse = static_cast<QMouseEvent *>(event);
+            const QPoint global = mouse->globalPosition().toPoint();
+            const int hit = hitAt(mapFromGlobal(global));
+            if (mouse->button() == Qt::LeftButton && hit >= 0 && m_hits[hit].enabled) {
+                const QString id = m_hits[hit].id;
+                if (menuOrder().contains(id) || m_applicationMenuHits.contains(id)) {
+                    const auto press = mouse->timestamp();
+                    m_popupTitlePress = press;
+                    // A closed popup can lose the native mouse release along with its grab.
+                    QTimer::singleShot(0, this, [this, press] {
+                        if (m_popupTitlePress == press)
+                            m_popupTitlePress.reset();
+                    });
+                    const bool nativeMenu = m_applicationMenuHits.contains(id);
+                    if (id == m_openMenu || nativeMenu) {
+                        m_menu->dismissFromAnchor();
+                        if (nativeMenu)
+                            showMenu(id, global);
+                    } else {
+                        showMenu(id, global);
+                    }
+                    event->accept();
+                    return true;
+                }
+            }
         }
     }
     return ShellSurface::eventFilter(target, event);

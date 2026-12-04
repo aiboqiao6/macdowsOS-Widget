@@ -1,4 +1,5 @@
 #pragma once
+#include "ui/windowtransitions.h"
 #include "shellsurface.h"
 #include <QVector>
 #include <QSize>
@@ -32,9 +33,8 @@ protected:
     void wheelEvent(QWheelEvent *) override;
 private:
     void layoutSearch();
-    void synchronizeMotion();
     void animateVisibility(bool opening);
-    QVariantAnimation m_visibility;
+    WindowTransitions::OpacityFade m_visibility;
     bool m_closing = false;
     bool m_dragActive = false;
     QLineEdit *m_search;

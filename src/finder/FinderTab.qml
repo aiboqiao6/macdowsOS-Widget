@@ -66,13 +66,15 @@ Item {
             folderModel.sortField = state.sortField
             folderModel.sortReversed = state.sortReversed
             filteredModel.grouping = state.grouping
-            filteredModel.recursiveSearch = state.recursiveSearch
             browser.viewMode = state.viewMode
             browser.iconView = state.iconView
-            searchText = state.search
-            searchKind = state.searchKind === undefined ? -1 : state.searchKind
+        }
+        if (state.search !== undefined) {
             searchComputer = state.searchComputer === true
-            searchExpanded = state.searchExpanded
+            searchKind = state.searchKind === undefined ? -1 : state.searchKind
+            searchExpanded = state.searchExpanded === true
+            filteredModel.recursiveSearch = state.recursiveSearch === true
+            searchText = state.search
         }
         if (state.showHidden !== undefined)
             folderModel.showHidden = state.showHidden

@@ -15,6 +15,16 @@
 using namespace CardMetrics;
 using namespace WidgetGeometry;
 
+namespace {
+QRect widgetDisplayGeometry(const QRect &area) {
+    if (!area.isEmpty())
+        for (const auto *screen : QGuiApplication::screens())
+            if (screen->availableGeometry() == area)
+                return screen->geometry();
+    return area;
+}
+}
+
 bool DesktopWidget::setCardVariant(int variant)
 {
     if (m_previewOnly || m_shellHidden
@@ -76,13 +86,13 @@ void DesktopWidget::applyScale(qreal scale)
     }
     if (m_library)
         m_library->updateScreenLayout();
-    setGlassRadius(LiquidGlassStyle::cardCornerRadius() * m_widgetScale);
-    const int cell = gridCellForScale(m_widgetScale, m_previewOnly);
     QScreen* currentScreen = QGuiApplication::screenAt(geometry().center());
     if (!currentScreen)
         currentScreen = QGuiApplication::primaryScreen();
-    const int gap = gridGapForArea(currentScreen ? currentScreen->availableGeometry() : QRect(),
-                                  m_widgetScale, m_previewOnly);
+    const QRect area = currentScreen ? currentScreen->availableGeometry() : QRect{};
+    const bool preview = m_previewOnly || m_sidebarOnly;
+    const int cell = gridCellForScale(m_widgetScale, preview, area);
+    const int gap = gridGapForArea(area, m_widgetScale, preview);
     setFixedSize(gridWidgetSize(m_cardKind, m_cardVariant, cell, gap));
     if (isVisible() && (overlapsVisibleWidget(geometry(), this)
         || (currentScreen && !currentScreen->availableGeometry().contains(geometry())))) {
@@ -104,7 +114,15 @@ void DesktopWidget::updateCardGeometry()
     // 每个窗口仅包含一个完整玻璃对象；基类管理圆角与背景，本类负责选定卡片内容。
     setGlassObjectVisible(0, true);
     setGlassObjectGeometry(0, QPointF(0, 0), QSizeF(width(), height()));
-    setGlassObjectCornerRadius(0, float(LiquidGlassStyle::cardCornerRadius() * m_widgetScale));
+    setGlassRadius(LiquidGlassStyle::cardCornerRadius() * cardPaintScale());
+}
+
+qreal DesktopWidget::cardPaintScale() const
+{
+    if (m_previewOnly || m_sidebarOnly)
+        return m_widgetScale;
+    const int reference = gridWidgetSize(m_cardKind, m_cardVariant, gridBaseCell(), qRound(gridBaseGap())).height();
+    return qMax(0.1, height() / qreal(reference));
 }
 
 void DesktopWidget::moveToGroupPosition()
@@ -115,7 +133,7 @@ void DesktopWidget::moveToGroupPosition()
     if (!screen)
         return;
     const QRect area = screen->availableGeometry();
-    const int cell = gridCellForScale(m_widgetScale);
+    const int cell = gridCellForScale(m_widgetScale, false, area);
     const int gap = gridGapForArea(area, m_widgetScale);
     const int pitch = cell + gap;
     // 扣除两侧外边距后计算网格容量，同时保留末端一份间隙。
@@ -164,9 +182,9 @@ QRect DesktopWidget::nearestGridRect(CardKind kind, int variant,
                                      const QPoint& requestedTopLeft, qreal scale,
                                      const DesktopWidget* ignored)
 {
-    const int cell = gridCellForScale(scale);
+    const int base = gridCellForScale(scale);
     const int columnSpan = gridColumnSpan(kind, variant);
-    const QSize roughSize(cell * columnSpan, cell);
+    const QSize roughSize(base * columnSpan, base);
     QScreen* screen = QGuiApplication::screenAt(
         requestedTopLeft + QPoint(roughSize.width() / 2, roughSize.height() / 2));
     if (!screen)
@@ -177,6 +195,7 @@ QRect DesktopWidget::nearestGridRect(CardKind kind, int variant,
         return QRect(requestedTopLeft, roughSize);
 
     const QRect area = screen->availableGeometry();
+    const int cell = gridCellForScale(scale, false, area);
     const int gap = gridGapForArea(area, scale);
     const QSize widgetSize = gridWidgetSize(kind, variant, cell, gap);
     const int pitch = cell + gap;
@@ -221,14 +240,15 @@ QRect DesktopWidget::nearbyWidgetRect(CardKind kind, int variant,
                                       const QPoint& requestedTopLeft, qreal scale,
                                       const DesktopWidget* ignored)
 {
-    const int cell = gridCellForScale(scale);
+    const int base = gridCellForScale(scale);
     QScreen* screen = QGuiApplication::screenAt(requestedTopLeft);
     if (!screen)
-        screen = QGuiApplication::screenAt(requestedTopLeft + QPoint(cell / 2, cell / 2));
+        screen = QGuiApplication::screenAt(requestedTopLeft + QPoint(base / 2, base / 2));
     if (!screen)
         return {};
 
     const QRect area = screen->availableGeometry();
+    const int cell = gridCellForScale(scale, false, area);
     const int gap = gridGapForArea(area, scale);
     const QSize size = gridWidgetSize(kind, variant, cell, gap);
     const QRect requested(requestedTopLeft, size);
@@ -336,7 +356,7 @@ void DesktopWidget::showGridPreview(CardKind kind, int variant, const QPoint& de
         return;
     }
     const QRect area = screen->availableGeometry();
-    const int cell = gridCellForScale(scale);
+    const int cell = gridCellForScale(scale, false, area);
     const int gap = gridGapForArea(area, scale);
     const QSize size = gridWidgetSize(kind, variant, cell, gap);
     if (size.width() > area.width() || size.height() > area.height()) {
@@ -369,7 +389,7 @@ bool DesktopWidget::placeAtDesktopPoint(const QPoint& point)
     if (!screen)
         return false;
     const QRect area = screen->availableGeometry();
-    const int cell = gridCellForScale(m_widgetScale);
+    const int cell = gridCellForScale(m_widgetScale, false, area);
     const QSize size = gridWidgetSize(m_cardKind, m_cardVariant, cell,
                                       gridGapForArea(area, m_widgetScale));
     if (size.width() > area.width() || size.height() > area.height())
@@ -391,16 +411,18 @@ bool DesktopWidget::placeAtDesktopPoint(const QPoint& point)
     return true;
 }
 
-int DesktopWidget::gridCellForScale(qreal scale, bool previewOnly)
+int DesktopWidget::gridCellForScale(qreal scale, bool previewOnly, const QRect& area)
 {
-    const qreal factor = previewOnly ? 1.0 : desktopSizeFactor();
-    return qMax(1, qRound(qRound(gridBaseCell() * scale / factor) * factor));
+    const qreal factor = previewOnly ? 1.0 : desktopSizeFactor() * displayFactor(widgetDisplayGeometry(area));
+    const qreal user = scale / (previewOnly ? 1.0 : desktopSizeFactor());
+    return qMax(1, qRound(gridBaseCell() * user * factor));
 }
 
 int DesktopWidget::gridGapForArea(const QRect& area, qreal scale, bool previewOnly)
 {
     const qreal factor = previewOnly ? 1.0 : desktopSizeFactor();
-    return qRound(WidgetGeometry::gridGapForArea(area, scale / factor) * factor);
+    const QRect display = previewOnly ? QRect{} : widgetDisplayGeometry(area);
+    return qRound(WidgetGeometry::gridGapForArea(display, scale / factor) * factor);
 }
 
 QSize DesktopWidget::cardSize(CardKind kind, int variant, qreal scale, const QRect& workArea, bool desktop)
@@ -408,7 +430,7 @@ QSize DesktopWidget::cardSize(CardKind kind, int variant, qreal scale, const QRe
     const qreal minimum = desktop ? desktopScale(0.40) : 0.40;
     const qreal maximum = desktop ? desktopScale(2.0) : 2.0;
     scale = qBound(minimum, scale, maximum);
-    return gridWidgetSize(kind, variant, gridCellForScale(scale, !desktop),
+    return gridWidgetSize(kind, variant, gridCellForScale(scale, !desktop, workArea),
                           gridGapForArea(workArea, scale, !desktop));
 }
 

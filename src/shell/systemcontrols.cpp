@@ -589,13 +589,24 @@ void bluetooth(SystemControlSnapshot &s, SystemControls::Command command,
     }
     for (auto &device : s.devices) {
         const auto address = PowerDevices::normalizedBluetoothAddress(device.id);
-        if (connections.devices.contains(address)) {
-            const bool live = connections.devices.constFind(address).value().ConnectionStatus()
-                == winrt::Windows::Devices::Bluetooth::BluetoothConnectionStatus::Connected;
-            device.connected = live;
-            if (!live && connections.sessions.contains(address) && !connections.connectionDeadlines.contains(address))
-                connections.connectionDeadlines.insert(address, QDateTime::currentMSecsSinceEpoch() + 10000);
+        const auto cached = connections.devices.constFind(address);
+        if (cached == connections.devices.cend())
+            continue;
+        using namespace winrt::Windows::Devices::Bluetooth;
+        using DeviceAbi = winrt::impl::abi_t<IBluetoothLEDevice>;
+        const auto abi = reinterpret_cast<DeviceAbi *>(winrt::get_abi(cached.value()));
+        int32_t status = int32_t(BluetoothConnectionStatus::Disconnected);
+        if (FAILED(abi->get_ConnectionStatus(&status))) {
+            // The OS can remove a device while its cached session is still present.
+            // Drop it and keep the connection status from the current enumeration.
+            connections.closeLowEnergy(address);
+            connections.connectionDeadlines.remove(address);
+            continue;
         }
+        device.connected = status == int32_t(BluetoothConnectionStatus::Connected);
+        if (!device.connected && connections.sessions.contains(address)
+            && !connections.connectionDeadlines.contains(address))
+            connections.connectionDeadlines.insert(address, QDateTime::currentMSecsSinceEpoch() + 10000);
     }
     // Bound both classic and LE requests, including devices removed during a connection attempt.
     const auto now = QDateTime::currentMSecsSinceEpoch();
@@ -1370,11 +1381,13 @@ bool SystemControls::openAudioOutputSettings(const QString &endpointId) {
     return openSettings("sound");
 }
 namespace {
-bool sendWindowsKey(unsigned short key) {
+bool sendWindowsKey(unsigned short key, quintptr tag = 0) {
 #ifdef Q_OS_WIN
     INPUT input[4]{};
-    for (auto &i : input)
+    for (auto &i : input) {
         i.type = INPUT_KEYBOARD;
+        i.ki.dwExtraInfo = tag;
+    }
     input[0].ki.wVk = VK_LWIN;
     input[1].ki.wVk = key;
     input[2].ki.wVk = key;
@@ -1395,4 +1408,4 @@ bool SystemControls::lockScreen() {
 #endif
 }
 bool SystemControls::projectScreen() { return sendWindowsKey('K'); }
-bool SystemControls::openNotificationCenter() { return sendWindowsKey('N'); }
+bool SystemControls::openNotificationCenter() { return sendWindowsKey('N', nativeNotificationShortcutTag); }

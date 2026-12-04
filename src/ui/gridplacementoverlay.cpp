@@ -1,4 +1,5 @@
 #include "ui/gridplacementoverlay.h"
+#include "ui/windowtransitions.h"
 #include <QPainter>
 #include <QPropertyAnimation>
 #include <QWidget>
@@ -107,13 +108,7 @@ private:
 
     void animateOpacity(qreal start, qreal end, int duration)
     {
-        if (!m_opacityAnimation)
-            return;
-        m_opacityAnimation->stop();
-        m_opacityAnimation->setDuration(qMax(1, duration));
-        m_opacityAnimation->setStartValue(start);
-        m_opacityAnimation->setEndValue(end);
-        m_opacityAnimation->start();
+        WindowTransitions::startOpacity(*m_opacityAnimation, start, end, duration, QEasingCurve::InOutCubic);
     }
 
     QPropertyAnimation* m_opacityAnimation = nullptr;

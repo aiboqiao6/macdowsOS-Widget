@@ -15,7 +15,6 @@ WidgetLibraryDialog* DesktopWidget::m_library = nullptr;
 #include <QToolTip>
 #include <QGuiApplication>
 #include <QScreen>
-#include <QSet>
 #include <QSystemTrayIcon>
 #include <QtMath>
 #include <utility>
@@ -60,7 +59,6 @@ WidgetLibraryDialog* DesktopWidget::widgetLibrary()
                 });
     }
     // 图库可能比设置窗口存活更久，每次打开时重新同步全局显示配置。
-    m_library->setLiveBackdropEnabled(AppSettings().value("appearance/liveBackdrop", true).toBool());
     m_library->setRenderScale(AppSettings().value("performance/renderScale", .60).toFloat());
     return m_library;
 }
@@ -83,10 +81,14 @@ void DesktopWidget::openSidebarLibrary(NotificationPanel* panel)
     gallery->showGallery();
 }
 
+bool DesktopWidget::sidebarLibraryIsOpen(const NotificationPanel* panel)
+{
+    return m_library && m_library->isVisible() && m_library->sidebarTarget() == panel;
+}
+
 bool DesktopWidget::sidebarLibraryContains(const NotificationPanel* panel, const QPoint& point)
 {
-    return m_library && m_library->isVisible() && m_library->sidebarTarget() == panel
-        && m_library->geometry().contains(point);
+    return sidebarLibraryIsOpen(panel) && m_library->geometry().contains(point);
 }
 
 void DesktopWidget::closeSidebarLibrary(const NotificationPanel* panel)
@@ -134,15 +136,7 @@ void DesktopWidget::mousePressEvent(QMouseEvent* event)
 
 void DesktopWidget::windowDragStarted()
 {
-    NativeWindows::restoreApplicationWindows(m_dragHiddenWindows);
-    m_dragHiddenWindows.clear();
-    QSet<WId> widgetWindows;
-    for (DesktopWidget* widget : std::as_const(s_instances)) {
-        if (!widget || !widget->isVisible())
-            continue;
-        widgetWindows.insert(widget->winId());
-    }
-    m_dragHiddenWindows = NativeWindows::hideApplicationWindows(widgetWindows);
+    m_dragWindowHiding = NativeWindows::hideExternalApplicationWindows();
 }
 
 void DesktopWidget::windowDragFinished()
@@ -151,12 +145,25 @@ void DesktopWidget::windowDragFinished()
     hideGridPreview();
     bool shouldSave = false;
     if (!m_restoringPosition) {
-        const QRect target = nearbyWidgetRect(m_cardKind, m_cardVariant, pos(), m_widgetScale, this);
+        QRect target = nearbyWidgetRect(m_cardKind, m_cardVariant, pos(), m_widgetScale, this);
+        if (!target.isValid()) {
+            if (const auto *display = QGuiApplication::screenAt(geometry().center())) {
+                const QRect area = display->availableGeometry();
+                const QSize card = cardSize(m_cardKind, m_cardVariant, m_widgetScale, area, true);
+                if (card.width() <= area.width() && card.height() <= area.height()) {
+                    const QPoint topLeft(qBound(area.left(), x(), area.right() - card.width() + 1),
+                                         qBound(area.top(), y(), area.bottom() - card.height() + 1));
+                    const QRect freePosition(topLeft, card);
+                    if (!overlapsVisibleWidget(freePosition, this))
+                        target = freePosition;
+                }
+            }
+        }
         m_restoringPosition = true;
         if (target.isValid()) {
             setFixedSize(target.size());
             move(target.topLeft());
-        } else if (overlapsVisibleWidget(geometry(), this)) {
+        } else {
             move(m_dragOrigin);
         }
         m_restoringPosition = false;
@@ -164,9 +171,7 @@ void DesktopWidget::windowDragFinished()
         shouldSave = true;
     }
 
-    NativeWindows::restoreApplicationWindows(m_dragHiddenWindows);
-    m_dragHiddenWindows.clear();
-    // 先恢复普通应用窗口，再保存最终布局。
+    m_dragWindowHiding.reset();
     if (shouldSave)
         saveAllConfigurations();
 }
@@ -179,9 +184,10 @@ void DesktopWidget::mouseReleaseEvent(QMouseEvent* event)
     LiquidGlassWidget::mouseReleaseEvent(event);
     if (!clicked)
         return;
-    const QPointF point = event->position() / m_widgetScale;
+    const qreal scale = cardPaintScale();
+    const QPointF point = event->position() / scale;
     if (m_cardKind == CardKind::Music) {
-        const auto regions = MusicCard::layout(QRectF(0, 0, width() / m_widgetScale, height() / m_widgetScale));
+        const auto regions = MusicCard::layout(QRectF(0, 0, width() / scale, height() / scale));
         auto* media = SystemMediaSession::instance();
         const auto& state = media->snapshot();
         if (state.canToggle && regions.toggle.contains(point))
@@ -194,10 +200,10 @@ void DesktopWidget::mouseReleaseEvent(QMouseEvent* event)
     }
     if (m_cardKind == CardKind::Dictionary
         && WidgetGeometry::dictionaryLayout(
-            QRectF(0, 0, width() / m_widgetScale, height() / m_widgetScale), m_cardVariant).refresh.contains(point))
+            QRectF(0, 0, width() / scale, height() / scale), m_cardVariant).refresh.contains(point))
         refreshDictionary();
     else if (m_cardKind == CardKind::Weather
-             && QRectF(36, 27, width() / m_widgetScale - 64, 32).contains(point))
+             && QRectF(36, 27, width() / scale - 64, 32).contains(point))
         searchWeatherCity();
 }
 
@@ -269,13 +275,13 @@ QVector<int> DesktopWidget::cardSizeVariants() const
 
 void DesktopWidget::removeFromDesktop()
 {
-    if (m_previewOnly) return;
-    s_instances.removeAll(this);
+    if (m_previewOnly || !s_instances.removeOne(this))
+        return;
+    hide();
+    hideGridPreview();
     updateTrayVisibilityLabel();
     updateRearrangeLabel();
     saveAllConfigurations();
-    hideGridPreview();
-    hide();
     deleteLater();
 }
 

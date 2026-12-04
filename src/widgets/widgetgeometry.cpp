@@ -77,19 +77,22 @@ int gridRowSpan(DesktopWidget::CardKind kind, int variant)
             && normalized == 2) ? 2 : 1;
 }
 
+qreal displayFactor(const QRect& area)
+{
+    if (area.isEmpty())
+        return 1.;
+    const qreal shorterSide = qMin(area.width(), area.height());
+    const qreal fitted = qBound(ShellAppearance::number("widget.grid.minimumScreenFactor"),
+        shorterSide / ShellAppearance::number("widget.grid.referenceScreenHeight"),
+        ShellAppearance::number("widget.grid.maximumScreenFactor"));
+    return 1. + (fitted - 1.) * ShellAppearance::number("widget.grid.screenAdaptation");
+}
+
 int gridGapForArea(const QRect& area, qreal scale)
 {
     const int minimum = qRound(ShellAppearance::number("widget.grid.minimumGap"));
     const int maximum = qRound(ShellAppearance::number("widget.grid.maximumGap"));
-    qreal factor = 1;
-    if (area.isValid()) {
-        const qreal shortest = qMin(area.width(), area.height());
-        const qreal fitted = qBound(ShellAppearance::number("widget.grid.minimumScreenFactor"),
-            shortest / ShellAppearance::number("widget.grid.referenceScreenHeight"),
-            ShellAppearance::number("widget.grid.maximumScreenFactor"));
-        factor += (fitted - 1) * ShellAppearance::number("widget.grid.screenAdaptation");
-    }
-    return qBound(minimum, qRound(gridBaseGap() * scale * factor), maximum);
+    return qBound(minimum, qRound(gridBaseGap() * scale * displayFactor(area)), maximum);
 }
 
 QSize gridWidgetSize(DesktopWidget::CardKind kind, int variant, int cell, int gap)

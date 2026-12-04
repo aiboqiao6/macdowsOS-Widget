@@ -134,7 +134,7 @@ Item {
     function select(index, modifiers) { if (controller) controller.select(index, modifiers) }
     function selectAll() { if (controller) controller.selectAll() }
     function openSelected() { if (controller) controller.openSelected() }
-    function showContextMenu() { if (controller) controller.showContextMenu() }
+    function showContextMenu(opener) { if (controller) controller.showContextMenu(opener) }
     function fileIconSource(url) { return items.fileIconSource(url) }
     onActiveFocusChanged: if (activeFocus) focusBrowser()
     Rectangle {

@@ -16,16 +16,15 @@ class MacDialog;
 class FinderHost final : public QObject {
     Q_OBJECT
     Q_PROPERTY(bool dark READ dark NOTIFY appearanceChanged)
-    Q_PROPERTY(bool motion READ motion NOTIFY appearanceChanged)
     Q_PROPERTY(QVariantMap palette READ palette NOTIFY appearanceChanged)
 public:
     explicit FinderHost(QObject *parent = nullptr);
     ~FinderHost() override;
     bool open(const QString &path = {}, bool reuse = true);
     void revealFile(const QString &path);
+    void search(const QString &query, bool inCloud);
     ExplorerWindowActivation prepareExplorerWindow(const ExplorerWindowState &state);
     bool dark() const;
-    bool motion() const;
     QVariantMap palette() const;
     Q_INVOKABLE double metric(const QString &key) const;
     Q_INVOKABLE QColor color(const QString &key) const;

@@ -94,6 +94,7 @@ class SystemControls final : public QObject {
     static bool projectScreen();
     static bool lockScreen();
     static bool openNotificationCenter();
+    static constexpr quintptr nativeNotificationShortcutTag = 0x4d444e43;
   signals:
     void changed();
     void failed(const QString &reason);

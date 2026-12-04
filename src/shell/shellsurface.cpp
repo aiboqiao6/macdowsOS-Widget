@@ -13,8 +13,10 @@
 #include <QSet>
 #include <QScreen>
 #include <QTimer>
+#include <QWindow>
 #include <QToolTip>
 #include <QtMath>
+#include <utility>
 
 ShellSurface::ShellSurface(const QString &name, bool interactive)
     : LiquidGlassWidget(nullptr), m_interactive(interactive) {
@@ -58,12 +60,30 @@ void ShellSurface::present(const QRect &area, bool requestFocus) {
     if (isVisible() && !requestFocus)
         return;
     synchronizeMaterial();
+    captureOpeningBackdrop();
     show();
+    synchronizeInputRegion();
     raise();
     if (m_interactive) {
         activateWindow();
         setFocus(Qt::PopupFocusReason);
     }
+}
+void ShellSurface::enableShapeInput() {
+    m_shapeInput = true;
+    connect(this, &QOpenGLWidget::aboutToCompose, this, &ShellSurface::synchronizeInputRegion);
+}
+void ShellSurface::synchronizeInputRegion() {
+    if (!m_shapeInput || !isVisible() || !windowHandle())
+        return;
+    const QRegion footprint = (glassFootprint() | popupInkFootprint()).intersected(rect());
+    if (windowHandle()->mask() != footprint)
+        windowHandle()->setMask(footprint);
+}
+bool ShellSurface::containsPopupPress(const QPoint &point) const {
+    if (m_shapeInput)
+        return (glassFootprint() | popupInkFootprint()).contains(mapFromGlobal(point));
+    return geometry().contains(point);
 }
 void ShellSurface::setSurfaceRect(const QRectF &rect, qreal radius) {
     m_surfaceRect = rect;
@@ -215,6 +235,11 @@ void ShellSurface::glyph(QPainter &p, const QRectF &rect, const QString &id,
         p.drawPolyline(QPolygonF{
             {-10, -5}, {-10, -8}, {-2, -8}, {1, -5}, {10, -5}, {10, 8}, {-10, 8}, {-10, -5}});
         p.drawLine(QPointF(-10, -3), QPointF(10, -3));
+    } else if (id == "document") {
+        p.drawPolyline(QPolygonF{{-6,-9}, {2,-9}, {7,-4}, {7,9}, {-6,9}, {-6,-9}});
+        p.drawPolyline(QPolygonF{{2,-9}, {2,-4}, {7,-4}});
+        p.drawLine(QPointF(-3, 1), QPointF(4, 1));
+        p.drawLine(QPointF(-3, 5), QPointF(3, 5));
     } else if (id == "dark") {
         p.drawEllipse(QPointF(0, 0), 9, 9);
         p.setPen(Qt::NoPen);
@@ -337,14 +362,14 @@ void ShellSurface::mouseMoveEvent(QMouseEvent *e) {
 }
 void ShellSurface::mouseReleaseEvent(QMouseEvent *e) {
     const int hit = hitAt(e->position());
-    if (e->button() == Qt::LeftButton && hit >= 0 && !m_pressedId.isEmpty()
-        && m_hits[hit].id == m_pressedId && m_hits[hit].enabled) {
+    const QString pressed = std::exchange(m_pressedId, {});
+    e->accept();
+    if (e->button() == Qt::LeftButton && hit >= 0 && !pressed.isEmpty()
+        && m_hits[hit].id == pressed && m_hits[hit].enabled) {
         const auto action = m_hits[hit].activate;
         if (action)
             action();
     }
-    m_pressedId.clear();
-    e->accept();
 }
 void ShellSurface::leaveEvent(QEvent *) {
     setHoveredHit(-1);
@@ -380,6 +405,8 @@ void ShellSurface::resizeEvent(QResizeEvent *e) {
 void ShellSurface::showEvent(QShowEvent *e) {
     synchronizeMaterial();
     LiquidGlassWidget::showEvent(e);
+    if (m_shapeInput && windowHandle() && !windowHandle()->mask().isEmpty())
+        windowHandle()->setMask({});
 }
 bool ShellSurface::event(QEvent *e) {
     if (m_dismissOutside && e->type() == QEvent::WindowDeactivate && isVisible()) {
@@ -398,9 +425,10 @@ bool ShellSurface::eventFilter(QObject *target, QEvent *e) {
     if (m_dismissOutside && isVisible() && e->type() == QEvent::MouseButtonPress) {
         auto *mouse = static_cast<QMouseEvent *>(e);
         const QPoint point = mouse->globalPosition().toPoint();
-        if (!containsPopupPress(point) && !isOutsidePressExempt(point)) {
-            auto *w = qobject_cast<QWidget *>(target);
-            if (w && w->window()->windowType() == Qt::Popup)
+        const auto *widget = qobject_cast<QWidget *>(target);
+        const bool insideWindow = target == windowHandle() || (widget && widget->window() == this);
+        if (!insideWindow && !containsPopupPress(point) && !isOutsidePressExempt(point)) {
+            if (widget && widget->window()->windowType() == Qt::Popup)
                 return false;
             dismiss();
         }

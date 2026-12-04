@@ -3,6 +3,7 @@
 #include <functional>
 #include <QStringList>
 #include <QtGui/qwindowdefs.h>
+#include <optional>
 
 class QMimeData;
 class QDropEvent;
@@ -24,6 +25,7 @@ TransferResult transfer(const QStringList& paths, const QString& destination,
                         const TransferObserver &observer = {});
 bool hasFinderTransferWindow();
 bool showFinderTransferWindow();
+std::optional<qint64> recycleBinCount();
 bool validDropSources(const QMimeData* mime);
 Qt::DropAction preferredTransferAction(const QStringList& paths,const QString& destination);
 Qt::DropAction dropAction(const QDropEvent* event,const QString& destination);

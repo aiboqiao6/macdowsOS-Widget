@@ -5,6 +5,7 @@
 #include <QMutex>
 #include <QMutexLocker>
 #include <QPointer>
+#include <QQuickWindow>
 #include <QSet>
 #include <QString>
 #include <QTimer>
@@ -12,6 +13,7 @@
 #include <utility>
 #ifdef Q_OS_WIN
 #include <windows.h>
+#include <dwmapi.h>
 #endif
 
 namespace {
@@ -21,6 +23,47 @@ QMutex glassWindowsMutex;
 QSet<WId> glassWindows;
 
 #ifdef Q_OS_WIN
+// Region-clipped windows lose DWM shadows. A transparent, input-pass-through
+// companion supplies the Windows shadow without painting a second outline.
+class WindowShadow final : public QQuickWindow {
+public:
+    WindowShadow()
+    {
+        setFlags(Qt::Tool | Qt::FramelessWindowHint | Qt::WindowDoesNotAcceptFocus | Qt::WindowTransparentForInput);
+        setColor(Qt::transparent);
+        m_id = winId();
+        NativeWindows::registerGlassWindow(m_id);
+    }
+    ~WindowShadow() override { NativeWindows::unregisterGlassWindow(m_id); }
+    void configure()
+    {
+        const HWND hwnd = reinterpret_cast<HWND>(m_id);
+        SetWindowLongPtrW(hwnd, GWL_STYLE, GetWindowLongPtrW(hwnd, GWL_STYLE) | WS_THICKFRAME);
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & ~WS_EX_LAYERED);
+        const DWMNCRENDERINGPOLICY policy = DWMNCRP_ENABLED;
+        DwmSetWindowAttribute(hwnd, DWMWA_NCRENDERING_POLICY, &policy, sizeof(policy));
+        const COLORREF border = DWMWA_COLOR_NONE;
+        DwmSetWindowAttribute(hwnd, DWMWA_BORDER_COLOR, &border, sizeof(border));
+        const MARGINS margins = {-1, -1, -1, -1};
+        DwmExtendFrameIntoClientArea(hwnd, &margins);
+        const HRGN empty = CreateRectRgn(0, 0, 0, 0);
+        DWM_BLURBEHIND alpha = {};
+        alpha.dwFlags = DWM_BB_ENABLE | DWM_BB_BLURREGION;
+        alpha.fEnable = TRUE;
+        alpha.hRgnBlur = empty;
+        DwmEnableBlurBehindWindow(hwnd, &alpha);
+        DeleteObject(empty);
+    }
+protected:
+    bool nativeEvent(const QByteArray &type, void *message, qintptr *result) override
+    {
+        if (static_cast<MSG *>(message)->message == WM_NCCALCSIZE) { *result = 0; return true; }
+        return QQuickWindow::nativeEvent(type, message, result);
+    }
+private:
+    WId m_id = 0;
+};
+
 const wchar_t* hiddenWindowProperty()
 {
     static const auto name = (QStringLiteral("macdowsOSDesktop.HiddenForWidgets.")
@@ -62,6 +105,8 @@ public:
         active = this;
         objectHook = SetWinEventHook(EVENT_OBJECT_SHOW, EVENT_OBJECT_LOCATIONCHANGE, nullptr,
                                      &TopologyWatcher::changed, 0, 0, WINEVENT_OUTOFCONTEXT);
+        cloakHook = SetWinEventHook(EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED, nullptr,
+                                    &TopologyWatcher::changed, 0, 0, WINEVENT_OUTOFCONTEXT);
         foregroundHook = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, nullptr,
                                          &TopologyWatcher::changed, 0, 0, WINEVENT_OUTOFCONTEXT);
 #endif
@@ -70,6 +115,7 @@ public:
 #ifdef Q_OS_WIN
         active = nullptr;
         if (objectHook) UnhookWinEvent(objectHook);
+        if (cloakHook) UnhookWinEvent(cloakHook);
         if (foregroundHook) UnhookWinEvent(foregroundHook);
 #endif
     }
@@ -85,6 +131,7 @@ private:
 #ifdef Q_OS_WIN
     inline static TopologyWatcher* active = nullptr;
     HWINEVENTHOOK objectHook = nullptr;
+    HWINEVENTHOOK cloakHook = nullptr;
     HWINEVENTHOOK foregroundHook = nullptr;
     static void CALLBACK changed(HWINEVENTHOOK, DWORD event, HWND window, LONG object, LONG child,
                                  DWORD eventThread, DWORD) {
@@ -92,7 +139,8 @@ private:
             return;
         if (event != EVENT_SYSTEM_FOREGROUND && event != EVENT_OBJECT_SHOW &&
             event != EVENT_OBJECT_HIDE && event != EVENT_OBJECT_REORDER &&
-            event != EVENT_OBJECT_LOCATIONCHANGE)
+            event != EVENT_OBJECT_LOCATIONCHANGE && event != EVENT_OBJECT_CLOAKED
+            && event != EVENT_OBJECT_UNCLOAKED)
             return;
         NativeWindows::invalidate();
         DWORD sourceProcess = 0;
@@ -135,6 +183,21 @@ void NativeWindows::observeTopology(QObject *context, std::function<void()> chan
     if (!watcher)
         watcher = new TopologyWatcher(QCoreApplication::instance());
     watcher->listeners.append({context, std::move(changed), externalOnly});
+}
+
+QRect NativeWindows::visibleFrameBounds(WId id)
+{
+#ifdef Q_OS_WIN
+    const HWND window = reinterpret_cast<HWND>(id);
+    RECT bounds{};
+    if (window && !IsIconic(window)
+        && SUCCEEDED(DwmGetWindowAttribute(window, DWMWA_EXTENDED_FRAME_BOUNDS, &bounds, sizeof(bounds)))
+        && !IsRectEmpty(&bounds))
+        return QRect(bounds.left, bounds.top, bounds.right - bounds.left, bounds.bottom - bounds.top);
+#else
+    Q_UNUSED(id);
+#endif
+    return {};
 }
 
 NativeWindows::Stack NativeWindows::snapshot()
@@ -223,7 +286,13 @@ bool NativeWindows::isCaptureCandidate(WId id)
     if (!window || !IsWindow(window) || !IsWindowVisible(window) || IsIconic(window)
         || GetAncestor(window, GA_ROOT) != window)
         return false;
-    if (GetWindowLongPtrW(window, GWL_STYLE) & WS_CHILD)
+    RECT bounds{};
+    if (isGlassWindow(id) || (GetWindowLongPtrW(window, GWL_STYLE) & WS_CHILD)
+        || !GetWindowRect(window, &bounds) || IsRectEmpty(&bounds))
+        return false;
+    DWORD cloaked = 0;
+    if (SUCCEEDED(DwmGetWindowAttribute(window, DWMWA_CLOAKED, &cloaked, sizeof(cloaked)))
+        && cloaked != 0)
         return false;
     const LONG_PTR extendedStyle = GetWindowLongPtrW(window, GWL_EXSTYLE);
     // WGC 拒绝未带 APPWINDOW 的工具窗口，并可能在 CreateForWindow 内部抛出异常。
@@ -279,21 +348,26 @@ bool NativeWindows::isSystemCaptureActive()
 #endif
 }
 
-NativeWindows::HiddenWindows NativeWindows::hideApplicationWindows(
-    const QSet<WId>& preservedWindows)
+namespace {
+NativeWindows::HiddenWindows hideWindows(const QSet<WId>& preservedWindows, quint32 preservedProcess)
 {
-    HiddenWindows hidden;
+    NativeWindows::HiddenWindows hidden;
 #ifdef Q_OS_WIN
     struct Enumeration {
         const QSet<WId>* preserved = nullptr;
-        HiddenWindows* hidden = nullptr;
-    } enumeration{&preservedWindows, &hidden};
+        NativeWindows::HiddenWindows* hidden = nullptr;
+        quint32 preservedProcess = 0;
+    } enumeration{&preservedWindows, &hidden, preservedProcess};
 
     EnumWindows([](HWND window, LPARAM parameter) -> BOOL {
         auto* enumeration = reinterpret_cast<Enumeration*>(parameter);
         const WId id = reinterpret_cast<WId>(window);
         if (!IsWindowVisible(window) || IsIconic(window)
             || enumeration->preserved->contains(id))
+            return TRUE;
+        DWORD process = 0;
+        GetWindowThreadProcessId(window, &process);
+        if (enumeration->preservedProcess && process == enumeration->preservedProcess)
             return TRUE;
 
         wchar_t className[128]{};
@@ -342,11 +416,38 @@ NativeWindows::HiddenWindows NativeWindows::hideApplicationWindows(
             RemovePropW(window, hiddenWindowProperty());
         return TRUE;
     }, reinterpret_cast<LPARAM>(&enumeration));
-    invalidate();
+    NativeWindows::invalidate();
 #else
     Q_UNUSED(preservedWindows);
+    Q_UNUSED(preservedProcess);
 #endif
     return hidden;
+}
+}
+
+NativeWindows::HiddenWindows NativeWindows::hideApplicationWindows(const QSet<WId>& preservedWindows)
+{
+    return hideWindows(preservedWindows, 0);
+}
+
+class NativeWindows::ExternalWindowHiding {
+public:
+    ExternalWindowHiding()
+        : m_windows(hideWindows({}, quint32(QCoreApplication::applicationPid()))) {}
+    ~ExternalWindowHiding() { NativeWindows::restoreApplicationWindows(m_windows); }
+
+private:
+    HiddenWindows m_windows;
+};
+
+std::shared_ptr<NativeWindows::ExternalWindowHiding> NativeWindows::hideExternalApplicationWindows()
+{
+    static std::weak_ptr<ExternalWindowHiding> active;
+    if (auto session = active.lock())
+        return session;
+    auto session = std::make_shared<ExternalWindowHiding>();
+    active = session;
+    return session;
 }
 
 bool NativeWindows::isApplicationWindowHidden(WId id)
@@ -497,4 +598,42 @@ void NativeWindows::placeDragging(WId id, WId panelAbove)
     Q_UNUSED(panelAbove);
 #endif
     invalidate();
+}
+
+std::unique_ptr<QWindow> NativeWindows::createWindowShadow(const QString &name)
+{
+#ifdef Q_OS_WIN
+    auto shadow = std::make_unique<WindowShadow>();
+    shadow->setObjectName(name);
+    return shadow;
+#else
+    Q_UNUSED(name);
+    return {};
+#endif
+}
+
+void NativeWindows::synchronizeWindowShadow(QWindow &shadow, QWindow &owner)
+{
+#ifdef Q_OS_WIN
+    const HWND hwnd = reinterpret_cast<HWND>(owner.winId());
+    if (!owner.isVisible() || IsIconic(hwnd) || IsZoomed(hwnd)) {
+        shadow.hide();
+        return;
+    }
+    RECT bounds{};
+    if (!GetWindowRect(hwnd, &bounds))
+        return;
+    shadow.setGeometry(owner.geometry());
+    const bool opening = !shadow.isVisible();
+    if (opening) {
+        shadow.show();
+        static_cast<WindowShadow &>(shadow).configure();
+    }
+    SetWindowPos(reinterpret_cast<HWND>(shadow.winId()), hwnd,
+                 bounds.left, bounds.top, bounds.right - bounds.left, bounds.bottom - bounds.top,
+                 SWP_NOACTIVATE | (opening ? SWP_FRAMECHANGED : 0));
+#else
+    Q_UNUSED(shadow);
+    Q_UNUSED(owner);
+#endif
 }

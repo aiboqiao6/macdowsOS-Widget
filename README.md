@@ -36,7 +36,7 @@
 
 回归测试同样使用解决方案中的 `macdowsOS Desktop.Tests` 工程，默认不参与主程序生成；右键该工程选择“生成”。测试产物为 `x64/Release/tests/widget_regression.exe`，运行方式见 [测试说明](tests/README.md)。
 
-本项目仅提供解压后直接运行的桌面程序，不提供 MSIX 安装方式。通知中心显示本项目通知，可打开 Windows 通知中心；不提供第三方系统通知监听。
+本项目仅提供解压后直接运行的桌面程序。Windows 通知横幅默认由 macdowsOS 接管，已有设置中的「关闭」和「随 Finder 启用」仍可使用。授权并成功读取通知后，程序将 Windows 勿扰切换到「仅闹钟」，并由 macdowsOS 弹出后续收到的普通通知。关闭接管、退出或通知读取失败时会恢复原勿扰配置。闹钟等特殊通知仍可能由 Windows 弹出。接口和展示链路见 [Windows 通知服务逆向分析](docs/desktop/Windows通知服务逆向分析.md)。
 
 目录用途与清理规则见 [目录说明](docs/project-layout.md)。
 

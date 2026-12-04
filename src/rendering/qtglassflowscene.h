@@ -17,12 +17,18 @@
 #include <QElapsedTimer>
 #include <QImage>
 #include <QColor>
+#include <QRegion>
+#include <chrono>
 #include <optional>
+#include <memory>
+#include <QPointer>
 #include "rendering/cleartypetext.h"
 #include "rendering/liquidglassstyle.h"
 
 class QPainter;
-class QTimer;
+class QChronoTimer;
+class QScreen;
+class QWindow;
 class QShowEvent;
 class QHideEvent;
 
@@ -69,6 +75,7 @@ public:
         std::optional<ObjectFill> fill;
         float rotation = 0;
         float opacity = 1.f;
+        QPointer<const QtGlassFlowScene> desktopCardMaterial;
         float notificationSubdued = 0.f;
         bool notificationCard = false, notificationCompact = false;
         PointerSide pointerSide = PointerSide::None;
@@ -78,6 +85,16 @@ public:
             : powerFactor(LiquidGlassStyle::kShapePower), cornerRadius(0.0f), visible(true) {}
         std::optional<QRectF> viewport;
     };
+
+    struct GlassLayout {
+        QVector<GlassObject> objects;
+        std::optional<QRectF> clip;
+    };
+    GlassLayout glassLayout() const { return {m_objects, m_glassClipRect}; }
+    void setTransitionLayout(const GlassLayout& layout, const QTransform& transform);
+    void copyTransitionMaterial(const QtGlassFlowScene& source);
+    void seedTransitionBackdrop(const QtGlassFlowScene& source);
+    QImage transitionInk();
 
     struct Connection {
         int objA;
@@ -95,6 +112,7 @@ public:
     void setGlassObjectCornerRadius(int index, float radius, bool squareWhenZero = false);
     void setGlassObjectVisible(int index, bool visible);
     void setGlassObjectOpacity(int index, float opacity);
+    void setGlassObjectDesktopCardMaterial(int index, const QtGlassFlowScene* source);
     void setGlassObjectRotation(int index, float degrees);
     void setGlassObjectPointer(int index, PointerSide side, float offset = 0,
                                float width = 0, float depth = 0, float overlap = 0);
@@ -123,6 +141,7 @@ public:
     // 覆盖样式的描边强度。
     void setHairlineAmount(float amount);
     // 重新从设置读取材质样式与参数；菜单等每次弹出都会重建的表面在显示前调用。
+    void applyMaterialConfiguration(const MaterialConfiguration& configuration);
     void reloadMaterialFromSettings();
     void reloadMaterialFromSettings(bool darkMode, bool lightSurface);
     void reloadShellAppearance();
@@ -131,13 +150,16 @@ public:
     // 风格的默认值，供设置页填充控件和“恢复默认材质”使用。
     static MaterialParameters styleParameters(LiquidGlassStyle::Style style, bool darkMode);
     void setRefreshInterval(int intervalMs);
-    int refreshInterval() const { return m_refreshInterval; }
+    int refreshInterval() const;
+    static std::chrono::nanoseconds displayFrameInterval(const QScreen* screen);
     // 由宿主处理窗口拖动时，仍可启用交互刷新节奏。
     void setInteractionActive(bool active);
     // 为连续变化的内容启用动画，例如平滑秒针；静态卡片按需绘制。
     void setAnimationEnabled(bool enabled);
+    bool animationEnabled() const { return m_animationEnabled; }
     void setContinuousRenderingEnabled(bool enabled);
     void setRenderingSuspended(bool suspended);
+    bool hasCompleteFrame() const { return m_frameComplete; }
     quint64 frameRevision() const { return m_frameRevision; }
     // 读取最后完成帧，不触发额外重绘；每个视觉版本缓存一张预乘图像。
     QImage surfaceSnapshot(bool nativeResolution = false);
@@ -159,12 +181,19 @@ public:
 
 signals:
     void darkModeChanged();
+    void materialStyleChanged();
     void frameRendered();
+    void displayCadenceChanged();
     void materialAccessibilityChanged();
 
 protected:
     void setLiquidGlassSurface(LiquidGlassStyle::Surface surface);
+    void setDockLabelGlass(bool cartouche, float anchorOffset);
+    void setDockTrashGlass(const QRectF& tile, float opacity);
     void setAppKitMenuCompositionEnabled(bool enabled);
+    void setSpotlightCompositionEnabled(bool enabled);
+    void setSpotlightShapeSmoothness(float points);
+    void setSpotlightTransitionBlur(float points);
     void setNotificationCompositionEnabled(bool enabled);
     void setNotificationObjectMaterial(int index, float subdued, bool card, bool compact);
     void setControlCenterCompositionEnabled(bool enabled);
@@ -179,6 +208,7 @@ protected:
                             const QRectF& clipRect = {}, float clipRadius = 0.0f);
     void setBackgroundImage(const QImage &image, const QRect &sourceRect);
     int backdropSamplingMargin() const;
+    QRegion glassFootprint() const;
     void setGalleryBottomRadius(qreal radius) { m_galleryBottomRadius = radius; update(); }
     qreal galleryBottomRadius() const { return m_galleryBottomRadius; }
     void initializeGL() override;
@@ -190,6 +220,8 @@ protected:
     void setGlassClipRect(const QRectF &rect);
     void setGlassObjectClipRect(int index, const QRectF &rect);
     float backdropRenderScale() const;
+    float requiredBackdropScale() const;
+    LiquidGlassStyle::DockGlassOptics dockGlassOptics() const;
     float galleryBlurRadius() const;
     void mousePressEvent(QMouseEvent *event) override;
     void mouseMoveEvent(QMouseEvent *event) override;
@@ -210,12 +242,21 @@ private:
     QSize backdropPixelSize(const QSize &nativeSize) const;
     bool createFBOs(int w, int h);
     bool prepareAntialiasingTarget(const QSize& nativeSize);
+    bool prepareSpotlightForegroundTarget(const QSize& nativeSize);
     void destroyFBOs();
     void loadBackgroundTexture();
-    void renderBackgroundToFbo();
+    bool loadDockTrashSdf();
+    void renderBackgroundToFbo(QOpenGLFramebufferObject* target);
     void runBlurPass(float backdropScale);
+    float desktopCardBlurSigma(float scale, float dpr) const;
+    static int blurSampleStride(float scale);
+    void blurBackdrop(QOpenGLFramebufferObject* target, QOpenGLFramebufferObject* ping,
+                      float sigma, int baseStride, int iterations);
+    void prepareDesktopCardBackdrop(const QSize& nativeSize, bool backdropChanged);
     bool runGlassBlurPyramid(float radiusTexels);
     void renderGlassObject(int index);
+    void renderSpotlightForeground(const QSize& nativeSize, float dpr);
+    bool uploadSpotlightShapeSet(float dpr);
     void updateConnections();
     void syncTimerCadence();
     void setBackgroundImageInternal(const QImage &image, bool alreadyFlipped, const QRect &sourceRect = {});
@@ -235,20 +276,28 @@ private:
     QCache<int, QOpenGLShaderProgram> m_blurPrograms{4};
     QSet<int> m_failedBlurPrograms;
     QOpenGLShaderProgram *m_glassShader;
+    std::unique_ptr<QOpenGLShaderProgram> m_desktopCardShader;
     QOpenGLBuffer m_quadVbo;
     bool m_quadInitialized;
     bool m_gpuReady = false;
     bool m_fboRetryQueued = false;
     bool m_frameComplete = false;
+    GLuint m_completeFramebuffer = 0;
+    QSize m_completeFrameSize;
     quint64 m_frameRevision = 0;
     QImage m_surfaceSnapshot;
+    std::unique_ptr<QOpenGLFramebufferObject> m_cardBackdrop, m_cardBackdropPing;
+    float m_cardBackdropSigma = 0;
+    int m_cardBackdropIterations = 0;
     quint64 m_snapshotRevision = 0;
     quint64 m_snapshotReadbacks = 0;
     QOpenGLFramebufferObject* m_snapshotFbo = nullptr;
     QOpenGLFramebufferObject* m_antialiasingFbo = nullptr;
+    QOpenGLFramebufferObject* m_spotlightForegroundFbo = nullptr;
     bool m_imageAntialiasingEnabled = true;
 
     GLuint m_bgTexture;
+    GLuint m_dockTrashSdfTexture = 0;
     int m_bgWidth;
     int m_bgHeight;
     bool m_bgTextureOpaque = false;
@@ -265,6 +314,7 @@ private:
 
     QVector<GlassObject> m_objects;
     int m_topmostGlassObject = -1;
+    int m_dockTrashGlassObject = -1;
     std::optional<QRectF> m_glassClipRect;
     QVector<Connection> m_connections;
     bool m_connectionsDirty;
@@ -282,8 +332,13 @@ private:
     bool m_wallpaperTintEnabled = true;
     int m_appliedIconStyle = -1;
     LiquidGlassStyle::Surface m_liquidGlassSurface = LiquidGlassStyle::Surface::Standard;
+    LiquidGlassStyle::DockGlassKind m_dockGlassKind = LiquidGlassStyle::DockGlassKind::Shelf;
+    float m_dockLabelAnchorOffset = 0.f;
     bool m_controlCenterCompositionEnabled = false;
     bool m_appKitMenuCompositionEnabled = false;
+    bool m_spotlightCompositionEnabled = false;
+    float m_spotlightShapeSmoothness = 0.f;
+    float m_spotlightTransitionBlur = 0.f;
     bool m_notificationCompositionEnabled = false;
     float m_liquidGlassTransparency = LiquidGlassStyle::kDefaultTransparency;
     float m_frost = 0.0f;
@@ -302,8 +357,11 @@ private:
     float m_uploadedKernelSigma = -1.0f;
     int m_uploadedKernelStride = 0;
 
-    QTimer *m_timer;
+    QChronoTimer *m_timer;
     int m_refreshInterval;
+    QPointer<QWindow> m_cadenceWindow;
+    QMetaObject::Connection m_windowScreenChanged, m_screenRefreshChanged;
+    void trackDisplayCadence();
     bool m_externalInteraction;
     bool m_animationEnabled;
     bool m_continuousRendering = false;

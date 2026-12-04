@@ -120,7 +120,7 @@ ListView {
         background: Rectangle {
             radius: FinderAppearance.metric("finder.sidebar.selectionRadius")
             color: entry.highlighted ? FinderAppearance.palette["finder.sidebarSelection"] : entry.hovered ? FinderAppearance.palette["finder.sidebarHover"] : "transparent"
-            Behavior on color { ColorAnimation { duration: FinderAppearance.motion ? FinderAppearance.metric("finder.hoverDurationMs") : 0 } }
+            Behavior on color { ColorAnimation { duration: FinderAppearance.metric("finder.hoverDurationMs") } }
         }
         contentItem: Item {
             LineIcon {

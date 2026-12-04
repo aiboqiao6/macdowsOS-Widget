@@ -60,6 +60,12 @@ DesktopWidget::DesktopWidget(QWidget* parent, CardKind kind, bool ownsTray,
                         : instanceId)
 {
     Q_UNUSED(ownsTray); // Kept for source compatibility; services are application-owned.
+    // A desktop card already participates in the shell's backdrop composition.
+    // A temporary top-level copy would show it a second time during removal.
+    setProperty("windowTransitionsExcluded", true);
+    auto widgetFormat = format();
+    widgetFormat.setSwapInterval(0);
+    setFormat(widgetFormat);
     m_dictionaryCompactVariant = kind == CardKind::Dictionary && m_cardVariant == 2 ? 2 : 0;
     m_hostDeviceName = QSysInfo::machineHostName().trimmed();
     if (m_hostDeviceName.isEmpty())
@@ -75,12 +81,13 @@ DesktopWidget::DesktopWidget(QWidget* parent, CardKind kind, bool ownsTray,
     setLiquidGlassSurface(LiquidGlassStyle::Surface::DesktopCard);
     if (m_cardKind == CardKind::Custom)
         setWindowFlag(Qt::WindowDoesNotAcceptFocus, false);
-    const int initialCell = gridCellForScale(m_widgetScale, m_previewOnly);
-    QScreen* initialScreen = QGuiApplication::primaryScreen();
-    const int initialGap = gridGapForArea(initialScreen ? initialScreen->availableGeometry() : QRect(),
-                                          m_widgetScale, m_previewOnly);
+    const auto *initialScreen = QGuiApplication::primaryScreen();
+    const QRect initialArea = initialScreen ? initialScreen->availableGeometry() : QRect{};
+    const bool isolated = m_previewOnly || m_sidebarOnly;
+    const int initialCell = gridCellForScale(m_widgetScale, isolated, initialArea);
+    const int initialGap = gridGapForArea(initialArea, m_widgetScale, isolated);
     setFixedSize(gridWidgetSize(m_cardKind, m_cardVariant, initialCell, initialGap));
-    setGlassRadius(LiquidGlassStyle::cardCornerRadius() * m_widgetScale);
+    updateCardGeometry();
     // 预览构造跳过网络、媒体会话、外设轮询和桌面捕获。
     if (previewOnly) {
         setDesktopCaptureEnabled(false);
@@ -104,14 +111,13 @@ DesktopWidget::DesktopWidget(QWidget* parent, CardKind kind, bool ownsTray,
     }
     const bool savedMouseThrough = settings.value(QStringLiteral("interaction/mouseThrough"), false).toBool();
     const bool savedLowPowerRefresh = settings.value(QStringLiteral("interaction/lowPowerRefresh"), false).toBool();
-    const bool savedLiveBackdrop = settings.value(QStringLiteral("appearance/liveBackdrop"), true).toBool();
     const qreal savedRenderQuality = qBound<qreal>(0.5,
         settings.value(QStringLiteral("performance/renderScale"), 0.60).toDouble(), 1.5);
     setRenderScale(float(savedRenderQuality));
     if (!m_sidebarOnly)
         setMouseThroughEnabled(savedMouseThrough);
     setLowPowerRefreshEnabled(savedLowPowerRefresh);
-    setLiveBackdropEnabled(savedLiveBackdrop);
+    setLiveBackdropEnabled(true, false);
     setGlobalFontSmoothing(settings.value(QStringLiteral("appearance/fontSmoothing"), 4).toInt());
     setToolTip(m_cardKind == CardKind::Battery ? QStringLiteral("电量 · 拖动移动组件")
                : (m_cardKind == CardKind::Weather ? QStringLiteral("天气 · 拖动移动组件")
@@ -200,9 +206,6 @@ DesktopWidget::DesktopWidget(QWidget* parent, CardKind kind, bool ownsTray,
         const bool lowPower = current.value(QStringLiteral("interaction/lowPowerRefresh"), false).toBool();
         if (lowPower != lowPowerRefreshEnabled())
             setLowPowerRefreshEnabled(lowPower);
-        const bool liveBackdrop = current.value(QStringLiteral("appearance/liveBackdrop"), true).toBool();
-        if (liveBackdrop != liveBackdropEnabled())
-            setLiveBackdropEnabled(liveBackdrop);
         const bool darkMode = current.value(QStringLiteral("appearance/darkMode"), false).toBool();
         if (darkMode != darkModeEnabled())
             setGlobalDarkMode(darkMode);
@@ -227,8 +230,7 @@ DesktopWidget::DesktopWidget(QWidget* parent, CardKind kind, bool ownsTray,
 
 DesktopWidget::~DesktopWidget()
 {
-    NativeWindows::restoreApplicationWindows(m_dragHiddenWindows);
-    m_dragHiddenWindows.clear();
+    m_dragWindowHiding.reset();
     if (!m_previewOnly && !m_sidebarOnly) {
         s_instances.removeAll(this);
         updateTrayVisibilityLabel();
@@ -292,12 +294,11 @@ void DesktopWidget::hideEvent(QHideEvent* event)
 }
 
 void DesktopWidget::syncGroupSettings(qreal scale, bool mouseThrough, bool lowPower,
-                                      bool liveBackdrop, qreal renderQuality, int fontSmoothing,
+                                      qreal renderQuality, int fontSmoothing,
                                       bool imageAntialiasing)
 {
     AppSettings settings;
     settings.setValue(QStringLiteral("performance/renderScale"), renderQuality);
-    settings.setValue(QStringLiteral("appearance/liveBackdrop"), liveBackdrop);
     settings.setValue(QStringLiteral("appearance/fontSmoothing"), fontSmoothing);
     settings.setValue(QStringLiteral("appearance/imageAntialiasing"), imageAntialiasing);
     settings.sync();
@@ -309,12 +310,10 @@ void DesktopWidget::syncGroupSettings(qreal scale, bool mouseThrough, bool lowPo
             widget->applyScale(scale);
         widget->setMouseThroughEnabled(mouseThrough);
         widget->setLowPowerRefreshEnabled(lowPower);
-        widget->setLiveBackdropEnabled(liveBackdrop);
         widget->setRenderScale(float(renderQuality));
     }
     if (m_library) {
         m_library->updateScreenLayout();
-        m_library->setLiveBackdropEnabled(liveBackdrop);
         m_library->setRenderScale(float(renderQuality));
     }
     saveAllConfigurations();

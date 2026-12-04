@@ -28,7 +28,12 @@ struct Frame {
 void request(const QRect& area, qreal pixelScale, WId target, QObject* context,
              std::function<void(Frame)> completed, int priority = 0, bool latestOnly = false,
              bool targetMayMove = false);
+// Read only the window surface. Bounds are in native pixels.
+void requestWindowImage(WId source, const QRect &visibleBounds, QObject *context,
+                        std::function<void(QImage)> completed);
 Frame grab(const QRect& area, qreal pixelScale, WId target = 0);
+// Read the visible desktop before the new glass window enters the stack.
+QImage grabVisibleBackdrop(const QRect& area, qreal pixelScale);
 bool validate(Frame& frame);
 // 最后一个玻璃窗口销毁后释放持续捕获会话，也供独立测试清理使用。
 void resetWorkerStreams();
@@ -52,8 +57,9 @@ void observeTimingsForTest(QObject* lifetime,
 // 只缓存验证过的外部像素；玻璃合成结果不得写回此缓存，以免产生反馈。
 class Cache {
 public:
-    QImage merge(Frame frame);
-    bool current() const;
+    QImage merge(Frame frame, const std::function<QImage()>& uncovered = {});
+    // A caller with a wallpaper fallback can reuse a validated partial capture.
+    bool current(bool allowPartial) const;
     void clear();
 private:
     QImage image;
@@ -62,7 +68,7 @@ private:
     quint64 topology = 0;
     WId target = 0;
     qreal scale = 1;
-    QRegion recentlyCovered;
-    QElapsedTimer coverageClock;
+    QRegion coverage, recentlyCovered;
+    QElapsedTimer assemblyClock, coverageClock;
 };
 }

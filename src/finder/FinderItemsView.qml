@@ -181,18 +181,18 @@ Item {
         forceActiveFocus()
         nativeShell.beginFileDrag(selectedPaths())
     }
-    function showContextMenu() {
+    function showContextMenu(opener) {
         positionCurrent()
         var item = viewMode === 1 && selectedIndex >= 0 ? list.itemAtIndex(selectedIndex) : null
-        if (item) showNativeMenu(item, FinderAppearance.metric("finder.list.menuAnchorX"), item.height / 2, false)
-        else showNativeMenu(root, FinderAppearance.metric("finder.list.menuAnchorX"), FinderAppearance.metric("finder.list.menuAnchorY"), selectedPath === "")
+        if (item) showNativeMenu(item, FinderAppearance.metric("finder.list.menuAnchorX"), item.height / 2, false, opener)
+        else showNativeMenu(root, FinderAppearance.metric("finder.list.menuAnchorX"), FinderAppearance.metric("finder.list.menuAnchorY"), selectedPath === "", opener)
     }
-    function showNativeMenu(anchor, x, y, background) {
+    function showNativeMenu(anchor, x, y, background, opener) {
         if (!background || !recent)
-            nativeShell.showSelectionMenu(background ? [currentFolder] : selectedPaths(), anchor, x, y, background)
+            nativeShell.showSelectionMenu(background ? [currentFolder] : selectedPaths(), anchor, x, y, background, opener || null)
     }
     function captureGroupingRows() {
-        if (!FinderAppearance.motion || !visible || columnMode || viewMode !== 1)
+        if (!visible || columnMode || viewMode !== 1)
             return []
         const rows = []
         const indexes = selectedIndexes.slice().sort((left, right) => left - right)
@@ -211,7 +211,7 @@ Item {
         return rows
     }
     function animateGroupingRows(rows) {
-        if (!rows.length || !FinderAppearance.motion || !visible || columnMode || viewMode !== 1)
+        if (!rows.length || !visible || columnMode || viewMode !== 1)
             return
         list.forceLayout()
         const destination = list.itemAtIndex(selectedIndex)
@@ -230,10 +230,6 @@ Item {
     onVisibleChanged: if (!visible) clearGroupingAnimation()
     onCurrentFolderChanged: clearGroupingAnimation()
     onViewModeChanged: clearGroupingAnimation()
-    Connections {
-        target: FinderAppearance
-        function onAppearanceChanged() { if (!FinderAppearance.motion) root.clearGroupingAnimation() }
-    }
     function moveSelection(amount, modifiers) {
         if (!count) return
         select(Math.max(0, Math.min(count - 1, selectedIndex < 0 ? 0 : selectedIndex + amount)),
@@ -594,7 +590,7 @@ Item {
         clip: true
         Behavior on displayedFraction {
             id: progressTransition
-            enabled: FinderAppearance.motion && meter.visible
+            enabled: meter.visible
             NumberAnimation {
                 duration: FinderAppearance.metric("finder.transfer.animationMs")
                 easing.type: Easing.BezierSpline

@@ -9,11 +9,14 @@
 #include <QVector>
 #include <functional>
 
+namespace DesktopSearch { class Query; }
+
 struct DesktopApplication {
     QString id, name, target, category;
     QImage icon;
     bool folder = false;
     QImage nativeIcon;
+    QString userModelId;
 };
 class ApplicationCatalog final : public QObject {
     Q_OBJECT
@@ -27,6 +30,11 @@ class ApplicationCatalog final : public QObject {
     DesktopApplication application(const QString &id) const;
     QVector<DesktopApplication> search(const QString &query, const QString &category = {},
                                        int limit = 80) const;
+    QVector<DesktopApplication> search(const DesktopSearch::Query &terms, const QString &category,
+                                       int limit) const;
+    static QImage applicationPlaceholder();
+    static bool isApplicationPlaceholder(const QImage &icon);
+    static QImage systemApplicationIcon(const QString &userModelId);
     static QString categoryFor(const QString &name);
     static DesktopApplication fromPath(const QString &path);
     static QVector<DesktopApplication> scan(const QStringList &directories,
@@ -40,6 +48,8 @@ class ApplicationCatalog final : public QObject {
   signals:
     void changed();
     void finderRequested(const QString &path);
+    void launchStarted(const QString &id);
+    void launchFailed(const QString &id);
     void launched(const QString &id);
     void failed(const QString &reason);
 

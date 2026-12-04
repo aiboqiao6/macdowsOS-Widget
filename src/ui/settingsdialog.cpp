@@ -27,8 +27,6 @@
 #include <QKeySequence>
 #include <QLineEdit>
 #include <QMouseEvent>
-#include <QMutex>
-#include <QWaitCondition>
 #include <QPainter>
 #include <QPainterPath>
 #include <QPushButton>
@@ -40,120 +38,15 @@
 #include <QStackedWidget>
 #include <QStyle>
 #include <QTextBrowser>
-#include <QThread>
 #include <QTimer>
 #include <QVBoxLayout>
 #include <QWindow>
 #include <QtMath>
 #include <cmath>
-#include <atomic>
 
 #ifdef Q_OS_WIN
 #include <qt_windows.h>
-#include <dwmapi.h>
-#pragma comment(lib, "dwmapi.lib")
 #endif
-
-// QWidget's translucent backing store is presented by DWM, not an OpenGL swap
-// chain. Wait on that compositor off the UI thread to pace background requests.
-class SettingsFrameClock final : public QThread
-{
-public:
-    SettingsFrameClock(QObject* parent, std::function<void(bool)> tick)
-        : QThread(parent), m_tick(std::move(tick)) {}
-    ~SettingsFrameClock() override { stopClock(); }
-    void setRefreshRate(qreal rate)
-    {
-        if (!std::isfinite(rate) || rate <= 1) rate = 60;
-        const qint64 interval = qRound64(1000000. / rate);
-        if (m_intervalUs.exchange(interval) != interval) m_wake.wakeAll();
-    }
-    void startClock()
-    {
-        if (isRunning()) return;
-        ++m_epoch;
-        m_pending = false;
-        m_idle = false;
-        start();
-    }
-    void setInteracting(bool interacting)
-    {
-        if (m_interacting.exchange(interacting) != interacting) m_wake.wakeAll();
-    }
-    void setIdle(bool idle)
-    {
-        if (m_idle.exchange(idle) != idle)
-            m_wake.wakeAll();
-    }
-    void stopClock()
-    {
-        ++m_epoch;
-        requestInterruption();
-        {
-            QMutexLocker lock(&m_waitMutex);
-            m_wake.wakeAll();
-        }
-        wait();
-        m_pending = false;
-    }
-protected:
-    void run() override
-    {
-        const quint64 epoch = m_epoch;
-        QElapsedTimer published;
-        published.start();
-        bool first = true;
-        while (!isInterruptionRequested()) {
-            const qint64 interval = m_intervalUs;
-            const qint64 targetInterval = m_interacting ? 16667 : m_idle ? 80000 : 33333;
-            const qint64 budget = qMax(interval, targetInterval);
-            // Wait until one compositor interval before the next useful tick.
-            // High-refresh monitors need no intervening DwmFlush calls.
-            const qint64 remaining = budget - published.nsecsElapsed() / 1000 - interval;
-            if (!first && remaining > 1000) {
-                sleepFor(remaining);
-                continue;
-            }
-            QElapsedTimer waited;
-            waited.start();
-            bool synchronized = false;
-#ifdef Q_OS_WIN
-            synchronized = SUCCEEDED(DwmFlush());
-#endif
-            // DWM can return immediately when there are no pending presents (or
-            // under remote desktop). Avoid a busy loop without blocking input.
-            const qint64 elapsed = waited.nsecsElapsed() / 1000;
-            if (elapsed < interval / 2) sleepFor(interval - elapsed);
-            if (isInterruptionRequested()) break;
-            // Publish at most one request per capture interval.
-            if (!first && published.nsecsElapsed() / 1000 + 1000 < budget) continue;
-            if (!m_pending.exchange(true)) {
-                first = false;
-                published.restart();
-                QMetaObject::invokeMethod(this, [this, epoch, synchronized] {
-                    if (epoch != m_epoch) return;
-                    m_tick(synchronized);
-                    m_pending = false;
-                }, Qt::QueuedConnection);
-            }
-        }
-    }
-private:
-    void sleepFor(qint64 microseconds)
-    {
-        QMutexLocker lock(&m_waitMutex);
-        if (!isInterruptionRequested())
-            m_wake.wait(&m_waitMutex, ulong((microseconds + 999) / 1000));
-    }
-    QMutex m_waitMutex;
-    QWaitCondition m_wake;
-    std::function<void(bool)> m_tick;
-    std::atomic<qint64> m_intervalUs{16667};
-    std::atomic<quint64> m_epoch{0};
-    std::atomic<bool> m_pending{false};
-    std::atomic<bool> m_interacting{false};
-    std::atomic<bool> m_idle{false};
-};
 
 namespace {
 using namespace SettingsAppearance;
@@ -506,10 +399,9 @@ SettingsDialog::SettingsDialog(bool darkMode)
     root->addWidget(content, 1);
     buildAboutPage();
     connect(m_search, &QLineEdit::textChanged, this, &SettingsDialog::filterPages);
-    m_frameClock = new SettingsFrameClock(this, [this](bool synchronized) {
-        if (!isVisible() || isMinimized()) return;
-        setProperty("settingsVSyncActive", synchronized);
-        setProperty("settingsVSyncTicks", property("settingsVSyncTicks").toULongLong() + 1);
+    m_backdropTimer.setTimerType(Qt::PreciseTimer);
+    connect(&m_backdropTimer, &QChronoTimer::timeout, this, [this] {
+        setProperty("settingsBackdropTicks", property("settingsBackdropTicks").toULongLong() + 1);
         refreshBackdrop();
     });
     setDarkAppearance(darkMode);
@@ -527,7 +419,7 @@ SettingsDialog::SettingsDialog(bool darkMode)
 SettingsDialog::~SettingsDialog()
 {
     DesktopSettings::flushPending(*this);
-    m_frameClock->stopClock();
+    m_backdropTimer.stop();
     NativeWindows::unregisterGlassWindow(m_registeredWindow);
 }
 
@@ -740,7 +632,7 @@ void SettingsDialog::animateNavigation(QPushButton* button, bool selected)
     const int duration = SettingsAppearance::motion(this, SettingsAppearance::Motion::state());
     // The first page is applied before the window appears; it must not fade in
     // from nothing on the frame the window is first painted.
-    if (!m_pageMotionArmed || duration <= 0) channels->state.snap(selected ? 1 : 0);
+    if (!m_pageMotionArmed) channels->state.snap(selected ? 1 : 0);
     else channels->state.to(selected ? 1 : 0, duration, QEasingCurve::OutQuad);
 }
 
@@ -751,8 +643,6 @@ void SettingsDialog::beginPageTransition()
     QWidget* outgoing = m_stack->currentWidget();
     if (!outgoing || outgoing->size().isEmpty()) return;
     const int duration = SettingsAppearance::motion(this, SettingsAppearance::Motion::page());
-    if (duration <= 0)
-        return;
     const qreal dpr = devicePixelRatioF();
     QPixmap snapshot(QSize(qCeil(outgoing->width() * dpr), qCeil(outgoing->height() * dpr)));
     snapshot.setDevicePixelRatio(dpr);
@@ -935,11 +825,14 @@ void SettingsDialog::showEvent(QShowEvent* event)
     m_pageMotionArmed = true;
     ++m_generation;
     m_registeredWindow = winId();
-    if (!m_screenConnection)
-        m_screenConnection = connect(windowHandle(), &QWindow::screenChanged, this, [this] { updateInterfaceScale(); });
+    QObject::disconnect(m_screenConnection);
+    m_screenConnection = connect(windowHandle(), &QWindow::screenChanged, this, [this] {
+        updateInterfaceScale();
+        updateBackdropCadence();
+    });
     NativeWindows::registerGlassWindow(m_registeredWindow);
-    m_frameClock->setRefreshRate(screen()->refreshRate());
-    m_frameClock->startClock();
+    updateBackdropCadence();
+    m_backdropTimer.start();
     refreshBackdrop();
 }
 
@@ -1043,16 +936,15 @@ void SettingsDialog::changeEvent(QEvent* event)
         }
         refreshLayout();
     }
-    if (event->type() == QEvent::WindowStateChange && m_frameClock && m_registeredWindow) {
+    if (event->type() == QEvent::WindowStateChange && m_registeredWindow) {
         if (isMinimized()) {
-            m_frameClock->stopClock();
+            m_backdropTimer.stop();
             ++m_generation;
             m_capturePending = false;
-            m_captureCadence.invalidate();
             m_lastBackdrop = {};
             static_cast<SettingsBackdrop*>(m_blur)->clearPending();
         } else if (isVisible()) {
-            m_frameClock->startClock();
+            m_backdropTimer.start();
             refreshBackdrop();
         }
     }
@@ -1064,16 +956,13 @@ void SettingsDialog::hideEvent(QHideEvent* event)
     m_dragging = false;
     finishPageTransition();
     closeSelectorPopups();
-    m_frameClock->setInteracting(false);
     if (auto* grabber = QWidget::mouseGrabber(); grabber && grabber->window() == this)
         grabber->releaseMouse();
-    m_frameClock->stopClock();
-    setProperty("settingsVSyncActive", false);
+    m_backdropTimer.stop();
     m_lastBackdrop = {};
     static_cast<SettingsBackdrop*>(m_blur)->clearPending();
     ++m_generation;
     m_capturePending = false;
-    m_captureCadence.invalidate();
     NativeWindows::unregisterGlassWindow(m_registeredWindow);
     m_registeredWindow = 0;
     QDialog::hideEvent(event);
@@ -1095,21 +984,24 @@ void SettingsDialog::moveEvent(QMoveEvent* event)
 {
     QDialog::moveEvent(event);
     if (logicalDpiY() != m_layoutDpi || devicePixelRatioF() != m_layoutDpr) refreshLayout();
-    if (m_frameClock && screen()) {
-        m_frameClock->setRefreshRate(screen()->refreshRate());
-        m_frameClock->setIdle(false);
-        m_unchangedBackdropSamples = 0;
-    }
-    refreshBackdrop();
+}
+
+void SettingsDialog::updateBackdropCadence()
+{
+    disconnect(m_refreshRateConnection);
+    auto* display = screen();
+    const auto updateInterval = [this] {
+        m_backdropTimer.setInterval(QtGlassFlowScene::displayFrameInterval(screen()));
+    };
+    if (display)
+        m_refreshRateConnection = connect(display, &QScreen::refreshRateChanged, this, updateInterval);
+    updateInterval();
 }
 
 void SettingsDialog::refreshBackdrop()
 {
     if (!isVisible() || isMinimized() || !m_registeredWindow || m_capturePending) return;
     if (static_cast<SettingsBackdrop*>(m_blur)->hasPendingBackdrop()) return;
-    // Mouse moves can arrive much faster than the display clock. They must not
-    // turn capture into a free-running producer whose frames are never shown.
-    if (m_captureCadence.isValid() && m_captureCadence.elapsed() < (m_dragging ? 16 : 33)) return;
     // Only the sidebar is translucent. Opaque content never needs capture or
     // glass composition; retain movement padding for in-flight drag captures.
     QRect area(m_blur->mapToGlobal(QPoint()), m_blur->size());
@@ -1119,7 +1011,6 @@ void SettingsDialog::refreshBackdrop()
         area.adjust(-x, -y, x, y);
     }
     m_capturePending = true;
-    m_captureCadence.start();
     const quint64 generation = m_generation;
     const qreal captureScale = devicePixelRatioF() * number(this, "sidebarRenderScale");
     setProperty("settingsCaptureArea", area);
@@ -1147,19 +1038,29 @@ void SettingsDialog::presentBackdrop(DesktopCapture::Frame frame)
         qRound(sidebarArea.width() * frame.scale), qRound(sidebarArea.height() * frame.scale));
     const QRegion valid = frame.valid.intersected(crop).translated(-crop.topLeft());
     QImage sidebar = crop == frame.image.rect() ? std::move(frame.image) : frame.image.copy(crop);
-    if (sidebar.isNull() || valid != QRegion(sidebar.rect())) return;
+    if (sidebar.isNull())
+        return;
     QImage backdrop = std::move(sidebar);
-    LiquidGlassWidget::compositeDesktopGlass(backdrop, sidebarArea, m_registeredWindow);
-    if (backdrop == m_lastBackdrop) {
-        if (++m_unchangedBackdropSamples >= 8) {
-            m_unchangedBackdropSamples = 8;
-            m_frameClock->setIdle(true);
+    if (valid != QRegion(backdrop.rect())) {
+        QImage wallpaper = LiquidGlassWidget::desktopWallpaper(sidebarArea, frame.scale);
+        if (wallpaper.isNull())
+            return;
+        if (wallpaper.size() != backdrop.size())
+            wallpaper = wallpaper.scaled(backdrop.size(), Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
+        if (!valid.isEmpty()) {
+            QPainter composite(&wallpaper);
+            composite.setClipRegion(valid);
+            composite.drawImage(0, 0, backdrop);
         }
-    } else {
-        m_unchangedBackdropSamples = 0;
-        m_frameClock->setIdle(false);
+        backdrop = std::move(wallpaper);
+    }
+    LiquidGlassWidget::compositeDesktopGlass(backdrop, sidebarArea, m_registeredWindow);
+    auto* surface = static_cast<SettingsBackdrop*>(m_blur);
+    const bool frosted = QtGlassFlowScene::savedMaterialConfiguration(property("settingsDark").toBool()).style
+        == LiquidGlassStyle::Style::Ios18Blur;
+    if (backdrop != m_lastBackdrop || surface->usesFrostedMaterial() != frosted) {
         m_lastBackdrop = backdrop;
-        static_cast<SettingsBackdrop*>(m_blur)->setBackdrop(backdrop, px(this, "sidebarBlurRadius"));
+        surface->setBackdrop(backdrop, px(this, "sidebarBlurRadius"));
     }
 }
 
@@ -1224,7 +1125,6 @@ bool SettingsDialog::eventFilter(QObject* object, QEvent* event)
         if (mouse->button() == Qt::LeftButton && !isMaximized()) {
             m_dragOffset = mouse->globalPosition().toPoint() - frameGeometry().topLeft();
             m_dragging = true;
-            m_frameClock->setInteracting(true);
             region->grabMouse();
             return true;
         }
@@ -1234,17 +1134,14 @@ bool SettingsDialog::eventFilter(QObject* object, QEvent* event)
         return true;
     } else if (event->type() == QEvent::MouseButtonRelease && m_dragging) {
         m_dragging = false;
-        m_frameClock->setInteracting(false);
         region->releaseMouse();
         refreshBackdrop();
         return true;
     } else if (event->type() == QEvent::UngrabMouse) {
         m_dragging = false;
-        m_frameClock->setInteracting(false);
     } else if (event->type() == QEvent::MouseButtonDblClick
                && static_cast<QMouseEvent*>(event)->button() == Qt::LeftButton) {
         m_dragging = false;
-        m_frameClock->setInteracting(false);
         if (QWidget::mouseGrabber() == region)
             region->releaseMouse();
         MacUi::applyTitleDoubleClick(this, true, true);

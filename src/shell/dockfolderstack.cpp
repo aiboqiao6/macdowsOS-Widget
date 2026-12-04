@@ -1,11 +1,13 @@
 #include "dockfolderstack.h"
 #include "applicationcatalog.h"
+#include "desktopinput.h"
 #include "shellappearance.h"
 #include "shellfileoperations.h"
 #include "shellmotion.h"
 #include "shellpreferences.h"
 #include "ui/liquidglassmenu.h"
 #include <QApplication>
+#include <QWindow>
 #include <QCollator>
 #include <QContextMenuEvent>
 #include <QDir>
@@ -29,6 +31,8 @@
 #include <QSignalBlocker>
 #include <QtMath>
 #include <algorithm>
+#include <cmath>
+#include <utility>
 #include <qt_windows.h>
 #include <windowsx.h>
 namespace {
@@ -37,6 +41,17 @@ constexpr qreal kGridClosingOpacity = 0.2;
 constexpr int kGridParallelScreenInset = 30;
 constexpr int kFanPreviewFadeLeadMs = 50;
 constexpr int kFanPreviewFadeDurationMs = 100;
+constexpr int kGridHoldMs = 500;
+constexpr int kGridVelocitySamples = 5;
+constexpr qreal kGridPanDistance = 10;
+constexpr qreal kGridHoldMovement = 8;
+constexpr qreal kGridRecentSeconds = 0.1;
+constexpr qreal kGridMinimumVelocity = 20;
+constexpr qreal kGridMomentumRetention = 0.998;
+constexpr qreal kGridStretchRatio = 20;
+constexpr qreal kGridSpringDecay = 10;
+constexpr qreal kGridSpringVelocity = 0.31;
+constexpr float kGridPressedBrightness = 0.4f;
 
 qreal stackMetric(const char* key) { return ShellAppearance::number(key); }
 int pixels(const char* key) { return qRound(stackMetric(key)); }
@@ -102,6 +117,7 @@ DockFolderStack::DockFolderStack(ApplicationCatalog* applications, QWidget* owne
     setDismissOnOutside(true);
     setAcceptDrops(true);
     setProperty("windowTransitionsExcluded", true);
+    enableShapeInput();
     m_presentation.setStartValue(0.);
     m_presentation.setEndValue(1.);
     connect(&m_presentation, &QVariantAnimation::valueChanged, this, [this] {
@@ -111,7 +127,7 @@ DockFolderStack::DockFolderStack(ApplicationCatalog* applications, QWidget* owne
         m_expansion = m_expansionStart + progress * (target - m_expansionStart);
         if (m_view == View::Grid) {
             const qreal opacity = m_open ? 1. : kGridClosingOpacity;
-            setWindowOpacity(m_gridOpacityStart + progress * (opacity - m_gridOpacityStart));
+            setGlassPresentationOpacity(float(m_gridOpacityStart + progress * (opacity - m_gridOpacityStart)));
         }
         updatePresentation();
     });
@@ -159,7 +175,7 @@ DockFolderStack::DockFolderStack(ApplicationCatalog* applications, QWidget* owne
         if (m_pendingScan) { startScan(); return; }
         if (snapshot.generation != m_generation || !m_open) return;
         m_loading = false; m_entries = snapshot.entries; m_error = snapshot.error; m_limited = snapshot.limited;
-        m_selected = -1; m_firstRow = 0;
+        m_selected = -1; m_scrollOffset = 0;
         m_view = m_dropBrowsing?View::Grid:m_preferences.view;
         if (!m_history.isEmpty()) m_view=View::Grid;
         if (m_view == View::Automatic) m_view = m_dockPosition == 0
@@ -171,9 +187,7 @@ DockFolderStack::DockFolderStack(ApplicationCatalog* applications, QWidget* owne
             m_expansion = m_dropBrowsing || !ShellMotion::duration(
                 m_view == View::Fan ? "dock.stack.fanOpenMs" : "dock.stack.gridOpenMs") ? 1 : 0;
             m_openPendingFrame = m_expansion == 0;
-            // Draw the fan into a fully opaque window so its first animated
-            // frame does not switch the native window's blending mode.
-            setWindowOpacity(m_view == View::Fan ? 1 : m_expansion);
+            setGlassPresentationOpacity(m_view == View::Fan ? 1.f : float(m_expansion));
         }
         arrange();
         requestImages();
@@ -187,6 +201,20 @@ DockFolderStack::DockFolderStack(ApplicationCatalog* applications, QWidget* owne
         }
         if (isVisible()) requestImages();
     });
+    m_gridHold.setSingleShot(true);
+    m_gridHold.setTimerType(Qt::PreciseTimer);
+    m_gridHold.setInterval(kGridHoldMs);
+    connect(&m_gridHold, &QTimer::timeout, this, [this] {
+        if (m_gridTouch != GridTouch::Pressed)
+            return;
+        m_gridTouch = GridTouch::Held;
+        const int entry = std::exchange(m_gridTouchEntry, -1);
+        update();
+        if (entry >= 0)
+            startEntryDrag(entry);
+    });
+    m_gridMotion.setTimerType(Qt::PreciseTimer);
+    connect(&m_gridMotion, &QTimer::timeout, this, &DockFolderStack::advanceGridMotion);
     m_springOpen.setSingleShot(true);
     m_springOpen.setInterval(pixels("dock.stack.springOpenMs"));
     connect(&m_springOpen, &QTimer::timeout, this, [this] {
@@ -200,6 +228,9 @@ DockFolderStack::~DockFolderStack() {
 }
 bool DockFolderStack::isOpen() const {
     return m_open || (m_list && m_list->isVisible());
+}
+bool DockFolderStack::showsExpandedTile(const QString& path) const {
+    return m_open && isVisible() && pathKey(m_root) == pathKey(path);
 }
 void DockFolderStack::openFolder(const QString& path, const QRect& anchor, int position, bool forDrop) {
     closeStack(false);
@@ -216,8 +247,12 @@ void DockFolderStack::openFolder(const QString& path, const QRect& anchor, int p
 void DockFolderStack::closeStack(bool animate) {
     if (!isOpen() && animate)
         return;
+    const bool wasExpanded = m_open && isVisible();
+    stopGridGesture();
     m_open = false;
     m_openPendingFrame = false;
+    if (wasExpanded && visualChanged)
+        visualChanged();
     m_typeAhead.clear();
     m_typeAheadClock.invalidate();
     if (m_list) { m_list->hide(); m_list->deleteLater(); m_list=nullptr; }
@@ -244,7 +279,7 @@ void DockFolderStack::animatePresentation(bool opening) {
     if (!time) {
         m_expansion = target;
         if (opening) {
-            setWindowOpacity(1);
+            setGlassPresentationOpacity(1.f);
             updatePresentation();
         } else {
             hide();
@@ -252,7 +287,7 @@ void DockFolderStack::animatePresentation(bool opening) {
         return;
     }
     m_expansionStart = m_expansion;
-    m_gridOpacityStart = windowOpacity();
+    m_gridOpacityStart = glassPresentationOpacity();
     m_presentationMotionMs = time;
     m_presentationCurve = ShellMotion::curve(m_view == View::Fan ? "dockFan" : "dockGrid");
     int totalTime = time;
@@ -327,6 +362,7 @@ QTransform DockFolderStack::fanLabelPresentation(int index) const {
 }
 
 void DockFolderStack::reload() {
+    stopGridGesture();
     ++m_generation;
     if (m_cancel) m_cancel->store(true);
     m_loading = true; m_error.clear(); m_images.clear();
@@ -501,12 +537,13 @@ void DockFolderStack::arrange() {
     else m_panel.adjust(0,0,-pointerDepth,0);
     m_content = m_view==View::Fan ? QRectF(QPointF{},bounds.size())
         : QRectF(m_panel.left()+margin,m_panel.top()+header,qMax(qreal(1),m_panel.width()-2*margin),qMax(qreal(1),m_panel.height()-header-footer));
+    m_scrollOffset = qBound(0., m_scrollOffset, maximumScroll());
     m_back = QRectF(m_panel.left()+margin,m_panel.top(),stackMetric("dock.stack.backWidth"),header);
     m_footer = QRectF(m_panel.left()+margin,m_panel.bottom()-footer,m_panel.width()-2*margin,footer);
     setFixedSize(hostBounds.size());
     move(hostBounds.topLeft());
     if (m_view == View::Fan) {
-        setWindowOpacity(1);
+        setGlassPresentationOpacity(1.f);
         m_footer = fanLabelRect(m_rows);
     }
     while (m_labelObjects.size() < m_rows + 1)
@@ -515,7 +552,6 @@ void DockFolderStack::arrange() {
         m_overflowObject = addGlassObject({}, {});
     m_images.setMaxCost(qMax(pixels("dock.stack.imageCacheCount"), m_columns * m_rows + pixels("dock.stack.imageBatchCount")));
     updatePresentation();
-    buildHits();
     present(hostBounds, !isVisible());
 }
 
@@ -561,17 +597,17 @@ void DockFolderStack::updatePresentation() {
         setGlassObjectGeometry(m_overflowObject, center - icon.center(), icon.size());
         setGlassObjectCornerRadius(m_overflowObject, icon.width() / 2);
     }
+    buildHits();
     update();
 }
 QRectF DockFolderStack::cellRect(int index) const {
     if (index < 0 || index >= m_entries.size()) return {};
     if (m_view == View::Fan) return index<m_rows ? fanTransform(index).mapRect(imageRect(index).united(fanLabelRect(index))) : QRectF{};
-    const int relative = index - m_firstRow * m_columns;
-    if (relative < 0 || relative >= m_rows*m_columns) return {};
     const qreal width = m_content.width() / m_columns;
-    const qreal height = m_content.height() / m_rows;
-    return QRectF(m_content.left() + (relative % m_columns) * width,
-                  m_content.top() + (relative / m_columns) * height, width, height);
+    const qreal height = gridRowHeight();
+    const QRectF bounds(m_content.left() + (index % m_columns) * width,
+                        m_content.top() + (index / m_columns) * height - m_scrollOffset, width, height);
+    return m_content.intersects(bounds) ? bounds : QRectF{};
 }
 QRectF DockFolderStack::imageRect(int index) const {
     if (m_view == View::Fan) {
@@ -600,13 +636,28 @@ QRectF DockFolderStack::fanLabelRect(int index) const {
 }
 void DockFolderStack::buildHits() {
     m_hits.clear();
-    if (!m_history.isEmpty()) addHit(m_back, "back", QStringLiteral("返回"), [this] { const auto path=m_history.takeLast(); m_path=path; reload(); });
-    for (int i=0; i<m_entries.size(); ++i) {
-        const auto bounds = cellRect(i);
-        if (!bounds.isEmpty()) addHit(m_view==View::Grid?bounds.intersected(m_content):bounds, QString::number(i), m_entries[i].name, [this,i] { activate(i); });
+    if (m_expansion <= 0)
+        return;
+    const bool grid = m_view == View::Grid;
+    const auto motion = grid ? gridPresentation() : QTransform{};
+    if (!m_history.isEmpty())
+        addHit(motion.mapRect(m_back), "back", QStringLiteral("返回"), [this] {
+            m_path = m_history.takeLast();
+            reload();
+        });
+    const int first = grid && !m_content.isEmpty()
+        ? qMax(0, qFloor(m_scrollOffset / gridRowHeight())) * m_columns : 0;
+    const int count = grid ? (m_rows + 1) * m_columns : m_rows;
+    for (int i = first; i < qMin<int>(first + count, m_entries.size()); ++i) {
+        const auto bounds = grid ? motion.mapRect(cellRect(i).intersected(m_content))
+            : fanPresentation(i).mapRect(imageRect(i)).united(fanLabelPresentation(i).mapRect(fanLabelRect(i)));
+        if (!bounds.isEmpty())
+            addHit(bounds, QString::number(i), m_entries[i].name, [this, i] { activate(i); });
     }
-    if (m_view == View::Fan || m_limited)
-        addHit(m_footer, "finder", QStringLiteral("在访达中打开"), [this] { openInFinder(m_path); });
+    if (m_view == View::Fan || m_limited) {
+        const auto footer = grid ? motion.mapRect(m_footer) : fanLabelPresentation(m_rows).mapRect(m_footer);
+        addHit(footer, "finder", QStringLiteral("在访达中打开"), [this] { openInFinder(m_path); });
+    }
 }
 void DockFolderStack::requestImages() {
     if (!isVisible() || m_loading || m_imageBusy) return;
@@ -638,6 +689,8 @@ void DockFolderStack::paintOverlay(QPainter& painter) {
         return;
     painter.setRenderHint(QPainter::Antialiasing);
     if (!fan)
+        painter.setOpacity(glassPresentationOpacity());
+    if (!fan)
         painter.setWorldTransform(gridPresentation(), true);
     const int fontSize = pixels("dock.stack.font");
     if (m_view != View::Fan) {
@@ -650,7 +703,9 @@ void DockFolderStack::paintOverlay(QPainter& painter) {
         const auto text = m_loading ? QStringLiteral("正在读取…") : !m_error.isEmpty() ? m_error : QStringLiteral("文件夹为空");
         label(painter,m_content,text,fontSize,false,mutedInk(),Qt::AlignCenter);
     }
-    painter.save(); painter.setClipRect(m_content);
+    painter.save();
+    if (!fan)
+        painter.setClipRect(m_content);
     QFont textFont=font(); textFont.setPixelSize(fontSize);
     const QFontMetrics metrics(textFont);
     const int count = fan ? qMin(m_rows, int(m_entries.size())) : int(m_entries.size());
@@ -680,9 +735,22 @@ void DockFolderStack::paintOverlay(QPainter& painter) {
         if (cached && !cached->isNull()) {
             const auto fitted=cached->size().scaled(image.size().toSize(),Qt::KeepAspectRatio);
             const QRectF target(image.center()-QPointF(fitted.width()/2.,fitted.height()/2.),fitted);
-            painter.drawImage(target,*cached);
+            if (i == m_gridTouchEntry) {
+                QImage pressed = cached->convertToFormat(QImage::Format_ARGB32_Premultiplied);
+                QPainter darken(&pressed);
+                darken.setCompositionMode(QPainter::CompositionMode_SourceAtop);
+                darken.fillRect(pressed.rect(), QColor::fromRgbF(0, 0, 0, 1 - kGridPressedBrightness));
+                darken.end();
+                painter.drawImage(target, pressed);
+            } else {
+                painter.drawImage(target, *cached);
+            }
         } else {
-            glyph(painter,image,m_entries[i].directory ? "folder" : "document",mutedInk());
+            QColor ink = mutedInk();
+            if (i == m_gridTouchEntry)
+                ink = QColor::fromRgbF(ink.redF() * kGridPressedBrightness, ink.greenF() * kGridPressedBrightness,
+                                       ink.blueF() * kGridPressedBrightness, ink.alphaF());
+            glyph(painter,image,m_entries[i].directory ? "folder" : "document",ink);
         }
         const qreal nameTop = image.bottom() + stackMetric("dock.stack.nameGap");
         const qreal nameInset = stackMetric("dock.stack.nameInset");
@@ -716,45 +784,167 @@ void DockFolderStack::paintOverlay(QPainter& painter) {
         painter.drawRoundedRect(thumb,thumb.width()/2,thumb.width()/2);
     }
 }
+void DockFolderStack::showEvent(QShowEvent* event) {
+    ShellSurface::showEvent(event);
+    if (m_open && visualChanged)
+        visualChanged();
+}
 void DockFolderStack::resizeEvent(QResizeEvent* event) {
     ShellSurface::resizeEvent(event);
     updatePresentation();
 }
 void DockFolderStack::hideEvent(QHideEvent* event) {
+    const bool wasExpanded = m_open;
+    stopGridGesture();
     m_open = false;
     m_openPendingFrame = false;
     m_presentation.stop();
     m_expansion = 1;
-    setWindowOpacity(1);
+    setGlassPresentationOpacity(1.f);
     ++m_generation; if (m_cancel) m_cancel->store(true); m_pendingScan=false;
     m_reloadDelay.stop(); m_springOpen.stop();
     m_dropEntry=-1; m_pressedEntry=-1; m_scrollPressed=false; m_scrollDragging=false;
     if (!m_files.directories().isEmpty()) m_files.removePaths(m_files.directories());
     ShellSurface::hideEvent(event);
+    if (wasExpanded && visualChanged)
+        visualChanged();
 }
 int DockFolderStack::entryAt(QPointF point) const {
-    if (m_loading || (m_view==View::Grid&&!m_content.contains(point))) return -1;
-    for (int i=0; i<m_entries.size(); ++i) {
-        const auto bounds=cellRect(i);
-        if (m_view==View::Fan) {
-            if (i>=m_rows) continue;
-            const auto local=fanTransform(i).inverted().map(point);
-            if (imageRect(i).contains(local)||fanLabelRect(i).contains(local)) return i;
-        } else if (bounds.contains(point)) return i;
+    if (m_loading || m_expansion <= 0)
+        return -1;
+    if (m_view == View::Grid) {
+        const QPointF local = gridPresentation().inverted().map(point);
+        if (!m_content.contains(local))
+            return -1;
+        const int column = qMin(m_columns - 1, qFloor((local.x() - m_content.left()) * m_columns / m_content.width()));
+        const int row = qFloor((local.y() - m_content.top() + m_scrollOffset) / gridRowHeight());
+        const int index = row * m_columns + column;
+        return index >= 0 && index < m_entries.size() ? index : -1;
+    }
+    for (int i = 0; i < qMin<int>(m_rows, m_entries.size()); ++i) {
+        if (imageRect(i).contains(fanPresentation(i).inverted().map(point))
+            || fanLabelRect(i).contains(fanLabelPresentation(i).inverted().map(point)))
+            return i;
     }
     return -1;
 }
+qreal DockFolderStack::gridRowHeight() const {
+    return m_content.height() / m_rows;
+}
+
+qreal DockFolderStack::maximumScroll() const {
+    const int totalRows = qCeil(qreal(m_entries.size()) / m_columns);
+    return qMax(0, totalRows - m_rows) * gridRowHeight();
+}
+
+void DockFolderStack::setScrollOffset(qreal offset) {
+    if (qFuzzyCompare(m_scrollOffset, offset))
+        return;
+    m_scrollOffset = offset;
+    buildHits();
+    requestImages();
+    update();
+}
+
+void DockFolderStack::stopGridGesture() {
+    m_gridHold.stop();
+    m_gridMotion.stop();
+    m_gridTouch = GridTouch::Idle;
+    const int highlighted = std::exchange(m_gridTouchEntry, -1);
+    m_gridSamples.clear();
+    if (m_view == View::Grid)
+        setScrollOffset(qBound(0., m_scrollOffset, maximumScroll()));
+    if (highlighted >= 0)
+        update();
+}
+
+void DockFolderStack::startGridMotion(qreal velocity) {
+    m_gridMotion.stop();
+    m_gridSpringBoundary = qBound(0., m_scrollOffset, maximumScroll());
+    m_gridSpringStart = m_scrollOffset - m_gridSpringBoundary;
+    if (m_gridSpringStart == 0 && qAbs(velocity) < kGridMinimumVelocity) {
+        setScrollOffset(m_gridSpringBoundary);
+        return;
+    }
+    m_gridVelocity = velocity;
+    m_gridLastFrame = 0;
+    m_gridMotionClock.start();
+    const QScreen *display = screen();
+    const qreal hz = display && display->refreshRate() > 1 ? display->refreshRate() : 60.0;
+    m_gridMotion.start(qMax(1, qRound(1000.0 / hz)));
+}
+
+void DockFolderStack::advanceGridMotion() {
+    const qreal elapsed = m_gridMotionClock.nsecsElapsed() / 1e9;
+    if (m_gridSpringStart != 0) {
+        const qreal stretch = (m_gridSpringStart + elapsed * m_gridVelocity * kGridSpringVelocity)
+            * std::exp(-kGridSpringDecay * elapsed);
+        if (qAbs(stretch) < 1) {
+            m_gridMotion.stop();
+            setScrollOffset(m_gridSpringBoundary);
+        } else {
+            setScrollOffset(m_gridSpringBoundary + std::round(stretch));
+        }
+        return;
+    }
+    const qreal dt = elapsed - std::exchange(m_gridLastFrame, elapsed);
+    if (dt <= 0 || dt > kGridRecentSeconds)
+        return;
+    const qreal offset = m_scrollOffset + m_gridVelocity * dt;
+    m_gridVelocity *= std::pow(kGridMomentumRetention, 1000 * dt);
+    const qreal boundary = qBound(0., offset, maximumScroll());
+    if (offset != boundary) {
+        setScrollOffset(boundary + std::floor((offset - boundary) / kGridStretchRatio));
+        if (m_scrollOffset == boundary)
+            m_gridMotion.stop();
+        else
+            startGridMotion(m_gridVelocity);
+    } else {
+        setScrollOffset(offset);
+        if (qAbs(m_gridVelocity) < kGridMinimumVelocity)
+            m_gridMotion.stop();
+    }
+}
+
+bool DockFolderStack::event(QEvent* event) {
+    if (event->type() == QEvent::TouchCancel && m_gridTouch != GridTouch::Idle) {
+        stopGridGesture();
+        event->accept();
+        return true;
+    }
+    return ShellSurface::event(event);
+}
+
 void DockFolderStack::mousePressEvent(QMouseEvent* event) {
+    if (!m_open) {
+        event->accept();
+        return;
+    }
+    stopGridGesture();
+    const QPointF gridPoint = gridPresentation().inverted().map(event->position());
+    if (m_open && m_view == View::Grid && !m_loading && m_content.contains(gridPoint)
+        && event->button() == Qt::LeftButton && DesktopInput::isDirectTouch(event)) {
+        m_gridTouch = GridTouch::Pressed;
+        m_pressedEntry = -1;
+        m_pressGeneration = 0;
+        m_gridTouchStart = m_gridTouchLast = m_gridHoldOrigin = event->position();
+        m_gridTouchEntry = entryAt(m_gridTouchStart);
+        m_touchScroll = m_scrollOffset;
+        m_gridTouchClock.start();
+        m_gridHold.start();
+        event->accept();
+        update();
+        return;
+    }
     const auto thumb=scrollThumbRect();
     const QRectF track(thumb.center().x()-stackMetric("dock.stack.scrollHitWidth")/2,m_content.top(),stackMetric("dock.stack.scrollHitWidth"),m_content.height());
-    if (event->button()==Qt::LeftButton&&!thumb.isEmpty()&&track.contains(event->position())) {
+    if (event->button()==Qt::LeftButton&&!thumb.isEmpty()&&track.contains(gridPoint)) {
         m_scrollPressed=true;
-        if (!thumb.contains(event->position())&&ShellPreferences::instance()->value("shell/scrollClick").toInt()==0) {
-            const int maximum=qMax(0,qCeil(qreal(m_entries.size())/m_columns)-m_rows);
-            m_firstRow=qBound(0,m_firstRow+(event->position().y()<thumb.top()?-m_rows:m_rows),maximum);
-            buildHits(); requestImages(); update();
+        if (!thumb.contains(gridPoint)&&ShellPreferences::instance()->value("shell/scrollClick").toInt()==0) {
+            const qreal page = gridPoint.y() < thumb.top() ? -m_content.height() : m_content.height();
+            setScrollOffset(qBound(0., m_scrollOffset + page, maximumScroll()));
         } else {
-            m_scrollDragging=true; m_scrollGrab=thumb.contains(event->position())?event->position().y()-thumb.top():thumb.height()/2;
+            m_scrollDragging=true; m_scrollGrab=thumb.contains(gridPoint)?gridPoint.y()-thumb.top():thumb.height()/2;
             mouseMoveEvent(event);
         }
         event->accept(); return;
@@ -766,34 +956,113 @@ void DockFolderStack::mousePressEvent(QMouseEvent* event) {
     ShellSurface::mousePressEvent(event);
 }
 void DockFolderStack::mouseMoveEvent(QMouseEvent* event) {
+    if (m_gridTouch != GridTouch::Idle) {
+        const QPointF position = event->position();
+        if (m_gridTouch == GridTouch::Pressed) {
+            const QPointF travel = position - m_gridTouchStart;
+            if (qHypot(travel.x(), travel.y()) > kGridPanDistance) {
+                m_gridTouch = GridTouch::Scrolling;
+                m_gridTouchLast = m_gridTouchStart;
+                m_gridHold.stop();
+                m_gridTouchEntry = -1;
+                update();
+            } else {
+                const QPointF movement = position - m_gridHoldOrigin;
+                if (qHypot(movement.x(), movement.y()) > kGridHoldMovement) {
+                    m_gridHoldOrigin = position;
+                    m_gridHold.start();
+                }
+            }
+        }
+        if (m_gridTouch == GridTouch::Scrolling) {
+            const qreal delta = m_gridTouchLast.y() - position.y();
+            m_touchScroll += delta;
+            const qreal limit = qBound(0., m_touchScroll, maximumScroll());
+            setScrollOffset(limit + std::floor((m_touchScroll - limit) / kGridStretchRatio));
+            if (m_gridSamples.size() == kGridVelocitySamples)
+                m_gridSamples.removeFirst();
+            m_gridSamples.append({m_gridTouchClock.nsecsElapsed() / 1e9, delta});
+        }
+        m_gridTouchLast = position;
+        event->accept();
+        return;
+    }
     if (m_scrollDragging) {
         const auto thumb=scrollThumbRect();
-        const int maximum=qMax(0,qCeil(qreal(m_entries.size())/m_columns)-m_rows);
         const qreal extent=qMax(qreal(1),m_content.height()-thumb.height());
-        m_firstRow=qRound(qBound(qreal(0),(event->position().y()-m_scrollGrab-m_content.top())/extent,qreal(1))*maximum);
-        buildHits(); requestImages(); update(); event->accept(); return;
+        const qreal y = gridPresentation().inverted().map(event->position()).y();
+        const qreal progress = qBound(0., (y - m_scrollGrab - m_content.top()) / extent, 1.);
+        const int lastRow = qMax(0, qCeil(qreal(m_entries.size()) / m_columns) - m_rows);
+        setScrollOffset(qRound(progress * lastRow) * gridRowHeight());
+        event->accept();
+        return;
     }
     m_lastPointer=event->position();
     if (m_pressedEntry>=0 && event->buttons().testFlag(Qt::LeftButton) && !m_dragging
         && (event->position().toPoint()-m_press).manhattanLength()>=QApplication::startDragDistance()) {
-        const auto entry=m_entries.value(m_pressedEntry); m_pressedEntry=-1;
-        if (!QFileInfo::exists(entry.path)) { reload(); return; }
-        const QPointer<DockFolderStack> guard(this);
-        m_dragging=true; setDismissOnOutside(false);
-        auto* drag=new QDrag(this); auto* mime=new QMimeData;
-        mime->setUrls({QUrl::fromLocalFile(entry.path)}); drag->setMimeData(mime);
-        if (const auto* image=m_images.object(entry.path)) {
-            const auto pixmap=QPixmap::fromImage(*image).scaled(pixels("dock.stack.dragIconSize"),pixels("dock.stack.dragIconSize"),Qt::KeepAspectRatio,Qt::SmoothTransformation);
-            drag->setPixmap(pixmap); drag->setHotSpot(QPoint(pixmap.width()/2,pixmap.height()/2));
-        }
-        drag->exec(Qt::CopyAction|Qt::MoveAction,Qt::CopyAction);
-        if (!guard) return;
-        drag->deleteLater(); m_dragging=false; setDismissOnOutside(true); closeStack();
+        startEntryDrag(std::exchange(m_pressedEntry, -1));
         return;
     }
     ShellSurface::mouseMoveEvent(event);
 }
+
+void DockFolderStack::startEntryDrag(int index) {
+    const auto entry = m_entries.value(index);
+    if (!QFileInfo::exists(entry.path)) { reload(); return; }
+    const QPointer<DockFolderStack> guard(this);
+    m_dragging = true;
+    setDismissOnOutside(false);
+    auto *drag = new QDrag(this);
+    auto *mime = new QMimeData;
+    mime->setUrls({QUrl::fromLocalFile(entry.path)});
+    drag->setMimeData(mime);
+    if (const auto *image = m_images.object(entry.path)) {
+        const QSize size(pixels("dock.stack.dragIconSize"), pixels("dock.stack.dragIconSize"));
+        const auto pixmap = QPixmap::fromImage(*image).scaled(size, Qt::KeepAspectRatio, Qt::SmoothTransformation);
+        drag->setPixmap(pixmap);
+        drag->setHotSpot(QPoint(pixmap.width() / 2, pixmap.height() / 2));
+    }
+    drag->exec(Qt::CopyAction | Qt::MoveAction, Qt::CopyAction);
+    if (!guard)
+        return;
+    drag->deleteLater();
+    m_dragging = false;
+    setDismissOnOutside(true);
+    closeStack();
+}
+
 void DockFolderStack::mouseReleaseEvent(QMouseEvent* event) {
+    if (!m_open) {
+        event->accept();
+        return;
+    }
+    if (event->button() == Qt::LeftButton && m_gridTouch != GridTouch::Idle) {
+        m_gridHold.stop();
+        const auto phase = std::exchange(m_gridTouch, GridTouch::Idle);
+        const auto pressed = std::exchange(m_gridTouchEntry, -1);
+        event->accept();
+        update();
+        if (phase == GridTouch::Pressed) {
+            if (pressed >= 0 && pressed == entryAt(event->position()))
+                activate(pressed);
+        } else if (phase == GridTouch::Scrolling) {
+            const qreal end = m_gridTouchClock.nsecsElapsed() / 1e9;
+            while (!m_gridSamples.isEmpty() && end - m_gridSamples.constFirst().time >= kGridRecentSeconds)
+                m_gridSamples.removeFirst();
+            qreal velocity = 0;
+            if (m_gridSamples.size() >= 2) {
+                const qreal time = m_gridSamples.constLast().time - m_gridSamples.constFirst().time;
+                if (time > 0) {
+                    for (const auto &sample : std::as_const(m_gridSamples))
+                        velocity += sample.delta;
+                    velocity /= time;
+                }
+            }
+            m_gridSamples.clear();
+            startGridMotion(velocity);
+        }
+        return;
+    }
     if (m_scrollPressed) { m_scrollPressed=false; m_scrollDragging=false; event->accept(); return; }
     if (!m_dragging && m_pressGeneration==m_generation) {
         if (m_view==View::Fan) {
@@ -816,7 +1085,7 @@ void DockFolderStack::openInFinder(const QString& path) {
     if (m_apps) m_apps->launch("builtin:finder",{path});
 }
 void DockFolderStack::navigate(const QString& path) {
-    m_history.append(m_path); m_path=path; m_firstRow=0; m_selected=-1;
+    m_history.append(m_path); m_path=path; m_scrollOffset=0; m_selected=-1;
     m_view=View::Grid; m_entries.clear(); m_loading=true;
     arrange(); reload();
 }
@@ -865,6 +1134,7 @@ bool DockFolderStack::handleTypeAhead(const QKeyEvent& event, int capacity) {
 }
 
 void DockFolderStack::keyPressEvent(QKeyEvent* event) {
+    stopGridGesture();
     if (event->key()==Qt::Key_Escape) { closeStack(); return; }
     if (!m_open || m_openPendingFrame || m_presentation.state() == QAbstractAnimation::Running) {
         event->accept();
@@ -910,29 +1180,42 @@ void DockFolderStack::keyPressEvent(QKeyEvent* event) {
     }
     if (m_selected >= 0) {
         if (m_view==View::Grid) {
-            const int row=m_selected/m_columns;
-            if (row<m_firstRow) m_firstRow=row;
-            else if (row>=m_firstRow+m_rows) m_firstRow=row-m_rows+1;
+            const qreal top = (m_selected / m_columns) * gridRowHeight();
+            const qreal bottom = top + gridRowHeight();
+            if (top < m_scrollOffset)
+                m_scrollOffset = top;
+            else if (bottom > m_scrollOffset + m_content.height())
+                m_scrollOffset = bottom - m_content.height();
+            m_scrollOffset = qBound(0., m_scrollOffset, maximumScroll());
         }
         buildHits(); requestImages(); update();
     }
     event->accept();
 }
 void DockFolderStack::wheelEvent(QWheelEvent* event) {
+    if (!m_open) {
+        event->accept();
+        return;
+    }
     if (m_view!=View::Grid) { event->ignore(); return; }
+    stopGridGesture();
     const qreal delta=event->pixelDelta().isNull() ? event->angleDelta().y()*stackMetric("dock.stack.wheelRows")/120 : event->pixelDelta().y()/stackMetric("dock.stack.cellHeight");
     if (qFuzzyIsNull(delta)) { event->ignore(); return; }
     m_wheelRemainder+=delta;
     const int rows=int(m_wheelRemainder);
     if (!rows) { event->accept(); return; }
     m_wheelRemainder-=rows;
-    const int maximum=qMax(0,qCeil(qreal(m_entries.size())/m_columns)-m_rows);
-    m_firstRow=qBound(0,m_firstRow-rows,maximum);
-    if (m_firstRow==0||m_firstRow==maximum) m_wheelRemainder=0;
-    buildHits(); requestImages(); update(); event->accept();
+    const qreal maximum = maximumScroll();
+    setScrollOffset(qBound(0., m_scrollOffset - rows * gridRowHeight(), maximum));
+    if (m_scrollOffset == 0 || m_scrollOffset == maximum)
+        m_wheelRemainder = 0;
+    event->accept();
 }
 void DockFolderStack::contextMenuEvent(QContextMenuEvent* event) {
-    if (m_transferring) return;
+    if (!m_open || m_transferring) {
+        event->accept();
+        return;
+    }
     if (!m_context) m_context=new LiquidGlassMenu(font(),this,LiquidGlassMenu::Presentation::Dock);
     m_context->clear();
     const int index=entryAt(event->pos());
@@ -1083,27 +1366,18 @@ void DockFolderStack::dropEvent(QDropEvent* event) {
 }
 bool DockFolderStack::nativeEvent(const QByteArray& type,void* message,qintptr* result) {
     const auto* event=static_cast<MSG*>(message);
-    if (event->message == WM_NCHITTEST &&
-        (!m_open || m_openPendingFrame || m_presentation.state() == QAbstractAnimation::Running)) {
-        *result = HTTRANSPARENT;
-        return true;
-    }
-    if (event->message == WM_NCHITTEST && m_view == View::Grid) {
-        // WM_NCHITTEST uses physical pixels. Check the popup in client coordinates.
+    if (event->message == WM_CANCELMODE && !m_dragging)
+        stopGridGesture();
+    if (event->message == WM_NCHITTEST) {
         POINT point{GET_X_LPARAM(event->lParam), GET_Y_LPARAM(event->lParam)};
         ScreenToClient(event->hwnd, &point);
         const QPointF logical(point.x / devicePixelRatioF(), point.y / devicePixelRatioF());
-        const QRectF popup(mapFromGlobal(m_popupBounds.topLeft()), m_popupBounds.size());
-        if (!popup.contains(logical)) {
-            *result = HTTRANSPARENT;
-            return true;
-        }
-    }
-    if (m_view==View::Fan&&event->message==WM_NCHITTEST) {
-        POINT point{GET_X_LPARAM(event->lParam),GET_Y_LPARAM(event->lParam)};
-        ScreenToClient(event->hwnd,&point);
-        const QPointF logical(point.x/devicePixelRatioF(),point.y/devicePixelRatioF());
-        *result=entryAt(logical)>=0||fanFooterContains(logical)?HTCLIENT:HTTRANSPARENT;
+        const bool blocksInput = m_expansion > 0 && !m_openPendingFrame &&
+                                 !m_anchor.contains(mapToGlobal(logical.toPoint()));
+        const bool hit = blocksInput && (m_view == View::Grid
+            ? windowHandle() && windowHandle()->mask().contains(logical.toPoint())
+            : entryAt(logical) >= 0 || fanFooterContains(logical));
+        *result = hit ? HTCLIENT : HTTRANSPARENT;
         return true;
     }
     return ShellSurface::nativeEvent(type,message,result);
@@ -1113,8 +1387,23 @@ bool DockFolderStack::consumeAnchorDismissal() {
     const bool dismissed=m_anchorDismissClock.isValid()&&m_anchorDismissClock.elapsed()<pixels("dock.stack.anchorReplayMs");
     m_anchorDismissClock.invalidate(); return dismissed;
 }
+QRegion DockFolderStack::popupInkFootprint() const {
+    QRegion footprint;
+    if (m_view != View::Fan)
+        return footprint;
+    for (int i = 0; i < qMin(m_rows, int(m_entries.size())); ++i)
+        footprint += fanPresentation(i).mapRect(imageRect(i)).adjusted(-2, -2, 2, 2).toAlignedRect();
+    if (m_expansion > 0 && m_rows > 0)
+        footprint += fanPresentation(m_rows).mapRect(imageRect(m_rows)).adjusted(-2, -2, 2, 2).toAlignedRect();
+    if (m_loading || !m_error.isEmpty() || m_entries.isEmpty()) {
+        const QRectF status(m_content.center() - QPointF(72, 11), QSizeF(144, 22));
+        footprint += status.toAlignedRect();
+    }
+    return footprint;
+}
+
 bool DockFolderStack::containsPopupPress(const QPoint& point) const {
-    return m_view == View::Grid ? m_popupBounds.contains(point) : ShellSurface::containsPopupPress(point);
+    return !m_anchor.contains(point) && ShellSurface::containsPopupPress(point);
 }
 
 bool DockFolderStack::eventFilter(QObject* target,QEvent* event) {
@@ -1143,8 +1432,8 @@ QString DockFolderStack::fanFooterText() const {
     return m_entries.size()>m_rows ? QStringLiteral("“访达”中还有%1个").arg(m_entries.size()-m_rows) : QStringLiteral("在访达中打开");
 }
 bool DockFolderStack::fanFooterContains(QPointF point) const {
-    const auto local=fanTransform(m_rows).inverted().map(point);
-    return m_footer.contains(local)||imageRect(m_rows).contains(local);
+    return m_expansion > 0 && (m_footer.contains(fanLabelPresentation(m_rows).inverted().map(point))
+        || imageRect(m_rows).contains(fanPresentation(m_rows).inverted().map(point)));
 }
 
 void DockFolderStack::updateFolderPreviews(const QVector<QPair<QString,QImage>>& folders) {
@@ -1216,7 +1505,8 @@ QRectF DockFolderStack::scrollThumbRect() const {
     if (totalRows<=m_rows) return {};
     const qreal track=m_content.height();
     const qreal height=qMin(track,qMax(stackMetric("dock.stack.scrollMinimum"),track*m_rows/totalRows));
-    const qreal top=m_content.top()+(track-height)*m_firstRow/qMax(1,totalRows-m_rows);
+    const qreal maximum = maximumScroll();
+    const qreal top = m_content.top() + (track - height) * qBound(0., m_scrollOffset / maximum, 1.);
     const qreal width=stackMetric("dock.stack.scrollWidth");
     return QRectF(m_panel.right()-stackMetric("dock.stack.scrollInset")-width,top,width,height);
 }

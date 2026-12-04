@@ -23,6 +23,7 @@ public:
 signals:
     void changed();
 private:
+    friend class WidgetRegression;
     explicit VisualAccessibility(QObject *parent);
     ~VisualAccessibility() override;
     void queueRefresh();

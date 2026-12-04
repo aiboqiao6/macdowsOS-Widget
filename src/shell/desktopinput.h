@@ -8,14 +8,23 @@
 #include <QStringList>
 #include <QVector>
 #include <functional>
+#include <utility>
+class QMouseEvent;
 class DesktopInput final : public QObject, public QAbstractNativeEventFilter {
   public:
     DesktopInput(std::function<void(const QString &)> action,
                  std::function<void(const QString &)> error, QObject *parent = nullptr);
     ~DesktopInput() override;
     void applyPreferences();
+    static bool isPromotedTouch();
+    static bool isDirectTouch(const QMouseEvent *event);
     void invoke(const QString &action);
+    void startWindowMove(quintptr id);
     void movedWindow(quintptr id);
+    void setDockPointerMotionHandler(std::function<void(QPoint)> handler);
+    void setStageDropHandler(std::function<bool(quintptr, QPoint, const QRect &, int)> handler) {
+        m_stageDrop = std::move(handler);
+    }
     bool nativeEventFilter(const QByteArray &, void *, qintptr *) override;
 
   private:
@@ -29,6 +38,13 @@ class DesktopInput final : public QObject, public QAbstractNativeEventFilter {
     static int cornerAt(QPoint point, const QVector<QRect> &screens);
     void trackCorner(int corner);
     void unregisterKeys();
+#ifdef Q_OS_WIN
+    void updateRawMouseRegistration();
+    void stopRawMouse();
+    quintptr m_rawMouseReceiver = 0;
+    quintptr m_notificationKeyHook = 0;
+#endif
+    std::function<void(QPoint)> m_dockPointerMotion;
     std::function<void(const QString &)> m_action, m_error;
     QHash<int, QString> m_keys;
     QStringList m_shortcuts, m_shortcutErrors;
@@ -36,5 +52,8 @@ class DesktopInput final : public QObject, public QAbstractNativeEventFilter {
     QTimer m_corners;
     QElapsedTimer m_dwell, m_cooldown;
     int m_corner = -1;
+    std::function<bool(quintptr, QPoint, const QRect &, int)> m_stageDrop;
+    quintptr m_movingWindow = 0;
+    QRect m_moveStart;
     quintptr m_moveHook = 0, m_mouseHook = 0;
 };

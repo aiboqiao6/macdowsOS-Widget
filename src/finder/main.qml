@@ -48,13 +48,14 @@ Window {
     onSearchExpandedChanged: if (activeTab && activeTab.searchExpanded !== searchExpanded) activeTab.searchExpanded = searchExpanded
     property bool statusBarVisible: false
     property bool sidebarRequested: true
+    property bool frostedSidebar: false
     property bool toolbarVisible: true
     readonly property bool sidebarShown: toolbarVisible && sidebarRequested
     readonly property bool canToggleToolbar: visibility !== Window.FullScreen
         && (!toolbarVisible || tabs.length < 2)
     property real sidebarProgress: sidebarShown ? 1 : 0
     Behavior on sidebarProgress {
-        enabled: FinderAppearance.motion && window.visible
+        enabled: window.visible
         NumberAnimation {
             duration: 250
             easing.type: Easing.BezierSpline
@@ -337,8 +338,7 @@ Window {
         if (drop.index >= 0 && drop.window === window && draggedTabIndex >= 0) {
             tabSettleIndex = tabReorderIndex
             WindowManager.clearTabDropIndicator(window)
-            if (FinderAppearance.motion) tabSettleTimer.start()
-            else Qt.callLater(commitTabReorder)
+            tabSettleTimer.start()
             return
         }
 
@@ -387,6 +387,17 @@ Window {
             : folders.filter(function(path) { return FileLocations.favoriteIndex(path) < 0 })
     }
     function finderMenuEntries(name) {
+        return buildFinderMenuEntries(name, false)
+    }
+    function finderTrackedMenu(name) {
+        let path = ""
+        if (name === "file" && files.selectedCount === 1 && !files.selectedIsDir)
+            path = files.selectedPath
+        else if (name === "edit" && !focusedTextEditor() && !nav.virtualLocation && shell.canReadBackgroundMenu())
+            path = nav.currentPath
+        return { entries: buildFinderMenuEntries(name, true), nativeDetailsPath: path }
+    }
+    function buildFinderMenuEntries(name, deferNative) {
         function action(text, command, shortcut, enabled, checked) {
             return { text: text + (shortcut ? "\t" + shortcut : ""), command: command,
                 enabled: enabled === undefined || enabled, checkable: checked !== undefined, checked: !!checked }
@@ -405,7 +416,7 @@ Window {
             action("全部显示", "shell:showAll")]
         if (name === "file") {
             var canOpenWith = selected === 1 && !files.selectedIsDir
-            var handlers = canOpenWith ? shell.openWithApplications(files.selectedPath) : []
+            var handlers = canOpenWith && !deferNative ? shell.openWithApplications(files.selectedPath) : []
             var openWith = handlers.map(function(handler) { return action(handler.name, "openWith:" + handler.id) })
             if (openWith.length) openWith.push(separator)
             openWith.push(action("其他…", "openWith:"))
@@ -433,7 +444,8 @@ Window {
         }
         if (name === "edit") {
             var editor = focusedTextEditor()
-            var commands = editor ? {} : shell.backgroundCommands(nav.currentPath)
+            var commands = editor ? {} : deferNative ? { paste: shell.canPasteFiles() }
+                                                    : shell.backgroundCommands(nav.currentPath)
             var hasText = editor && editor.selectedText.length > 0
             return [action((editor ? "撤销" : commands.undo || "撤销"), "undo", "⌘Z", editor ? editor.canUndo : !!commands.undo),
                 action((editor ? "重做" : commands.redo || "重做"), "redo", "⇧⌘Z", editor ? editor.canRedo : !!commands.redo), separator,
@@ -853,14 +865,15 @@ Window {
             enabled: window.sidebarShown
             clip: true
             height: parent.height
-            color: shellTheme.sidebarGlass
+            readonly property color materialTint: window.frostedSidebar ? "transparent" : shellTheme.sidebarGlass
+            color: materialTint
             gradient: Gradient {
-                GradientStop { position: 0; color: windowMask.radius === 0 ? shellTheme.sidebarGlass : shellTheme.sidebar }
-                GradientStop { position: windowMask.radius === 0 ? 0 : windowMask.radius / sidebarPanel.height; color: windowMask.radius === 0 ? shellTheme.sidebarGlass : shellTheme.sidebar }
-                GradientStop { position: (windowMask.radius + FinderAppearance.metric("finder.sidebar.gradientExtent")) / sidebarPanel.height; color: shellTheme.sidebarGlass }
-                GradientStop { position: 1 - (windowMask.radius + FinderAppearance.metric("finder.sidebar.gradientExtent")) / sidebarPanel.height; color: shellTheme.sidebarGlass }
-                GradientStop { position: windowMask.radius === 0 ? 1 : 1 - windowMask.radius / sidebarPanel.height; color: windowMask.radius === 0 ? shellTheme.sidebarGlass : shellTheme.sidebar }
-                GradientStop { position: 1; color: windowMask.radius === 0 ? shellTheme.sidebarGlass : shellTheme.sidebar }
+                GradientStop { position: 0; color: windowMask.radius === 0 ? sidebarPanel.materialTint : shellTheme.sidebar }
+                GradientStop { position: windowMask.radius === 0 ? 0 : windowMask.radius / sidebarPanel.height; color: windowMask.radius === 0 ? sidebarPanel.materialTint : shellTheme.sidebar }
+                GradientStop { position: (windowMask.radius + FinderAppearance.metric("finder.sidebar.gradientExtent")) / sidebarPanel.height; color: sidebarPanel.materialTint }
+                GradientStop { position: 1 - (windowMask.radius + FinderAppearance.metric("finder.sidebar.gradientExtent")) / sidebarPanel.height; color: sidebarPanel.materialTint }
+                GradientStop { position: windowMask.radius === 0 ? 1 : 1 - windowMask.radius / sidebarPanel.height; color: windowMask.radius === 0 ? sidebarPanel.materialTint : shellTheme.sidebar }
+                GradientStop { position: 1; color: windowMask.radius === 0 ? sidebarPanel.materialTint : shellTheme.sidebar }
             }
             MouseArea { width: parent.width; height: shellTheme.toolbarHeight; onPressed: window.startSystemMove(); onDoubleClicked: window.visibility === Window.Maximized ? window.showNormal() : window.showMaximized() }
             SidebarList {
@@ -1004,7 +1017,7 @@ Window {
                         Layout.preferredHeight: FinderAppearance.metric("finder.toolbar.capsuleHeight")
                         Row {
                             anchors.centerIn: parent
-                            FinderButton { visible: toolbarLayout.showShare; width: FinderAppearance.metric("finder.toolbar.buttonWidth"); height: FinderAppearance.metric("finder.toolbar.buttonHeight"); capsule: false; iconName: "share"; tooltip: "文件操作"; enabled: files.selectedPath !== ""; onClicked: files.showContextMenu() }
+                            FinderButton { id: fileActionsButton; visible: toolbarLayout.showShare; width: FinderAppearance.metric("finder.toolbar.buttonWidth"); height: FinderAppearance.metric("finder.toolbar.buttonHeight"); capsule: false; iconName: "share"; tooltip: "文件操作"; enabled: files.selectedPath !== ""; onClicked: files.showContextMenu(fileActionsButton) }
                             FinderButton { id: optionsButton; width: FinderAppearance.metric("finder.toolbar.buttonWidth"); height: FinderAppearance.metric("finder.toolbar.buttonHeight"); capsule: false; iconName: "more"; tooltip: "更多选项"; onClicked: optionsMenu.popup(optionsButton) }
                         }
                         FinderMenu {
@@ -1255,7 +1268,7 @@ Window {
                                     return 0
                                 }
                                 Behavior on x {
-                                    enabled: FinderAppearance.motion && !tabCell.followsPointer
+                                    enabled: !tabCell.followsPointer
                                     NumberAnimation { duration: window.tabLayoutDuration; easing.type: Easing.Linear }
                                 }
                             }

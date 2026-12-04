@@ -693,6 +693,14 @@ bool ShellFileOperations::showFinderTransferWindow()
     return true;
 }
 
+std::optional<qint64> ShellFileOperations::recycleBinCount() {
+    SHQUERYRBINFO info{};
+    info.cbSize = sizeof(info);
+    if (FAILED(SHQueryRecycleBinW(nullptr, &info)))
+        return std::nullopt;
+    return info.i64NumItems;
+}
+
 QImage ShellFileOperations::fileImage(const QString& path, int pixels, bool thumbnail) {
     if (pixels < 1 || pixels > 1024) return {};
     Apartment apartment;

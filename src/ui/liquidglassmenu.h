@@ -4,6 +4,7 @@
 #include <QMenu>
 #include <QPointF>
 #include <QPointer>
+#include <QChronoTimer>
 #include <QTimer>
 #include <QVariantAnimation>
 
@@ -27,9 +28,9 @@ public:
     QAction* addGlassAction(const QString& text, Icon icon);
     QAction* addRasterAction(const QString& accessibleName, const QImage& image, const QSizeF& logicalSize);
     QAction* exec(const QPoint& position);
-    void popup(const QPoint& position);
+    void popup(const QPoint& position, const QRect& toggleAnchor = {});
     void popupForControl(const QRect& control);
-    void fadeCurrentContents();
+    void dismissFromAnchor();
     void setVisible(bool visible) override;
     enum class AnchorAlignment { Leading, Center };
     void popupAdjacent(const QRect& anchor, Qt::Edge facingEdge, int gap,
@@ -46,28 +47,27 @@ protected:
 
 private:
     friend class LiquidGlassMenuSurface;
-    // 两种材质对应两套菜单外观：磨砂是 iPadOS 的整行分隔与整行高亮，
-    // 液态玻璃是 macOS 的圆角高亮块与分组细线。
+    friend class LiquidGlassMenuStyle;
     struct MenuStyle {
         qreal radius = 0;
-        int rowPadding = 0;        // 每行上下内边距
         int textInset = 0;
         int textRightInset = 0;
-        int minWidth = 0;        // 菜单最小宽度：iPadOS 的菜单明显更宽
-        int menuPadding = 0;       // 菜单外圈留白：iPadOS 的行底顶到边缘，取 0
-        int separatorHeight = 0;   // 分组分隔的高度：磨砂样式只剩 1px，避免线与高亮之间露白
-        bool rowDividers = false;  // 行与行之间的整条发丝线
-        bool pillHighlight = true; // 悬停高亮是内缩的圆角块
-        bool separatorLine = true; // 分组分隔符自己画一条短线
+        bool hasShortcuts = false;
+        int menuPadding = 0;
+        int separatorHeight = 0;
     };
     void paintContents(QPainter& painter);
     void refreshBackdrop();
+    void invalidateBackdrop();
+    void showInitialBackdrop();
     void releaseBackdrop();
     QPoint preparePopup(const QPoint& position, const QRect& anchor = {},
                         Qt::Edge facingEdge = Qt::BottomEdge, int gap = 0,
                         AnchorAlignment alignment = AnchorAlignment::Leading, const QRect& control = {});
     void createSurface();
+    QPoint submenuOrigin(const LiquidGlassMenu& parent) const;
     void applyMenuStyle();
+    QString shortcutText(const QAction* action) const;
     void startOpenAnimation();
     void applyOpenProgress(qreal progress);
     QPointer<QWidget> m_hostWidget;
@@ -78,26 +78,27 @@ private:
     void spawnClosingGhost();
     bool m_ghostSpawned = false;
     bool m_popupPrepared = false;
+    QPoint m_popupOrigin;
+    QRect m_toggleAnchor;
     bool m_executing = false;
     QPointer<QWidget> m_closingGhost;
     int menuFadeDuration(const char* metric) const;
     int closingFrameDuration() const;
-    QPointer<QWidget> m_preparedClosingGhost;
-    bool m_closingFrameDirty = false;
     QVariantAnimation m_openFade;
+    QMetaObject::Connection m_openFrame;
     MenuStyle m_style;
     Presentation m_presentation;
     Qt::Edge m_facingEdge = Qt::BottomEdge;
     bool m_anchored = false;
     qreal m_pointerOffset = 0;
-    QTimer m_captureTimer;
+    QChronoTimer m_captureTimer;
     DesktopCapture::Cache m_cache;
-    QImage m_lastBackdrop;
+    QImage m_openingBackdrop, m_lastBackdrop;
+    QRect m_openingBackdropArea;
+    QRect m_lastBackdropRect, m_lastBackdropArea;
     WId m_registeredWindow = 0;
     quint64 m_generation = 0;
-    int m_unchangedCaptures = 0;
     bool m_capturePending = false;
     bool m_frameNotificationsActive = false;
     bool m_frameAvailable = false;
-    float m_renderScale = 1.0f;
 };

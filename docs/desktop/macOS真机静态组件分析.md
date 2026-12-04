@@ -23,7 +23,7 @@
 
 - `dock-components.tar.gz` 含 591 个普通文件，其中 378 个属于完整的 `Dock.app`。另有 `com.apple.Dock` 启动代理、`Dock.prefPane`、`SystemUIServer.app` 和 QuartzCore、SkyLight、DesignLibrary 等框架资源。归档及 Dock 主程序的 SHA-256 均与真机一致。主程序散列与前一轮的 26B131 样本一致。
 - `dock-cache-and-extensions.tar.gz` 含 90 个 dyld 映像的 485 个已校验段，以及 `SettingsDockTilePlugin`、`DockUpdater`、`DesktopSettings` 和 `DesktopSettingsIntents` 四个包。Dock 的 81 项直接导入中，79 项匹配当前共享缓存映像。安装名 `/usr/appleinternal/lib/liblinkguard.dylib`（弱链接）和 `/usr/lib/libLaunchServicesSupport.dylib` 在真机上未找到独立文件或同名映像。归档保留映像自己的程序和数据段。共用的 `__LINKEDIT` 仍在系统缓存中。
-- 在 Windows 对新提取的 Mach-O 做 ARM64e 反汇编。`Dock-motion-arm64e.txt` 的 `0x10002d9f4` 读取当前 Tile 的弹跳标志，`0x10002dd9c` 将位移写回同一 Tile。Windows 将启动动效计时移入各 Dock 图标，刷新和排序按图标 ID 保留计时，同时清理过期或被关闭的动效。现有三段普通启动弹跳和自动隐藏时长仍有对应的原生调用点。
+- 在 Windows 对新提取的 Mach-O 做 ARM64e 反汇编。`Dock-motion-arm64e.txt` 的 `0x10002d9f4` 读取当前 Tile 的弹跳标志，`0x10002dd9c` 将位移写回同一 Tile。Windows 将启动动效计时移入各 Dock 图标，刷新和排序按图标 ID 保留计时，同时清理过期或被关闭的动效。普通应用启动与显式弹跳请求走不同的原生调用路径。
 - `Dock-stack-and-magnification-selectors.txt` 定位了放大覆盖状态和文件夹磁贴初始化入口。`Dock-stack-animation-arm64e.txt` 记录了网格和扇状的展开、收起入口。扇状两条路径在 `0x100064300` 和 `0x100065020` 读取同一绑定，解析为 `kCAMediaTimingFunctionEaseInEaseOut`，对应项目现有扇状贝塞尔曲线。堆栈各层的独立时间线和 Windows 下的玻璃合成仍有待核对。Windows 堆栈开关共用 Dock 的自动隐藏设置，关闭自动隐藏时将 Dock 保持在展开位置。
 - `Dock-stack-type-ahead-arm64e.txt` 记录了文件名键入定位。`DOCKStack keyDown:` 在 `0x100068aec` 至 `0x100068b0c` 以 1,000,000,000 纳秒重置计时，`DOCKFolder indexForStackTypeAhead:` 从显示名称起点截取与输入等长的范围，在 `0x10009b85c` 使用本地化、忽略大小写和数字比较。Windows 网格与扇状堆栈使用同样的输入间隔和前缀选择规则。网格匹配项在可见区外时滚动到该项。字符串比较由 Qt 与 Windows 区域设置提供。
 - `Dock-press-scale-arm64e.txt` 的 `Tile.beginPressScale` 和 `Tile.endPressScale` 向同一插值器分别传入 1.2 和 1.0，两条路径都从 `0x100258078` 读取 250 毫秒。输入触发条件仍待绑定，Windows 本轮未接入此动效。
@@ -129,15 +129,21 @@ Dock 台面使用 `glass_background_sdf_r_lpf` 中内外两次背景取样的球
 
 #### Spotlight 的搜索面板与玻璃合成
 
-- `0x2aded4128` 读取 `WindowAnimationCoordinator._mitosisSmoothness`。认证后的方法槽 `+0x3d8` 对应 `0x2ade9746c`，该方法读取由 `0x2e1b6f360` 指定的字段偏移。初始化在 `0x2ade99178` 写零。`0x2ade89198` 与 `0x2ade89f10` 把 100 传给同一字段的 setter，`0x2ade89b14` 与 `0x2ade8ba88` 把它清零。`0x2adf12410` 将该值传给 `_ShapeSet.init(shapes:smoothness:)`，默认平滑函数的枚举值为 0。`0x2adf1244c` 随后调用 `materialEffect(_:in:)`。100 是此形状集合的平滑度输入，仍需核对合成器据此生成的距离场。
+- `0x2aded4128` 读取 `WindowAnimationCoordinator._mitosisSmoothness`。认证后的方法槽 `+0x3d8` 对应 `0x2ade9746c`，该方法读取由 `0x2e1b6f360` 指定的字段偏移。初始化在 `0x2ade99178` 写零。`0x2ade89198` 与 `0x2ade89f10` 把 100 传给同一字段的 setter，`0x2ade89b14` 与 `0x2ade8ba88` 把它清零。`0x2adf12410` 将该值传给 `_ShapeSet.init(shapes:smoothness:)`，默认平滑函数的枚举值为 0。`0x2adf1244c` 随后调用 `materialEffect(_:in:)`。100 是此形状集合的平滑度输入。
 - 启用路径以 `regular` 为基底，依次应用 `size(.large)`、`adaptive(false)`、`excludingShadow()`、`contentLensing(true)` 和 `interactionState(.disabled)`。缓存槽与 SwiftUI 导出确认了这些选项。元素分为无显式半径时的胶囊和指定半径的圆角矩形。`0x2adf849c8` 至 `0x2adf849cc` 在一条分支将动画协调器的折叠高度乘以 0.5。前面的分支还能从布局记录取得半径，或传入零。这些分支汇合后，在 `0x2adf84a58` 以 `RoundedCornerStyle.continuous` 构造圆角矩形。SwiftUICore 的 `RoundedRectangle.path(in:)` 在 `0x190d15f90` 将圆角样式字节保存到路径记录。证据见 `executables/SpotlightUIInternal-glass-composition.txt` 及同目录的 `SpotlightUIInternal-glass-*.json`。
-- Windows 将已移植的 QuartzCore 等半径连续圆角距离函数接到 Spotlight 主面板，按玻璃对象选择轮廓。快捷按钮继续单独绘制。原版各分支与 Windows 展开状态的半径映射、集合平滑、边缘覆盖率及最终光学输入仍需核实。Release x64 构建通过，Dock、菜单与通用着色器均通过离屏编译和链接。
+- Windows 将已移植的 QuartzCore 等半径连续圆角距离函数接到 Spotlight 主面板，按玻璃对象选择轮廓。主面板与快捷按钮在静止态各自绘制。伸缩态的形状集合与前景光学参数见下文。Release x64 构建通过，Dock、菜单与通用着色器均通过离屏编译和链接。
+
+- 在 macOS 26B131 离屏直接构造同一组 `_GlassVariant` 选项，再经 `_ShapeSet` 和 `materialEffect(_:in:)` 合成。启用内容透镜时，`glassForeground` 给出 16 点折射高度、−16 点位移、−3.3 点偏移，以及 6.6 点色散高度、−5 点色散位移和 π/2 的色散方向。Windows 将这些输入接到快捷图标和结果前景的原生分辨率 GPU 通道，按 QuartzCore AIR 中的七点采样权重合成。输入框继续由 Qt 原生控件生成前景像素，并将其送入同一透镜通道。搜索窗口开启动画等到输入框进入 GPU 合成帧后再取样。
+- 同一探针中，两个输出 `CASDFLayer` 和一个高光 `CASDFLayer` 都收到 0 或 100 的 `smoothness`，`gaussianRadius` 与 `mergeElements` 都为 0。前景滤镜绑定与层值记录分别见 `artifacts/spotlight-menu-continuation-20261201/native-spotlight-shape-set-foreground.jsonl` 和 `native-spotlight-shape-layer-state.jsonl`。合成器将该值从渲染层字段 `+0x9c` 写入 `0x3a` 管线的首个向量参数。Metal AIR 的第 58 号分支调用 `sdf_union`。它以 `clamp((1 - dot(nA, nB)) / 2, 0, 1) × smoothness` 作为融合范围，对距离作平滑并集并插值两侧法线。Windows 在结果面板伸缩期间，以 100 点平滑度合并主面板与快捷胶囊，背景、边缘高光和前景使用同一距离场，伸缩结束时归零。
+- 从参考机补取的协调器指令显示，`0x2ade89198` 写入 100 后，`0x2ade89224` 调用协调器方法槽 `+0x628`，并传入 `0x2ade8ba3c` 闭包，该闭包在 `0x2ade8ba88` 清零。另一分支在 `0x2ade89f10` 写入 100，随后更新元素状态。Windows 在搜索结果伸缩完成或面板隐藏时复位，反向伸缩期间保持融合。原生闭包的完成判据与各查询类型的完整时序仍待确认。切片及哈希见 `artifacts/spotlight-menu-continuation-20261201/native-spotlight-mitosis-callers.txt`。
+
+- macOS 26B131 的离屏 Objective-C 探针确认 `SPUISCalculatorResultBuilder` 为算式与单位换算生成 `SFDetailedRowCardSection` 和 `SFOpenCalculationCommand`，独立按钮使用 `SFCopyCommand`。打开命令的目标是 `com.apple.calculator`。Windows 复用 Spotlight 的紧凑窗口及前景折射，在输入框右侧显示本地计算或换算结果及复制按钮。Ctrl+C 优先复制编辑区选中的查询文字，无选区时复制答案。回车或点击答案请求打开 Windows 计算器。Windows 计算器入口未传递原始表达式。原生证据在 `artifacts/spotlight-menu-continuation-20261201/native-calculation-methods.txt`、`native-calculation-card.txt`、`native-calculation-card-fields.txt` 和 `native-calculation-destination.txt`。
 
 #### Windows 参数与背景来源
 
 - 菜单栏、弹出菜单、搜索、控制中心和通知中心在液态玻璃模式下使用同一个 `ContextMenu` 片元分支。默认折射强度为 1.32，模糊半径参数为 1.15，迭代次数为 2，三项均可由应用材质设置覆盖。半径进入高斯核时还乘以背景采样比例和 1.95，核半宽为向上取整的三倍 sigma。因此 1.15 是应用输入参数，原版滤镜半径仍须从对应变体的最终参数块确认。固定着色使用饱和度 1.354、背景乘数 0.6433 和 RGB 偏移 (0.1191, 0.1500, 0.1525)，再按轮廓边缘叠加高光和下缘色带。源码见 [默认参数](../../src/rendering/liquidglassstyle.h)、[高斯核](../../src/rendering/qtglassflowscene.cpp) 和 [片元着色器](../../src/rendering/shaders/scene_fragment.glsl)。
-- Finder 侧栏的 `WidgetGlass` 保持 `Standard` 表面，通过 33 ms 定时器请求以 Finder 窗口为目标的下层合成帧，取样区每侧加 32 逻辑点。初始帧和合成缺失区域可以使用壁纸。侧栏叠色为深色 `#50282828`、浅色 `#50eeeeee`，由 QML 在玻璃之上绘制。原版已确认的 `WithinWindow` 仍只对应 `FIVisualEffectView` 内容区；侧栏本身的采样范围与混合参数待追踪。源码见 [采集实现](../../src/finder/WidgetGlass.cpp) 和 [主题参数](../../src/shell/assets/shell-theme.json)。
-- Dock、搜索、控制中心、菜单栏和通知中心的 `ShellSurface` 公共初始化启用实时背景。背景采集在有效时采用下层窗口合成，壁纸为初始化和采集不可用时的回退。菜单栏仅在背景显示或正在展开时持续采集。弹出菜单也通过 `DesktopCapture` 请求窗口下方的内容，壁纸为初始化和合成缺失时的回退。Dock 另设窗口区域，并以 `WM_NCHITTEST` 区分 Dock 命中区与透明区。源码见 [宿主初始化](../../src/shell/shellsurface.cpp)、[菜单栏](../../src/shell/menubarwindow.cpp)、[弹出菜单](../../src/ui/liquidglassmenu.cpp)、[背景采集](../../src/rendering/liquidglasswidget.cpp) 和 [Dock](../../src/shell/dockwindow.cpp)。
+- Finder 侧栏的 `WidgetGlass` 保持 `Standard` 表面，通过 33 ms 定时器请求以 Finder 窗口为目标的下层合成帧，取样区每侧加 32 逻辑点。首帧等待完整的下层窗口采集。侧栏叠色为深色 `#50282828`、浅色 `#50eeeeee`，由 QML 在玻璃之上绘制。原版已确认的 `WithinWindow` 仍只对应 `FIVisualEffectView` 内容区；侧栏本身的采样范围与混合参数待追踪。源码见 [采集实现](../../src/finder/WidgetGlass.cpp) 和 [主题参数](../../src/shell/assets/shell-theme.json)。
+- Dock、搜索、控制中心、菜单栏和通知中心的 `ShellSurface` 公共初始化启用实时背景。背景采集通过下层窗口重建。菜单栏仅在背景显示或正在展开时持续采集。弹出菜单从 `DesktopCapture` 取得完整的采集区域，再合成下层玻璃窗口。菜单移动、调整大小或捕获源失效后等待新的完整帧。桌面卡片拖动时也使用下层窗口采集，显式关闭实时背景时的壁纸模式仅用于卡片静置。Dock 另设窗口区域，并以 `WM_NCHITTEST` 区分 Dock 命中区与透明区。源码见 [宿主初始化](../../src/shell/shellsurface.cpp)、[菜单栏](../../src/shell/menubarwindow.cpp)、[弹出菜单](../../src/ui/liquidglassmenu.cpp)、[背景采集](../../src/rendering/liquidglasswidget.cpp) 和 [Dock](../../src/shell/dockwindow.cpp)。
 
 ## 组件与材质的静态关联
 
@@ -178,13 +184,14 @@ Windows 外壳面板当前默认使用共享场景的 `ContextMenu` 表面，Doc
 
 - 应用请求注意时，`Tile.setNeedsAttention:` 向 `setNeedsAttention:withDuration:` 传入 `bounceInitialDuration`。`Tile._setWantsAttention:eventQueue:` 在 `0x100030b3c` 读取初始时长和间隔，将二者之和及间隔分别乘以 `10⁹`，传入 `dispatch_time` 和 `dispatch_source_set_timer`。默认定时器在 120 秒后首次触发，随后按 60 秒间隔调度，后续请求时长为 3 秒。`handleDockEventAddBounce:context:` 是普通弹跳事件的独立入口。
 - `DockBar.autoHideSpeed` 从对象偏移 `0x1bc` 读取单精度浮点数。`0x1001bb604` 至 `0x1001bb648` 将 `autohide-time-modifier`（默认 1）乘以 60 后保存。`startAutoShow` 与 `startAutoHide` 以逻辑点计算 `floor(1 + ln(1 + distance / 2))`，再乘以该系数得到毫秒时长。插值器 `0x10022eff4` 的余弦分支为 `0.5 - 0.5 × cos(π × progress)`。
-- Windows Dock 已按同样的时长公式和余弦曲线滑动。实际位移采用 Windows Dock 的收起距离，中途反向从已显示位置重新计算时长，减少动态效果时直接落到目标位置。静态调用证据见 `executables/Dock-motion-preference-uses.txt`、`Dock-motion-timing.txt` 和 `Dock-auto-hide-*.txt`。
+- Windows Dock 已按同样的时长公式和余弦曲线滑动。实际位移采用 Windows Dock 的收起距离，中途反向从已显示位置重新计算时长。静态调用证据见 `executables/Dock-motion-preference-uses.txt`、`Dock-motion-timing.txt` 和 `Dock-auto-hide-*.txt`。
 
 ## Dock 普通弹跳与 Genie
 
-- 普通启动弹跳从 `handleDockEventAddBounce:context:` 进入 `Tile.updateBouncing`。起跳状态使后者走三段抛物线，单段时长依次为 500、326、212 毫秒，峰值依次为首段的 1、0.5、0.25 倍。普通事件使用图标当前跨轴尺寸作为首段位移基准，原生实现还考虑自动隐藏偏移。计算见 `Dock-bounce-interpolation.txt`、`Dock-bounce-offset.txt` 和 `Dock-bounce-amplitude.txt`。Windows 已应用三段弧线和当前图标尺寸，中途关闭动效会回到落地位置。Windows Dock 的自动隐藏几何沿用自身位移模型。
+- 普通应用启动由 `handleDockEventAppLaunch:alreadyExists:appLaunch:context:` 进入 `Tile.updateBouncing`，以 700 毫秒为周期重复抛物线，350 毫秒达到峰值。绘制路径 `0x100012138–0x1000121f0` 的峰高为 `6 + 0.2 × (跨轴磁贴尺寸 − 8)` 点。Windows 在检测到同一应用的窗口后于下一次落点停止。
+- 显式弹跳请求经 `handleDockEventAddBounce:context:` 进入独立分支，三段抛物线的时长为 500、326、212 毫秒，峰值依次为首段的 1、0.5、0.25 倍。两条路径的调用点和测量记录见 [Dock 与小组件真机核对](Dock与小组件真机核对.md)。
 - 最小化与还原的 Genie 路径在 `0x100053db4` 和 `0x100054664` 读取 `genie-speed`，缺省传入 0.5 秒。时长由管理器字段 `+0x10` 传递给动画字段 `+0x20`，每帧使用经过时间除以时长计算进度。相应记录为 `Dock-genie-duration-callers.txt`、`Dock-genie-preference.txt` 和 `Dock-genie-frame.txt`。Windows 的 Genie 默认时长为 500 毫秒。每帧以线性时钟推进几何计算。比例与标准窗口动画继续使用各自的主题曲线。
-- Genie 对象的帧更新函数 `0x10006933c` 将运行时间裁剪到动画时长并除以时长，在 `0x1000693e0` 按起始和目标进度做线性插值。后续按 Dock 方向构造网格，`0x100069690` 和 `0x1000696a0` 的余弦用于几何阶段，`0x100069c80` 把网格交给 SkyLight。两个几何阶段的时序权重取决于两侧偏移、主轴距离与重叠，通过对数和反余弦计算阶段间隔。网格辅助函数按余弦边界的中点误差细分，见 `executables/Dock-genie-phase-equations.txt`。Dock 在 `0x10006ab4c` 和 `0x10006ab58` 保存窗口和目标矩形，随后按方向写出每行两个顶点。网格把首末行之间的纵向距离线性映射到源窗口高度。顶点布局见 `executables/Dock-genie-grid-coordinate-binding.txt`。Windows 最小化时使用两段相位、余弦边界、重叠回移和自适应细分生成网格。窗口快照按网格行之间的四边形绘制，DWM 实况缩略图使用从同一网格插值得到的矩形条带。仍待验收的是 SkyLight 的像素插值、DWM 条带的像素覆盖、不同 DPI 和方向的端到端表现。原生最小化调用 `0x100053e94` 传入进度方向 0→1，还原调用 `0x10005492c` 传入 1→0。方向参数在 `0x1001cd340` 至 `0x1001cd350` 转成两个端点。Windows 已在 Dock 应用图标、独立缩略图和对应菜单的窗口打开入口接入反向 Genie。Windows 沿用最小化前最近一次有效的窗口边界。首次发现时已最小化的窗口使用系统窗口放置记录。还原时反向使用原网格，并在末帧发出 `SW_RESTORE`。若在最小化尚未完成时点击 Dock，当前动画从已显示进度反转。关闭动效时立即提交待执行的还原。普通窗口放置记录与最终可见边界的多屏路径，以及 Windows 合成器交接的逐帧效果仍需验证。按用户要求，最大化窗口复刻退出验收范围。
+- Genie 对象的帧更新函数 `0x10006933c` 将运行时间裁剪到动画时长并除以时长，在 `0x1000693e0` 按起始和目标进度做线性插值。后续按 Dock 方向构造网格，`0x100069690` 和 `0x1000696a0` 的余弦用于几何阶段，`0x100069c80` 把网格交给 SkyLight。两个几何阶段的时序权重取决于两侧偏移、主轴距离与重叠，通过对数和反余弦计算阶段间隔。网格辅助函数按余弦边界的中点误差细分，见 `executables/Dock-genie-phase-equations.txt`。Dock 在 `0x10006ab4c` 和 `0x10006ab58` 保存窗口和目标矩形，随后按方向写出每行两个顶点。网格把首末行之间的纵向距离线性映射到源窗口高度。顶点布局见 `executables/Dock-genie-grid-coordinate-binding.txt`。Windows 最小化时使用两段相位、余弦边界、重叠回移和自适应细分生成网格。窗口快照按网格行之间的四边形绘制，DWM 实况缩略图使用从同一网格插值得到的矩形条带。仍待验收的是 SkyLight 的像素插值、DWM 条带的像素覆盖、不同 DPI 和方向的端到端表现。原生最小化调用 `0x100053e94` 传入进度方向 0→1，还原调用 `0x10005492c` 传入 1→0。方向参数在 `0x1001cd340` 至 `0x1001cd350` 转成两个端点。Windows 已在 Dock 应用图标、独立缩略图和对应菜单的窗口打开入口接入反向 Genie。Windows 沿用最小化前最近一次有效的窗口边界。首次发现时已最小化的窗口使用系统窗口放置记录。还原时反向使用原网格，并在末帧发出 `SW_RESTORE`。若在最小化尚未完成时点击 Dock，当前动画从已显示进度反转。普通窗口放置记录与最终可见边界的多屏路径，以及 Windows 合成器交接的逐帧效果仍需验证。按用户要求，最大化窗口复刻退出验收范围。
 
 ## 新增依赖提供的实现入口
 
@@ -212,7 +219,7 @@ arm64e 切片中的日志交叉引用位于 0x10011AFEC，后续调用从 0x1001
 ## 小组件添加面板
 
 - `ShowAddSheet` 在调用弹簧前将窗口矩形向 AppKit 的负 y 方向偏移一个窗口高度，然后动画到原目标矩形。`HideAddSheet` 对当前窗口做同样偏移，并在完成后关闭窗口。两条路径都通过 `NSAnimationContext.animate` 调用窗口动画代理的 `setFrame:display:animate:`。位置与闭包证据见 `NotificationCenter-add-sheet-geometry.txt` 和 `NotificationCenter-spring-closure-bodies.txt`。
-- SwiftUICore 的 `Spring(response:dampingRatio:)` 构造函数使用 `2π / response`，默认稳定阈值代码中出现 `0.001`。Windows 使用 0.35 秒响应、1.25 阻尼比的过阻尼方程，用该阈值结束过渡，并支持减少动态效果。滑动距离为一个面板高度，移除原来独立的开关淡入淡出。反向从当前显示的位置重新求解，尚未对照原生速度继承和 AppKit 动画桥的最终停止条件。
+- SwiftUICore 的 `Spring(response:dampingRatio:)` 构造函数使用 `2π / response`，默认稳定阈值代码中出现 `0.001`。Windows 使用 0.35 秒响应、1.25 阻尼比的过阻尼方程，用该阈值结束过渡。滑动距离为一个面板高度，移除原来独立的开关淡入淡出。反向从当前显示的位置重新求解，尚未对照原生速度继承和 AppKit 动画桥的最终停止条件。
 - Windows 沿用当前组件库的停靠位置、尺寸和缓存帧，真机窗口的布局、玻璃动态采样和逐帧合成仍待验证。
 
 ## Windows 验证
@@ -253,7 +260,7 @@ Dock 背景外扩接入后，Windows Release x64 应用和测试程序均构建�
 
 - `finder-quick-look.tar.gz` 中的 `BrowserWindow.nib`、`NewFolderWindow.nib`、`ProgressWindow.nib`、`ProgressErrorView.nib` 及其本地化资源提供布局和提示结构。Finder 的 `TProgressErrorViewController` 方法表包含错误文本、图标及按钮状态。Windows 的文件操作落在 `NativeShell.cpp`、`main.qml` 和 `shellfileoperations.cpp`。
 - Finder 菜单归档将新建文件夹和归组选中项分别关联 `cmdNewFolder:` 和 `cmdGroupAsFolder:`。Windows 将空白处右键的新建文件夹接入工具栏和快捷键共用的流程，原生扩展仍通过 Windows Shell 命令分发。
-- `TGroupInFolderAnimationController::groupingAnimationDuration`（`0x1000deea8`）传入 0.75 秒和慢速倍率 4。`animateGroupingList` 在 `0x1000e4398` 载入 EaseInEaseOut，反汇编也包含半时长分段、位置、透明度及缩放的独立动画。Windows 本轮实现列表中可见项目向目标文件夹汇聚，默认采用 750 毫秒和 EaseInEaseOut，关闭动效时直接完成。原版的逐层分段、慢速条件、反向动画及桌面模式仍待复刻。
+- `TGroupInFolderAnimationController::groupingAnimationDuration`（`0x1000deea8`）传入 0.75 秒和慢速倍率 4。`animateGroupingList` 在 `0x1000e4398` 载入 EaseInEaseOut，反汇编也包含半时长分段、位置、透明度及缩放的独立动画。Windows 本轮实现列表中可见项目向目标文件夹汇聚，默认采用 750 毫秒和 EaseInEaseOut。原版的逐层分段、慢速条件、反向动画及桌面模式仍待复刻。
 - AppKit 的导出表包含 `NSLocalOpenPanel`、`NSLocalSavePanel` 和 `NSRemoteFinderOpenPanel`。`windowing.tar.gz` 中有 AppKit 的 `openAndSavePanelService.xpc`。这为分析系统文件选择对话框提供了组件入口。Windows 项目自有选择框在 `macfiledialog.cpp`，第三方进程创建的 `IFileDialog` 及全局资源管理器菜单仍在此次代码覆盖范围之外。
 
 静态证据可确认上述结构、分支和常量。逐帧合成、全部运行时依赖及外观一致性尚未确认。
@@ -304,13 +311,13 @@ NSTabBar 的 _tabDragResultForEventTrackingWithStartEvent: 在 0x18A99FED0 向 N
 
 AppKit 在 `0x18A9A392C`、`0x18A9A3958`、`0x18A9A3984` 分别取得迷你窗口、普通标签和固定标签图像，在 `0x18A9A3A4C` 交给拖动控制器。迷你窗口在 `0x18ACB76AC`、`0x18A9A12EC` 和 `0x18A9A164C` 读取窗口内容，宽度为 `round(min(layoutWidth × 0.75, 225))`，高度保持比例。`0x18A9A0C60` 和 `0x18A9CD350` 给出居中热点、黑色阴影、0.8 alpha、5 点模糊半径和 AppKit 坐标的 −1 纵向偏移。控制器在 `0x18AADDE58`、`0x18AADDF18` 和 `0x18AAA7F24` 更新状态、图像位置和交叉淡化。`0x18AADCF4C` 的取消路径使用 0.15 秒。反汇编取自本地 `cache-windowing` 归档，输出为 `executables/AppKit-tab-drag-preview.txt`。
 
-Windows 拖入其他 Finder 的标签栏时显示普通标签，拖入其内容区或超出源标签栏脱离边界时显示迷你窗口。迷你窗口以标签栏宽度代入上述公式，复用源标签的文件列表、图标、画廊或废纸篓模型并按源窗口宽高比缩放。透明浮层透传输入，跟踪全局指针，窗口在取消、释放、源窗口隐藏或销毁时收尾。预览切换使用尺寸插值及交叉淡化。取消先切回普通标签，再用 150 毫秒移动到源标签栏可见位置。AppKit 在 `0x18AADCF74` 先应用控制器偏移 `+0x08` 所存图像，在 `0x18AADCFF8` 至 `0x18AADD008` 换算以中心对齐的起点，并在 `0x18AADD0C8` 读取 0.15 秒。源窗口隐藏和关闭时直接清理。动效关闭时，预览状态立即切换。
+Windows 拖入其他 Finder 的标签栏时显示普通标签，拖入其内容区或超出源标签栏脱离边界时显示迷你窗口。迷你窗口以标签栏宽度代入上述公式，复用源标签的文件列表、图标、画廊或废纸篓模型并按源窗口宽高比缩放。透明浮层透传输入，跟踪全局指针，窗口在取消、释放、源窗口隐藏或销毁时收尾。预览切换使用尺寸插值及交叉淡化。取消先切回普通标签，再用 150 毫秒移动到源标签栏可见位置。AppKit 在 `0x18AADCF74` 先应用控制器偏移 `+0x08` 所存图像，在 `0x18AADCFF8` 至 `0x18AADD008` 换算以中心对齐的起点，并在 `0x18AADD0C8` 读取 0.15 秒。源窗口隐藏和关闭时直接清理。
 
 项目仍使用 Windows Finder 的现有标签标题和迷你窗口组件。列视图的迷你窗口目前呈现活动列的列表，工具栏细节、滚动位置、侧栏原生玻璃和固定标签图像尚未复现。预览切换时长采用项目的 150 毫秒线性过渡，Qt 阴影以有效参数逼近 AppKit。三种原生图像的精确切换阈值、缓动、缩略图合成，以及成功合并和拆分时的窗口过渡仍待补齐。本轮 Release x64 构建和四份改动 QML 的静态编译通过，构建日志为 `windows-finder-tab-preview-build.log`。
 
 Finder 的 validateToggleToolbar:（0x1000A21E0）在窗口处于全屏时禁用菜单，工具栏已显示时还要求 tabbedWindows 数量小于 2。工具栏隐藏时可恢复显示。Windows 将同一条件用于菜单、快捷键和命令入口。
 
-Windows 直接在同一标题栏行内切换工具栏与窗口标题，沿用项目的标题栏高度和字体参数。边栏隐藏时，工具栏为窗口按钮留出横向空间。显示工具栏时按手动设置恢复边栏。单独切换边栏的菜单和快捷键仅在浏览模式下可用，两种边栏过渡均使用 AppKit 分栏项目的 250 毫秒和三次贝塞尔缓入缓出。窗口按钮在过渡中保持原坐标，背景材质保持完整宽度并由内容区逐步覆盖，避免逐帧调整背景窗口。关闭动效时直接切换边栏。
+Windows 直接在同一标题栏行内切换工具栏与窗口标题，沿用项目的标题栏高度和字体参数。边栏隐藏时，工具栏为窗口按钮留出横向空间。显示工具栏时按手动设置恢复边栏。单独切换边栏的菜单和快捷键仅在浏览模式下可用，两种边栏过渡均使用 AppKit 分栏项目的 250 毫秒和三次贝塞尔缓入缓出。窗口按钮在过渡中保持原坐标，背景材质保持完整宽度并由内容区逐步覆盖，避免逐帧调整背景窗口。
 
 ### Finder「前往」菜单
 
@@ -328,7 +335,7 @@ Windows 的 Finder 从「前往」菜单或 Ctrl+Shift+G 打开窗口模态面�
 
 初始化在 `0x10044AD94` 加载 `GotoWindow`。已补采 `Base.lproj/GotoWindow.nib` 和 `zh_CN.lproj/GotoWindow.strings`，归档为 `finder-go-to-folder-resources.tar.gz`，SHA-256 为 `1338ec188fc62222336325886cc7501ea2f3e810ff30a999b16ac3e64bba0799`。静态解码见 `executables/Finder-GotoWindow-nib.json`。归档中窗口为 460 × 50 点，输入区限高 36 点、左边距 14 点、输入字号 15 点，简中输入文本为「输入路径」。`TGoToWindow` 在 `0x1006EB998` 和 `0x1006EB9A4` 设置透明标题栏及隐藏标题，在 `0x1006EBA9C` 至 `0x1006EBAAC` 将工作表上缘放在父框顶部下方 50 点。`0x100450554` 根据输入是否为空分派右侧按钮，非空清除，空输入关闭。
 
-`0x100697B0C` 根据注册项 `0x4C` 选择 22 点或 40 点行高。40 点分支在 `0x1006974F0` 将动画组时长设为 0.1 秒，在 `0x100697564` 至 `0x100697574` 按至多 5.3 行加内容边距计算结果区高度。40 点分支的现有项目主题仍使用至多 5.3 行，窗口在查询期间保留旧结果的布局并暂停对旧建议的操作。窗口使用已解析的宽度、折叠高度、输入区参数、工作表锚点及清除按钮语义。动画分支经 `0x100697558` 调用 `functionWithName:`，指针 `0x100B8B880` 绑定 QuartzCore 导入项 `0x0C30`（`kCAMediaTimingFunctionEaseOut`），`0x1004D3088` 将其设为当前动画上下文的曲线。项目的 40 点分支沿用该缓出曲线，并遵循减少动态效果设置。补充切片见 `executables/Finder-go-to-folder-timing.txt`。
+`0x100697B0C` 根据注册项 `0x4C` 选择 22 点或 40 点行高。40 点分支在 `0x1006974F0` 将动画组时长设为 0.1 秒，在 `0x100697564` 至 `0x100697574` 按至多 5.3 行加内容边距计算结果区高度。40 点分支的现有项目主题仍使用至多 5.3 行，窗口在查询期间保留旧结果的布局并暂停对旧建议的操作。窗口使用已解析的宽度、折叠高度、输入区参数、工作表锚点及清除按钮语义。动画分支经 `0x100697558` 调用 `functionWithName:`，指针 `0x100B8B880` 绑定 QuartzCore 导入项 `0x0C30`（`kCAMediaTimingFunctionEaseOut`），`0x1004D3088` 将其设为当前动画上下文的曲线。项目的 40 点分支沿用该缓出曲线。补充切片见 `executables/Finder-go-to-folder-timing.txt`。
 
 Finder 的注册表初始化在 `0x10000763C` 为编号 `0x4C` 保存默认对象，该对象经 `0x1000066C0` 从导入项 `0x0BE2`（`kCFBooleanTrue`）获得。默认启用 22 点分支。该分支在 `0x100696E44` 设置 8 点行内容边距，在 `0x100696E50` 和 `0x100696E5C` 设置上下各 6 点留白，再将结果区最小和最大约束设为 144 点及 300 点。结果行的 `GoToResultTableCellView.nib` 已补采至 `finder-go-to-folder-result-resources.tar.gz`，SHA-256 为 `77b27bc7fb7889f624b86160b5dc77f2fb5345032f503799d1f71710b0d5b6e1`，其中 `_pathControl` 的字号为 13 点。Windows 默认使用 22 点行高、单行路径、相同的上下留白和高度边界，并保留项目的 40 点主题分支。Windows 在结果为空时收起列表，使用项目文件夹图标和路径分隔符。原版路径组件交互、全局建议、候选排序、圆角、材质及原生工作表动画仍待对齐。
 
@@ -459,7 +466,7 @@ MenuBarRevealComponent 的 Output 字段描述符 0x1004731D0 将前两个布尔
 
 - MenuBarAgent 在 `0x100241B6C` 读取显示组件输出的时长，在 `0x100241BEC` 写入单栏状态偏移 `0x28`。它还在 `0x1002497E8` 读取同一输出的时长，并在 `0x100249814` 至 `0x100249818` 将其与菜单栏、工具栏的显隐目标写入同一记录。
 - SkyLight 交接路径在 `0x1003C3570` 从单栏状态偏移 `0x28` 读取时长，`0x1003C363C` 至 `0x1003C3640` 经绑定槽 `0x1004C2C68` 将其传给参数名为 `revealDuration` 的构造器。`0x1003C4268` 通过绑定槽 `0x1004C2C58` 进入 `SLSMenuBarAgentManager.setMenuBars(_:transaction:)`。SkyLight 在 `0x182B67C80` 从参数记录偏移 `0x40` 读取时长，`0x182B68018` 至 `0x182B68048` 将该值交给事务的编码辅助路径。
-- Windows 将 `motion.barRevealMs` 默认值从 180 更新为 150 毫秒。反转仍沿用项目的当前位置与剩余位移比例计算时长，减少动态效果时直接移动到目标位置。当前证据确认了原版基础时长及其事务交接。WindowServer 如何用该值做插值、处理反转和采样仍待定位。
+- Windows 将 `motion.barRevealMs` 默认值从 180 更新为 150 毫秒。反转仍沿用项目的当前位置与剩余位移比例计算时长。当前证据确认了原版基础时长及其事务交接。WindowServer 如何用该值做插值、处理反转和采样仍待定位。
 
 反汇编见 `MenuBarAgent-SkyLight-duration-handoff-arm64e.txt` 和 `SkyLight-set-menu-bars-arm64e.txt`。Release x64 两项工程已构建，定向回归检查默认 150 ms、中途反转位置连续、反转结束与减少动态效果，记录于 `windows-menubar-duration-regression.log`。
 
@@ -478,7 +485,7 @@ MenuBarRevealComponent 的 Output 字段描述符 0x1004731D0 将前两个布尔
 
 - 普通动画路径在 `0x18293A9B8` 比较已有目标，目标变化时取消旧动画。它从 `0x18293AA88` 读取已应用的 reveal。`0x18293AB08` 至 `0x18293AB24` 计算剩余距离与基础时长的乘积，另将起点限制到 [0, 1]。零时长路径直接更新属性。
 - `0x18293ABD0` 给采样器传模式 1。采样器在 `0x1826F5530` 至 `0x1826F5550` 从系数表取该模式的两组系数，表项 `0x182C1F080` 两组均为 (−2, 3, 0)，横纵坐标均为 `3u² − 2u³`。原版从归一化时间开始，按斜率使用最多八步 Newton 迭代，再回退二分。误差上限使用 `1 / (200 × 时长秒数)`，斜率阈值为 `1e−6`。因此求值的有限容差会在某些时间点产生与严格线性进度不同的数值。动画回调 `0x1827C0814` 将这一进度乘以位移差再加起点。
-- Windows 菜单栏现在使用相同多项式和求值策略，保留项目的当前位置反转与减少动态效果路径。数值测试使用 150 ms 过渡的 15、30、60 ms 样本。Qt 时间以整数毫秒推进，原版由服务端采集更细时间。本轮仍未验证各类 Spaces、全屏和强制中断的等价状态。
+- Windows 菜单栏现在使用相同多项式和求值策略，反转从当前位置开始。数值测试使用 150 ms 过渡的 15、30、60 ms 样本。Qt 时间以整数毫秒推进，原版由服务端采集更细时间。本轮仍未验证各类 Spaces、全屏和强制中断的等价状态。
 - 强制显示分支关联的是已中断记录。`0x182932188` 的诊断将记录偏移 8 的低位标为 reveal interrupted。`0x18293EAFC` 检查该位并设置解码处理器读取的按引用标志。中断与普通反转有各自路径。
 
 证据见 `SkyLight-menubar-curve-sampling-arm64e.txt`。
@@ -737,7 +744,7 @@ Windows 实机以公开系统接口核对了两条读取路径。连接配置接
 | --- | --- | --- |
 | 小组件网格与拖动 | `WidgetsGridView` 描述符 `0x10030b540` 包含 `widgetViewModels` 与 `_dragState`。`WidgetViewPlacement` 描述符 `0x10030db90` 保存 `frame` 与 `scale`。`0x1000a855c` 将 16.0 点传给 `0x1000a856c` 的 `LazyVGrid` 构造器。 | 紧凑卡片每行两个，宽和大卡片占两列，编辑入口随内容滚动。拖动更新侧栏顺序与持久化设置，沿用本项目的小组件实例。 |
 | 面板与动作按钮 | `0x100004454` 是按显示器切换入口，Dock 的关闭入口 `0x1001759dc` 调用 `0x100175964`。小组件添加页独立调用 AppKit 的 SwiftUI 动画桥接。`NotificationsListGroupHeaderView` 持有 `_clearAll`，动作按钮样式有 `mouseInside` 字段，列表控制状态包括 `_lastItemShowingHoverButtons`。 | 面板从右侧滑入并淡入，关闭时反向，进行中可反转。删除按钮随悬停淡变。清除时取消已删除项的命中，玻璃与内容一起退场，小组件随后上移。 |
-| 面板动效的数值 | `0x1002cda80`、`0x1002cdaa0`、`0x1002ce450` 分别保存 0.10、0.15、0.35 秒，均被 `easeInOut(duration:)` 调用链引用。`0x1000a8f18` 调用 `AnyTransition.opacity`。这些常量与每个按钮、清除方式和 AppKit 窗口动画的完整绑定尚未确认。 | 当前入退场、按钮和清除时长是独立的可调主题参数。减少动态效果时直接提交布局。 |
+| 面板动效的数值 | `0x1002cda80`、`0x1002cdaa0`、`0x1002ce450` 分别保存 0.10、0.15、0.35 秒，均被 `easeInOut(duration:)` 调用链引用。`0x1000a8f18` 调用 `AnyTransition.opacity`。这些常量与每个按钮、清除方式和 AppKit 窗口动画的完整绑定尚未确认。 | 当前入退场、按钮和清除时长是独立的可调主题参数。 |
 | 通知玻璃 | `0x10011a4f8` 取得 `_Glass.notificationCenter`，`0x10011a504` 以 `isObscured` 调用 `forceSubdued`。`0x10005f994` 是强制 subdued 的另一处调用。DesignLibrary 以 `0x40` 标记通知中心变体。 | 通知专用 shader 为堆叠后的玻璃单独插值饱和度和描边强度，形状继续使用 20 点连续圆角。私有合成器最终滤镜的系数仍待解析。 |
 
 本轮静态输出位于 `artifacts/macos-static/26B131/executables/`，文件名以 `NotificationCenter-sidebar-` 开头。空通知时移除通知标题、清除按钮和通知占位的行为按本次需求实现。
@@ -749,3 +756,115 @@ Windows 实机以公开系统接口核对了两条读取路径。连接配置接
 - `0x100070010` 的 150 毫秒动画在组标题动作检测到确认绑定后运行，动画闭包将该绑定重置为 false。100 毫秒的 `0x1000dca7c`、`0x1000e68a4`、`0x1000e6a84`、`0x10021c71c` 分属添加页、引导横幅和小组件预览。SwiftUICore 的 `0x19111e8fc` 证实 `easeInOut` 控制点为 (0.42, 0) 和 (0.58, 1)。这些绑定仍不足以确定侧栏或普通删除按钮的实际持续时间，现有可调主题参数继续用于 Windows 动画。
 - SwiftUICore `_Glass.notificationCenter` 构造 `0x8000000000000050`，`forceSubdued` 在两组选项位掩码之间转移 `0x20`。DesignLibrary 的通知中心配置入口 `0x195e5b50c` 使用 `0x40`，并存在独立的 `NotificationCenterRecipe`，描述符位于 `0x195fc0d0c`，协议见证表位于 `0x1eec7a608`。还需解析它的渲染配方如何展开为亮暗模式、遮挡状态的滤镜和着色参数。Windows 现有光学配方仍为近似实现。
 - 上述复核只读取本地归档的 Mach-O 和 dyld cache 原始字节。指令片段、常量及哈希见 `artifacts/macos-static/26B131/executables/NotificationCenter-sidebar-state-trace.txt`。
+
+## Dock、台前调度与关于本机补采（2026-12-02）
+
+- 在 macOS 27.2.1（26B131）用只读 CLI 核对原生二进制。Dock 的 `_handleResizeDockEvent:type:` 是拖动分隔线调整大小的入口。Windows 按 Dock 朝向计算拖动方向，用现有大小设置即时重排磁贴与玻璃台面。
+- WindowManager 的 `WindowSetModel` 提供 `createUserWindowSet`、`addWindowToUserWindowSet` 和 `removeWindowFromUserWindowSet`。侧栏存在 `PileAppIconLayout`、`PileWindowLayout`，以及 AutoHide 和 StripPeek 过渡。Windows 按最近激活时间生成窗口组，用 DWM 缩略图呈现堆叠，通过侧栏拖动或菜单编组，并在边缘唤出侧栏。隐藏与恢复使用 Windows 窗口状态。原生组件的过渡时钟与材质参数尚未取得。
+- 系统信息二进制中的 `SPAboutViewController` 提供 `showAboutThisMac`、`showSystemReport:` 和 `speakSerialNumber:`。Windows 的“关于本机”保留设备信息布局，窗口背景和按钮的 AppKit 参数见下方复核，可点击复制序列号，并通过 Windows 设置及系统信息打开对应入口。
+
+### 侧栏默认值、Dock 调整大小和关于本机视图约束
+
+- 通过隔离的 CLI 进程读取 WindowManager 框架的偏好结构。侧栏边距为 16 点，堆叠间距为 30 点，圆角半径为 8 点，布局使用 4 至 6 行，每组预览最多 3 个窗口。覆盖自动隐藏默认开启。相关调用在 `0x1002dfc00` 和 `0x1002dfc14` 依次读取覆盖策略及阈值 30，`0x1002e0944` 读取 150 ms 延迟，`0x1002ed844` 读取隐藏状态露出的宽度 0。Windows 侧栏滚入和滚出时同步移动玻璃、预览、图标和命中区，覆盖按当前窗口组跨入侧栏的宽度计算。原版手势退出的 4 秒计时、75 度透视和前景混合参数仍需单独接入。
+- Dock 在 `0x100083374` 至 `0x100083390` 将分隔线拖动限制在 16 至 128 点并向下取整。在 `0x1000833a0` 检查修饰键掩码的第 19 位，按 Option 拖动时将尺寸向下取为 16 的倍数。Windows 使用相同尺寸范围并映射至 Alt。
+- `SPAboutViewController.loadView` 在 `0x10000f61c` 构建 192×192 点设备图，绘制闭包 `0x10000fd10` 读取 `NSImageNameComputer`。根栈宽为 280 点乘以 AppKit 本地化宽度因子，外层栈上下内边距为 30 点。Windows 使用同一归档图标的 512×512 版本，保留其透明留白。在 `0x100007624` 启用背景拖动，`0x1000076a8` 每次显示时居中，`0x100010da8` 点击系统行后显示版本构建信息。Windows 已接入背景拖动、重新定位和本机系统版本显示。
+
+### Dock 图标、侧栏交互缩放和关于本机版本行
+
+- Finder、启动台和系统设置图标通过 `NSWorkspace.iconForFile:` 从 26B131 导出。CoreTypes 提供废纸篓空满两种图标。Dock 使用原始 512 像素资源和透明边距，从后台读取 Windows 回收站状态。图标资源的原始 SHA-256 记录在 `artifacts/dock-stage-about-20261202/native-dock-icons/manifest.json`。
+- WindowManager 在 `0x1002bc7f4` 和 `0x1002bc834` 读取悬停和按下缩放距离，分别计算 `(宽度 + 16) / 宽度` 和 `(宽度 - 16) / 宽度`。Windows 以当前动画帧为起点切换状态，同步更新 DWM 缩略图、图标、玻璃和命中区域，按下期间保留覆盖原磁贴的点击范围。悬停和按压共用原生缩放弹簧，参数见下方复核。
+- `SPAboutViewController` 在 `0x10000f800`、`0x10000f868`、`0x10000f8f4` 及 `0x10000f92c` 使用 2 点明细行间距、1 点法律信息行距、20 点区段间距和按钮后的 14 点间距。在 `0x10001117c` 将系统版本与构建号一起传给格式化函数。Windows 采用这些布局间距，点击系统行后保留系统名称并补充构建号。
+
+### 台前调度缩略图高度与窗口拆组
+
+- 在 26B131 的独立 CLI 进程调用 WindowManager 的偏好 getter。侧栏磁贴高度上限为 160 点，绝对下限为 20 点，首选下限为 96 点。原生窗口侧栏在 0x1002c161c、0x1002c162c 和 0x1002c1640 分别读取三项。Windows 以 160 点限制磁贴高度，在可用高度不足时收窄行间距以尽量保留 20 点磁贴，并按可用高度缩小预览内边距。首选下限的具体分支、侧栏整体宽高和显示器布局仍待核对。
+- Windows 将从同应用默认分组或手动分组拖回侧栏的窗口保留为单窗口组，使其不会立即与原组重新合并。在拆出当前活动窗口时选择剩余的可见窗口，并沿用窗口模型记录的最小化状态。
+
+### 台前调度行数与预览缩放
+
+- Swift 字段描述符 0x10055c558 对应 StageManagerRowCountComponent.InputModel，包含显示器区域、侧栏可用区域、最小和最大行数、磁贴高度和行距。0x1002c5f18–0x1002c5f94 从可用高度扣一个行距，以「最大磁贴高加行距」为除数取整，然后将行数限制在 4 至 6。行高由该可用高度除以行数再扣行距，0x1002c5fac 用行高除以显示器高度得到比例。0x1002da838 取 96 点作为原生行高下限。Windows 对空间不足的工作区缩小磁贴与行距，使行仍留在窗口内。
+- 底部 Dock 在 0x100297054 将侧栏可用高度减 120 点。Windows 用工作区坐标计算该高度。横向 Dock 对侧栏位置的影响仍待核对。
+- 窗口预览输入模型 0x10055c3d8 包含 preferredScaleFactor 和 preferredMinimumItemHeight。0x1002c2360–0x1002c2390 按窗口高度乘比例、应用 96 至 160 点限值，再按宽度收缩。Windows 将同一布局用于预览边缘与实时 DWM 分片，仍按现有侧栏窗口的宽度限制预览。
+- Swift 名义类型描述符 0x10052783c 将 0x1002fc270 所在路径归入 StageManagerStripStageStandardTransitionInternalModifier。0x1001343d8 读取 0.38 秒弹簧响应，0x100134778 传入阻尼比 1，0x100073a30–0x100073a54 以 2π 除以响应构造弹簧。0x1002fc2b0–0x1002fc2c8 取弹簧收敛时长的 0.2 倍用于该次切换的命中阻挡时序。自动隐藏属于描述符 0x10052168c 的另一路径，这组窗口切换的命中阻挡时序与侧栏显隐独立。
+
+### 台前调度的显示器透视距离
+
+- StageManagerPilePerspectiveDistanceComponent.InputModel 在 0x1005269ec 描述 screenResolution 和可选的 overridePerspectiveDistance。0x1002da8cc–0x1002da8e8 仅在覆盖开关有效时读取 −1750 的偏好值。默认计算在 0x1002c1da0 取显示器宽高乘积，并在 0x1002c1eb8–0x1002c1ecc 插值。
+- 0x1005b2a28 的表包含 1440×900 对应 −1475、1592×982 对应 −1550、1728×1117 对应 −1750、2560×1440 对应 −3000。0x1002c1e80 和 0x1002c1e60 分别处理两端的截断。Windows 使用当前侧栏显示器的逻辑尺寸计算同一数值，并将该值用于窗口轮廓和实时 DWM 分片的投影。Windows 继续通过矩形分片近似原生投影。
+- StageManagerPileClickCycleSessionComponent 的输入包含当前窗口集 ID、容器分组和进程窗口列表，输出为下一窗口集 ID。0x1002b3c14 读取 1.25 秒会话超时。会话触发的点击类别与窗口集过滤顺序仍待核对。
+- Swift 描述符 0x1005275b4 将侧栏对齐值 0、1 对应到 left、right。0x1002da6e8–0x1002da714 读取显示器的 Dock 朝向。朝向 1 为左侧 Dock（0x100297070 将可用区域的左边界右移 120 点），该分支将侧栏对齐值设为 1。右侧 Dock 设为 0。底部或无 Dock 时沿用输入的对齐值。0x1002db32c–0x1002db338 写入最大侧栏范围的输入，0x1002dc724–0x1002dc730 写入实际侧栏布局的输入。Windows 已接入该分支，侧栏从对应边缘唤出，并同步翻转窗口堆叠方向、投影、图标位置和双向拖放判定。底部或禁用 Dock 时使用左侧默认值。
+
+### 台前调度的选中窗口展开
+
+- 用 26B131 真机的 QuartzCore 从质量 1、响应 0.38 秒、阻尼比 1 计算 CASpringAnimation，并读取 settlingDuration 为 0.6 秒。Windows 按临界阻尼的解析曲线在 600 毫秒内将实时 DWM 预览从侧栏展开到窗口最近的正常边界，到达后交给真实窗口。
+- 该路径适用于台前调度自己最小化的窗口。更晚的窗口激活或退出台前调度会取消等待中的展开。原生退场窗口的并行动画和切换中的命中阻挡仍待接入。
+- Windows 的展开动画直接接收侧栏已提交的 DWM 分片。首帧沿用各分片的可见区域和源裁切，随后随弹簧插值到完整窗口的平行分片。侧栏边界暂时裁掉的分片从边缘展开，原生连续投影仍由矩形分片近似。
+- 真实窗口恢复后，Windows 的台前调度移动预览等到窗口可见、DWM 未标记为 cloaked 且屏幕内边界连续两次一致后才撤掉。成功切换到其他窗口时会撤销旧窗口尚未结束的交接。此检查使用 Windows 的呈现状态和边界，未直接采样系统恢复动画。
+- 选中窗口组完成展开后，Windows 会预先计算旧组在侧栏的新行和堆叠位置，对旧组中具有可见侧栏落点的窗口播放 600 毫秒的弹簧收缩。收缩沿用侧栏的 DWM 分片投影和圆角裁切，由窗口模型统一记录最小化归属。固定缩略图在移动预览结束前保持隐藏，结束后在下一次 16 毫秒检查时接管。再次激活或恢复该窗口会立即撤掉旧收缩预览。两组动画目前在真实窗口交接处衔接，尚未按原版同时起步。
+
+### 台前调度侧栏与「关于本机」窗口复核（2026-12-04）
+
+- WindowManager 在 `0x1002c5f30` 使用 `frinta` 计算 4 至 6 行的侧栏容量。其偏好结构启用每个投影窗口的阴影及源置顶混合。Windows 在投影预览轮廓上画阴影，使用 DWM 缩略图接续已验证的透视和窗口切换。阴影和混合仍由 Windows 合成器近似。
+- System Information 的 `SPApp.showSystemInfoWindow:` 在 `0x100007608` 用 `windowWithContentViewController:` 创建窗口。随后设置 `0x8003` 样式、透明标题栏、背景拖动、显示和居中。该构造及 `SPAboutViewController.loadView` 未设置自定义玻璃材质或窗口动画，窗口使用 AppKit 的默认表现。在真机独立进程构造同样窗口并读取属性，得到 `isOpaque=true`、`hasShadow=true`、`animationBehavior=0`，Aqua 和 Dark Aqua 的默认背景分别为 sRGB `#ffffff`、`#1e1e1e`。
+- 真机工作区为 1710×1012 点，上边缘为 39 点。小窗稳态为 (715,167) 280×503 点，窗口层级 0、不透明度 1。WindowServer 在可见后的约 196 ms 内报告 276×495、276×497、278×499、278×501、280×503、280×505、280×503。Windows 使用这些尺寸采样实现开窗，并用工作区 3/8 高度按中心定位。该定位来自本次实测，其他参考显示器的 AppKit 定位还待核对。采样仅使用几何和辅助功能元数据。
+- 按 `showSystemInfoWindow:` 的样式调用在真机建立隔离 AppKit 小窗。从 `standardWindowButton:` 读取三个按钮的本地框，关闭、最小化、缩放分别是 `(9,9,14,14)`、`(32,9,14,14)`、`(55,9,14,14)` 点。标题栏高 32 点，后两项禁用。背景子视图是 `NSVisualEffectView` 的 `contentBackground`（18），在窗口内部混合（1），外层窗口报告不透明。Windows 使用上述控制几何、单独的关闭命中框、失焦颜色和不透明内容底色。AppKit 控件及窗口边缘的实际颜色与 Windows 最终合成仍未逐像素核对。
+
+预览的系统圆角写入经过 `0x1002bc8ac`，该路径后续读取阴影密度乘数（`0x1002bc904`）。窗口从侧栏到台前的标准过渡在 `0x1002fc270–0x1002fc2b4` 用默认播放速度乘以弹簧稳定时长。该弹簧来自 `0x1001343cc`，响应 0.38 秒、阻尼比 1，稳定时长由 QuartzCore 计算。Windows 预览用已有 QuartzCore 连续圆角等值线计算阴影轮廓和 DWM 切片裁切高度，圆角分别占用窄切片。窗口交接过程中由过渡层绘制出入窗口，侧栏暂停绘制同一窗口的底色和阴影。
+
+WindowManager 在 `0x1002ed824–0x1002ed84c` 用屏幕左边界减去侧栏布局框的右边界，再加上隐藏预留宽度。默认预留宽度为 0。交互进度分支在 `0x1002ed7ec–0x1002ed7f8` 用剩余进度乘以边界距离。Windows 据此按磁贴的屏幕内侧边界计算进出距离，对右侧布局镜像处理，并计入当前悬停放大和未缩小的命中区。侧栏移动由磁贴边界决定，容器留白不计入行程。
+
+`0x1002e0944` 读取的 0.15 秒经由输入模型的 `prolongedMouseEdgeEnterDelayInterval` 传入 `MouseEdgeEnterDetectComponent`（`0x1001be5b4–0x1001be5cc`）。收到鼠标进入事件后，`0x10038abd8–0x10038abec` 创建停留计时器。鼠标移出时更新检测状态并注销尚未到期的计时器（`0x10038ac6c–0x10038ad54`）。4 秒的 `stripRevealAutoHideDelay` 由侧栏手势结束路径 `0x1001c0878–0x1001c08c0` 启动，与鼠标停靠屏幕边缘的路径分开。
+
+Windows 的鼠标唤出等待 150 毫秒，并在鼠标移出侧栏的边缘区域后开始收起。拖动或打开侧栏菜单时保持可见。WindowManager 在 `0x10038aff0–0x10038b03c` 检查相邻显示器边界。`0x10038b128–0x10038b13c` 和 `0x10038b194–0x10038b1b0` 在外侧边缘使用 1 点命中区，接缝使用 7 点，其中目标屏内 5 点、相邻屏内 2 点。Windows 按指针所在高度判断两个屏幕是否相接，再用这两种宽度唤出。指针仍由 Windows 定时采样。
+
+侧栏滑动的横向位移在 `0x1002ee48c–0x1002ee490` 加入目标位置。`0x1002ee520–0x1002ee544` 保留预览的动画模式并写入新位置。`0x1000eafd4–0x1000eb024` 将位置交给预览的视觉属性，`0x1000eb7c0–0x1000eb874` 为位置字段传入响应 0.38 秒、阻尼比 1 的默认弹簧。缩略图普通布局将位置及尺寸模式设为 1（`0x1002bc694–0x1002bc6c8`），位置动画在 `0x1000e949c–0x1000e94b4` 使用默认弹簧。真机的独立 QuartzCore 数值探针在 60、120、240、300 毫秒返回进度 0.261328、0.589691、0.906074、0.958217，稳定时长 600 毫秒。Windows 用这组参数驱动侧栏位移，换向时沿用当前速度，在 600 毫秒收敛点固定到目标位置。数值由隔离进程验证，未采集原生侧栏运行帧。
+
+悬停和按压在 `0x1002bc820–0x1002bc86c` 把缩放动画模式 1 写入缩略图视觉属性。`0x1000eba1c–0x1000eba64` 为同一缩放字段提供默认弹簧，`0x1000e925c–0x1000e9270` 在模式等于 1 时使用该默认值。弹簧响应为 0.38 秒，阻尼比为 1。真机 QuartzCore 以质量 1、刚度 (2π/0.38)²、阻尼 2×(2π/0.38) 返回 0.600 秒稳定时长。Windows 以此更新悬停、按压和移出状态的缩放，同时将中途换向时的当前位置与速度作为下一段动画的初始值。
+
+隔离进程从同一真机的 WindowManager 框架读到侧栏窗口阴影密度乘数为 1。窗口阴影开启，缩略时仅内沿半径启用缩放。Windows 分片预览的阴影仍使用描边近似。壁纸手势经过 `0x1002ca5f8`，速度的绝对值超过 5 时将 0.38 秒响应乘以 0.6，得到 0.228 秒，阻尼比保持为 1。该分支与鼠标靠屏幕边缘时的显隐动画独立。
+
+「关于本机」复采的最早可见窗口为 274×493，在约 207 ms 内稳定为 280×503，期间最高为 280×505。点击关闭后，WindowServer 在 24 ms 内移除窗口，期间没有采到尺寸或透明度变化。控制器的 `cancelOperation:` 调用 `performClose:`。Windows 关闭时同步撤掉旁侧 DWM 阴影，窗口与阴影在拖动及开场缩放时同步。Windows 阴影由 DWM 生成，其模糊范围与密度基于 Windows 系统阴影。
+
+## 2026-12-02 菜单玻璃、面板高光与 Dock 展开状态
+
+使用 lanuse CLI 在 macOS 27.2.1（arm64，26B131）上读 Mach-O 和 AppKit/Core Animation 元数据。现场使用辅助功能树和 WindowServer 的窗口位置、尺寸、图层编号及可见状态。未采集屏幕图像或视频。
+
+| 部位 | 原生证据 | Windows 对应 |
+| --- | --- | --- |
+| AppKit 弹出菜单 | 活跃的辅助窗口为 _NSGlassEffectWindow，使用 regular 的 menu 子变体，连续圆角 12 点，背景纹理倍率 0.5，模糊半径 5 点，填充模糊半径 8 点。浅色和深色都有 1 点独立白色 key/fill 层。现有材质 24/5 的 30 点高斯滤镜属于兼容背景。 | 在共享菜单渲染器中使用活跃玻璃配方。通过短边计算两路折射、分段模糊、边缘扩散、颜色与边缘高光。桌面采样扩展至弹窗轮廓外，字和选中行独立绘制。 |
+| 访达菜单 | 文件菜单可访问框为 244 × 629 点，左边比菜单栏按钮提前 5 点，顶部距离栏下边 1 点。辅助玻璃窗四边各扩 75 点。AppKit 弹出菜单行高 24 点、分隔行 11 点、上下留白 5 点。菜单字体为 13 点 Apple 系统字体，有图标列时文字从第 28 点开始。 | 应用相同行高、分隔行、字体大小和锚点。用项目字体与正常字距绘字。两平台字形、抗锯齿及阴影裁切仍有差异。 |
+| 控制中心 | 0x1000d9ffc、0x1000da028 传入 response 0.5、damping 1、blendDuration 0。0x1001da2f8 有 510 ms 贝塞尔参数 (0.2, 0.23, 0.2, 0.95)。从菜单项关闭面板后，331 ms 时其可见 WindowServer 记录消失。 | 子页保留 0.5 秒临界阻尼响应。窗口淡入借用 510 ms 曲线，淡出使用 330 ms 的 ease-in-out。这是 Windows 窗口透明度的映射，真机的逐帧图层曲线未测得。 |
+| 控制中心、通知卡片与聚焦 | 相关配方可分辨玻璃背景的 DarkSpecular 和独立 SDF 高光。变体 9、通知 medium 和离屏常规玻璃的独立白色层在采样状态下 alpha 为 0。活跃 AppKit 菜单的独立层 alpha 为 1。 | 将 DarkSpecular 合成放回覆盖率之外的边缘，并在现有透镜上复用 AppKit 的双向 SDF 高光几何。按界面降低白色强度，堆叠后排通知进一步减弱。Windows 加入的白光强度属于外观调整。 |
+| Dock 文件夹图标 | 0x10001a538 按显示倍率加载 s-pile 系列图像，0x10001a554 调用 _setTileImage:。0x100020f78 清除展开标志，0x1000210f8 恢复堆栈预览。资源按底部、左侧、右侧和亮暗外观分流。 | 网格和扇状预览显示后使用对应的六套原始图像，收起恢复原预览。Finder、启动台、设置原始 PNG 直接裁切到 432 × 432。Dock 标签随文本宽度扩展，超过可用宽度后换行显示全文。 |
+
+AppKit 菜单短边 34、58、82、106、130、154、178、202、250 点均作了核对。较小菜单没有面内模糊比例，比例从 64 点开始变化并在 160 点封顶于 0.8。深色亮度上限随该比例由 0.6 降到 0.45。Windows 复用了项目已有的 13 点多级背景滤波。边缘扩散、DWM 背景取样、色彩管理和最终合成属于平台映射，当前没有逐像素一致的验证结论。
+
+## 2026-12-03 右键菜单与台前调度复查
+
+- 真机为 macOS 27.2.1（26B131）。AppKit 以 NSFont.menuFont 和 NSMenu.size 返回系统菜单字体 13 点、24 点行高、上下各 5 点、分隔行 11 点。对三种文本宽度测量，默认菜单宽度为文字宽度加 32 点，勾选列另加 14 点，子菜单列另加 31 点。键盘打开父子菜单时，WindowServer 的两个玻璃辅助窗分别为 337×232@(145,552) 和 313×208@(327,576)，各自比内容框四边多 75 点。内容框水平重叠 5 点，子菜单首行对齐父项。Windows 用同一布局样式服务所有共享菜单，阴影沿用 AppKit 玻璃配方。
+- 真机 WindowManager 二进制 SHA-256 为 35f57fc7fb20241747fba5271aec0bccc2fd3ea981a418ce3596d63cec40418b。符号包含独立的 Space、Strip、Pile、UserWindowSetRegistry、MiniaturizedWindows、DesktopMode 和窗口拖动组件，分别处理各空间的侧栏、显式窗口组、最小化和显示桌面。Windows 据此按显示器分组，保留之前核对的 1.25 秒循环会话，支持连续点按同一应用切换窗口，以及壁纸显示桌面后返回当前组。
+- 真机 CLI 读取了组件和偏好元数据，并使用临时 AppKit 菜单读取窗口几何。此次采集未使用截图或录屏。
+
+### 台前调度的空间与壁纸切换
+
+- 复查 26B131 真机的 WindowManager 导出。布局状态按 Space ID 保存启用状态和侧栏。侧栏保存方向、边框、最大显示行数和缩略图组，组保存自己的几何和应用图标框。WindowManager 主程序还包含壁纸切换、台前窗口拖动、侧栏拖动和跨显示器拖动状态。静态导出和连接时的显示器清单见 `artifacts/finder-spaces-20261203/native-stage-spaces.txt`。
+- Windows 侧栏的壁纸切换和窗口切换复用布局及缩略图过渡。各显示器的状态独立维护。移动到另一显示器后已经被目标侧栏接收的窗口会在目标显示器恢复。真机当前接有一块显示器，跨显示器交互仍缺双屏实测。
+
+## 2026-12-03 菜单字体与工作区补测
+
+- AppKit 的 13 点菜单字体中，拉丁文字使用 .SFNS-Regular，光学尺寸为 17。简体中文回退到 .PingFangUITextSC-Regular，字重为 400。CoreText 给出的 “Open With” 宽 64.111 点，“显示简介”宽 51.595 点。Windows 菜单使用上述两个字体实例，中文资产覆盖 GB2312 和项目常用字形。较少见的字符继续由宿主字体回退。
+- Windows 在虚拟桌面和显示器两级分别保存台前调度状态。当前桌面识别使用 Explorer 的只读桌面标识，窗口归属通过 IVirtualDesktopManager 核对。切换时结束旧桌面的窗口过渡，并恢复返回桌面之前的窗口组和壁纸显示状态。
+- Windows 11 实际切换到新建的虚拟桌面再返回，验证了桌面变更识别；独立窗口模型回归覆盖各虚拟桌面的分组和位置恢复。
+- Release 集中回归在 100% 缩放下通过 76 项，在 125% 缩放下通过 24 项。物理多屏联动和逐像素材质一致性尚未验证。
+
+## 2026-12-03 玻璃高光与 Dock 背景刷新
+
+- 对照 26B131 QuartzCore AIR 的 `sdf_key_fill_highlight` 和 `sdf_diffuse_kf_highlight`。两束光各自按轮廓距离、像素覆盖率、法线投影和强度求权重，随后叠加预乘色。Windows 将 Dock 与 AppKit 菜单接入同一 SDF 求值函数。轮廓宽度按原生像素空间计算，继续使用各自配方的扩散角和无障碍透明度。
+- 控制中心 variant 9 和通知 medium 的离屏参数中，独立白色层为透明。Windows 移除了这些表面额外叠加的白边，并保留底材的 DarkSpecular。聚焦采用自身的 DarkSpecular，桌面小组件及通用玻璃的高光改用中性色。通用玻璃的颜色与材质取值仍有平台近似。
+- Dock 以台面范围加滤镜边距采集下层窗口。新帧通知继续参与刷新，显示器节奏的采样补足静置时的更新。用下层窗口变色测试验证 Dock 缓存随内容变化，无需移动鼠标。此次核对使用已有静态产物与数值测试，未使用 CLI 截图或录屏。
+
+### 控制中心、通知、聚焦和菜单的边缘合成复核
+
+- `native-active-highlight-effects.json`、`swiftui-notification-medium-56.json` 和 `native-spotlight-shape-set-foreground.jsonl` 分别记录了控制中心、通知和聚焦的可见 DarkSpecular 参数。三者的 colorBias 分别为 −0.3、−0.25 和 −0.1875。独立白色层的透明度无法代表完整的边缘效果，玻璃背景还同时受位移采样、亮度曲线和抗锯齿覆盖率影响。
+- `glass_background_sdf_all_lpf` 的 SSA 434–494 先对内侧折射应用两点模糊填充，SSA 500–557 再混合外侧折射。Windows 按此顺序处理菜单、聚焦和通知卡片，填充采样按 LOD 与四分之一纹素偏移。菜单的边缘扩散将位移和透明度分开求值，并保留独立的白色 key/fill。原有菜单深度到扩散参数的拟合仍是近似。
+- 通知 medium 的标准轮廓还包含位移 8 点、半径 5 点、宽 4 点、透明度 0.06 的蒙版环影。Windows 在轮廓覆盖率内合成环影，再应用 DarkSpecular。用户色调仅作用于玻璃面，暗侧镜面与独立白色层在其后合成。

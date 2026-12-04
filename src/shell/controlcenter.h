@@ -1,4 +1,5 @@
 #pragma once
+#include "ui/windowtransitions.h"
 #include "shellsurface.h"
 #include <QImage>
 #include <QPointer>
@@ -30,7 +31,7 @@ class ControlCenter final : public ShellSurface {
   protected:
     void paintOverlay(QPainter &) override;
     bool isOutsidePressExempt(const QPoint &) const override;
-    bool containsPopupPress(const QPoint &) const override;
+    QRegion popupInkFootprint() const override;
     bool hasPopupFocus() const override;
     void resizeEvent(QResizeEvent *) override;
     void hideEvent(QHideEvent *) override;
@@ -57,7 +58,6 @@ class ControlCenter final : public ShellSurface {
     };
     void buildTiles();
     void updateShapes();
-    void settleDisabledMotion();
     QRect anchoredGeometry();
     void updateAnchorFromBar();
     void updateDetailSource();
@@ -65,6 +65,7 @@ class ControlCenter final : public ShellSurface {
     void animateVisibility(bool show);
     void synchronizeDetailHeight();
     void finishSharedTransition();
+    bool detailTransitionRunning() const;
     void updateSliders();
     void paintTransitionTile(QPainter &, const Tile &);
     void paintTransitionSlider(QPainter &, QSlider *, const QRectF &, bool compact);
@@ -95,7 +96,8 @@ class ControlCenter final : public ShellSurface {
     QHash<QString, int> m_tileObjects;
     QString m_detail, m_brightnessDragTarget, m_anchorItem;
     QRectF m_source, m_destination, m_current, m_editorRect;
-    QVariantAnimation m_animation, m_heightAnimation, m_visibilityAnimation, m_gridAnimation, m_editAnimation;
+    WindowTransitions::OpacityFade m_visibilityAnimation;
+    QVariantAnimation m_animation, m_heightAnimation, m_gridAnimation, m_editAnimation;
     qreal m_editProgress = 0;
     QHash<QString, QRectF> m_gridSources, m_gridTargets, m_gridInitialVelocities, m_gridVelocities;
     QSlider *m_volume;
@@ -103,6 +105,10 @@ class ControlCenter final : public ShellSurface {
     bool m_building = false, m_dismissing = false, m_otherWifiExpanded = false, m_editing = false;
     bool m_editDragging = false, m_editResizing = false;
     QString m_editItem;
+    QVector<Hit> m_rootTransitionHits;
+    Hit m_transitionPressHit;
+    bool m_transitionPress = false;
+    std::function<void()> m_pendingTransitionAction;
     QPointF m_editPress;
     QPoint m_dropCell{-1, -1};
     QSize m_resizeSpan;

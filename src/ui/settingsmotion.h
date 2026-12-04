@@ -2,7 +2,6 @@
 
 #include "settingsappearance.h"
 #include "shell/shellappearance.h"
-#include "shell/shellpreferences.h"
 
 #include <QAbstractScrollArea>
 #include <QApplication>
@@ -22,8 +21,7 @@
 // geometry that Qt lays out, so native controls keep their own metrics, focus
 // chain and accessibility.
 //
-// `motionSpeed` in the theme scales every duration; 0 turns animation off and is
-// the only value that makes the window behave like the pre-animation build.
+// The theme's positive `motionSpeed` multiplier scales every duration.
 namespace SettingsAppearance {
 namespace Motion {
 // Milliseconds at speed 1.
@@ -37,18 +35,11 @@ inline qreal scrollPerPixel() { return ShellAppearance::number("motion.settingsS
 
 }
 
-inline qreal motionSpeed(const QWidget* window)
-{
-    if (!ShellPreferences::instance()->motion()) return 0;
-    const qreal value = values(window).value(QStringLiteral("motionSpeed"), 1).toDouble();
-    return std::isfinite(value) ? qBound(qreal(0), value, qreal(4)) : 1;
-}
-
-// One duration knob for the whole window. Zero disables animation outright.
 inline int motion(const QWidget* window, int milliseconds)
 {
-    const qreal speed = motionSpeed(window);
-    return speed <= 0 ? 0 : qMax(1, qRound(milliseconds * speed));
+    const qreal value = values(window).value(QStringLiteral("motionSpeed"), 1).toDouble();
+    const qreal speed = std::isfinite(value) && value > 0 ? qMin(value, qreal(4)) : 1;
+    return qMax(1, qRound(milliseconds * speed));
 }
 
 // A single eased scalar driving repaints of one widget. Tweens read their value

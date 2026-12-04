@@ -41,7 +41,6 @@ private:
     QSlider* m_scaleSlider = nullptr;
     ScaleSelector* m_scaleSelector = nullptr;
     QComboBox* m_qualityBox = nullptr;
-    QCheckBox* m_liveBackdrop = nullptr;
     QEventLoop* m_loop = nullptr;
     bool m_completed = false;
 };

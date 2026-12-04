@@ -8,9 +8,11 @@
 #include "menubarwindow.h"
 #include "notificationpanel.h"
 #include "notificationstore.h"
+#include "rendering/nativewindows.h"
 #include "scrollpolicy.h"
 #include "searchpanel.h"
 #include "shellpreferences.h"
+#include "shellicons.h"
 #include "shellappearance.h"
 #include "systemcontrols.h"
 #include "ui/settingsdialog.h"
@@ -22,7 +24,11 @@
 #include <QDesktopServices>
 #include <QMouseEvent>
 #include <QKeyEvent>
+#include <QKeySequence>
 #include <QPainter>
+#include <QPainterPath>
+#include <QTextLayout>
+#include <QVariantAnimation>
 #include <QPalette>
 #include <QProcess>
 #include <QScreen>
@@ -34,11 +40,13 @@
 #include <QStorageInfo>
 #include <QFontMetricsF>
 #include <QCursor>
+#include <QClipboard>
 #include <QtMath>
 #include <QStyleHints>
 #include <QStyleOptionSlider>
 #include <QSysInfo>
 #include <QTimer>
+#include <QToolTip>
 #include <QWindow>
 #include <QUrl>
 #include <QVariant>
@@ -50,50 +58,271 @@
 namespace {
 class NotificationBanner final : public ShellSurface {
   public:
-    NotificationBanner(NotificationStore *store, QString title, QString body,
+    NotificationBanner(NotificationStore *store, DesktopNotification notice, const ApplicationCatalog *catalog,
                        std::function<void()> open)
-        : ShellSurface("desktopNotificationBanner"), m_store(store), m_title(std::move(title)),
-          m_body(std::move(body)), m_open(std::move(open)) {
-        connect(store, &NotificationStore::previewVisibilityChanged, this,
-                [this] { update(); });
-        setAccessibleName(QStringLiteral("macdowsOS Desktop 通知"));
-        QTimer::singleShot(5500, this, [this] {
-            hide();
-            deleteLater();
+        : ShellSurface("desktopNotificationBanner"), m_store(store), m_notice(std::move(notice)),
+          m_open(std::move(open)), m_icon(ShellIcons::notificationIcon(m_notice, catalog)) {
+        setAccessibleName(m_notice.app);
+        setProperty("systemNotification", m_notice.system);
+        setProperty("windowTransitionsExcluded", true);
+        enableShapeInput();
+        setNotificationCompositionEnabled(true);
+        setGlassObjectContinuousCorners(0, true);
+        setNotificationObjectMaterial(0, 0.f, true, false);
+        m_close = addGlassObject({}, {});
+        setNotificationObjectMaterial(m_close, 1.f, true, true);
+        setGlassObjectVisible(m_close, false);
+        connect(store, &NotificationStore::previewVisibilityChanged, this, [this] {
+            if (!isVisible())
+                return;
+            const bool wasExpanded = m_expanded;
+            layoutBanner();
+            if (wasExpanded && !m_expanded)
+                scheduleDismissal();
         });
+        m_expiry.setSingleShot(true);
+        // NotificationCenter 26B131 passes five seconds to its banner dismissal scheduler.
+        m_expiry.setInterval(5000);
+        connect(&m_expiry, &QTimer::timeout, this, &NotificationBanner::dismiss);
+        connect(&m_slide, &QVariantAnimation::valueChanged, this, [this](const QVariant &value) {
+            m_offset = value.toReal();
+            updateCard();
+        });
+        connect(&m_slide, &QVariantAnimation::finished, this, [this] {
+            if (m_closing)
+                deleteLater();
+            else
+                scheduleDismissal();
+        });
+    }
+
+    void showAt(const QRect &area, int top) {
+        m_workArea = area;
+        m_top = top;
+        layoutBanner();
+        slideTo(0);
+    }
+
+    void synchronizeMaterial() override {
+        ShellSurface::synchronizeMaterial();
+        setMaterialStyle(LiquidGlassStyle::Style::LiquidGlass);
+        setLiquidGlassTransparency(LiquidGlassStyle::kDefaultTransparency);
+        setMaterialParameters({});
     }
 
   protected:
+    void dismiss() override {
+        if (m_closing)
+            return;
+        m_closing = true;
+        m_expiry.stop();
+        slideTo(qreal(width()));
+    }
+
+    void enterEvent(QEnterEvent *event) override {
+        ShellSurface::enterEvent(event);
+        m_expiry.stop();
+        updateCard();
+    }
+
+    void leaveEvent(QEvent *event) override {
+        ShellSurface::leaveEvent(event);
+        scheduleDismissal();
+        updateCard();
+    }
+
     void paintOverlay(QPainter &painter) override {
-        m_hits.clear();
-        const bool privateMode = !m_store->showsPreviews();
-        painter.drawImage(QRectF(18, 20, 32, 32), QImage(":/desktop/finder.png"));
-        label(painter, QRectF(63, 15, width() - 103, 21), "macdowsOS Desktop", 12, true);
-        label(painter, QRectF(63, 39, width() - 81, 22),
-              privateMode ? QStringLiteral("新通知") : m_title, 14, true);
-        label(painter, QRectF(20, 70, width() - 40, 41),
-              privateMode ? QStringLiteral("内容已隐藏") : m_body, 12, false, mutedInk(),
-              Qt::TextWordWrap);
-        const QRectF content(4, 4, width() - 8, height() - 8);
-        addHit(content, "openNotification", QStringLiteral("打开通知中心"), [this] {
-            auto open = m_open;
-            hide();
-            deleteLater();
-            if (open)
-                open();
-        });
-        glyph(painter, QRectF(width() - 31, 12, 18, 18), "close", mutedInk());
-        addHit(QRectF(width() - 39, 5, 33, 33), "closeNotification", QStringLiteral("关闭通知"),
-               [this] {
-                   hide();
-                   deleteLater();
-               });
+        painter.save();
+        painter.translate(m_card.topLeft());
+        painter.setClipRect(QRectF(QPointF(), m_card.size()), Qt::IntersectClip);
+        const qreal textWidth = qMax(0., m_card.width() - 73);
+        painter.drawImage(QRectF(13, (m_card.height() - 32) / 2, 32, 32), m_icon);
+        QFont title = font();
+        title.setPixelSize(13);
+        title.setWeight(QFont::DemiBold);
+        const QString heading = m_store->showsPreviews() && !m_notice.title.isEmpty() ? m_notice.title : m_notice.app;
+        const auto elapsed = m_notice.time.secsTo(QDateTime::currentDateTime()) / 60;
+        const QString time = m_notice.time.isValid() && elapsed > 0
+            ? QStringLiteral("%1 分钟前").arg(elapsed) : QStringLiteral("现在");
+        QFont timeFont = bodyFont();
+        timeFont.setPixelSize(11);
+        const qreal timeWidth = QFontMetricsF(timeFont).horizontalAdvance(time);
+        const qreal timeRight = 57 + textWidth - (hasDetails() ? 18 : 0);
+        const int titleWidth = qMax(0, qFloor(timeRight - 57 - timeWidth - 8));
+        label(painter, QRectF(57, 8, titleWidth, 19),
+            QFontMetrics(title).elidedText(heading, Qt::ElideRight, titleWidth), 13, true);
+        label(painter, QRectF(timeRight - timeWidth, 8, timeWidth, 19), time, 11, false, mutedInk(),
+              Qt::AlignRight | Qt::AlignVCenter);
+        painter.setPen(ink());
+        if (m_bodyLayout)
+            m_bodyLayout->draw(&painter, QPointF(57, 28));
+        painter.restore();
+        if (hasDetails()) {
+            const QPointF center = detailsRect().center();
+            const qreal direction = m_expanded ? -1 : 1;
+            painter.setPen(QPen(mutedInk(), 1.25, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+            painter.drawPolyline(QPolygonF{center + QPointF(-3, -direction),
+                                           center + QPointF(0, 2 * direction),
+                                           center + QPointF(3, -direction)});
+        }
+        if (m_showClose) {
+            const QPointF center = closeRect().center();
+            const qreal extent = ShellAppearance::number("notificationPanel.dismissGlyphSize");
+            const QRectF symbol(center - QPointF(extent / 2, extent / 2), QSizeF(extent, extent));
+            if (!drawReferenceIcon(painter, symbol, QStringLiteral("close"), ink()))
+                glyph(painter, symbol, QStringLiteral("close"), ink());
+        }
     }
 
   private:
+    void scheduleDismissal() {
+        if (!m_closing && !m_expanded && !underMouse() && m_slide.state() != QAbstractAnimation::Running)
+            m_expiry.start();
+    }
+
+    QFont bodyFont() const {
+        QFont body = font();
+        body.setPixelSize(13);
+        body.setWeight(QFont::Normal);
+        return body;
+    }
+
+    std::unique_ptr<QTextLayout> makeBodyLayout() {
+        const bool preview = m_store->showsPreviews();
+        const QString body = preview ? m_notice.body : QStringLiteral("通知内容已隐藏");
+        const QFont face = bodyFont();
+        const qreal available = qMax(1., m_cardWidth - 73.);
+        auto layout = std::make_unique<QTextLayout>(body, face);
+        QTextOption options;
+        options.setWrapMode(QTextOption::WrapAtWordBoundaryOrAnywhere);
+        layout->setTextOption(options);
+        const auto positionLines = [&](int limit) {
+            layout->beginLayout();
+            qreal y = 0;
+            int end = 0;
+            for (int i = 0; i < limit; ++i) {
+                QTextLine line = layout->createLine();
+                if (!line.isValid())
+                    break;
+                line.setLineWidth(available);
+                line.setPosition(QPointF(0, y));
+                end = line.textStart() + line.textLength();
+                y += line.height();
+            }
+            layout->endLayout();
+            return end;
+        };
+        const int compactEnd = positionLines(4);
+        m_hasMoreBody = preview && compactEnd < body.size();
+        const int availableHeight = m_workArea.bottom() + 1 - m_top - 49;
+        const int expandedLines = qBound(4, qFloor(availableHeight / QFontMetricsF(face).lineSpacing()), 20);
+        const int limit = m_expanded && m_hasMoreBody ? expandedLines : 4;
+        const int visibleEnd = limit > 4 ? positionLines(limit) : compactEnd;
+        if (visibleEnd < body.size() && layout->lineCount() > 0) {
+            const int lastLine = layout->lineAt(layout->lineCount() - 1).textStart();
+            layout->setText(body.left(lastLine) + QFontMetricsF(face).elidedText(
+                body.mid(lastLine).simplified(), Qt::ElideRight, available));
+            positionLines(limit);
+        }
+        return layout;
+    }
+
+    void layoutBanner() {
+        constexpr int gutter = 10;
+        const int margin = qRound(ShellAppearance::number("notificationPanel.margin"));
+        m_cardWidth = qMax(1, qMin(qRound(ShellAppearance::number("notificationPanel.preferredWidth")),
+                                   m_workArea.width() - margin - 2 * gutter));
+        if (!m_store->showsPreviews())
+            m_expanded = false;
+        m_bodyLayout = makeBodyLayout();
+        m_cardHeight = qMax(56, qCeil(39 + m_bodyLayout->boundingRect().height()));
+        const QRect bounds(m_workArea.right() + 1 - margin - m_cardWidth - gutter,
+                           m_top - gutter, m_cardWidth + 2 * gutter, m_cardHeight + 2 * gutter);
+        if (!isVisible())
+            m_offset = bounds.width();
+        present(bounds, false);
+        updateCard();
+    }
+
+    bool hasDetails() const { return m_hasMoreBody && m_store->showsPreviews(); }
+
+    QRectF detailsRect() const {
+        return QRectF(m_card.right() - 30, m_card.top() + 6, 22, 22);
+    }
+
+    QRectF closeRect() const {
+        const qreal inset = ShellAppearance::number("notificationPanel.dismissOffset");
+        const qreal size = ShellAppearance::number("notificationPanel.dismissSize");
+        return QRectF(m_card.topLeft() - QPointF(inset, inset), QSizeF(size, size));
+    }
+
+    void updateCard() {
+        constexpr int gutter = 10;
+        m_card = QRectF(gutter + m_offset, gutter, m_cardWidth, m_cardHeight);
+        setSurfaceRect(m_card, ShellAppearance::number("notificationPanel.noticeRadius"));
+        m_showClose = underMouse() && !m_closing;
+        const QRectF close = closeRect();
+        setGlassObjectGeometry(m_close, close.topLeft(), close.size());
+        setGlassObjectCornerRadius(m_close, float(close.height() / 2));
+        setGlassObjectVisible(m_close, m_showClose);
+        m_hits.clear();
+        if (!m_closing) {
+            addHit(m_card.intersected(rect()), "openNotification", QStringLiteral("打开通知"), [this] {
+                if (!m_notice.system) {
+                    dismiss();
+                    if (m_open)
+                        m_open();
+                    return;
+                }
+                const auto complete = [this](bool success) {
+                    if (!isVisible() || m_closing)
+                        return;
+                    if (success)
+                        dismiss();
+                    else
+                        QToolTip::showText(QCursor::pos(), QStringLiteral("此通知无法激活，可在 Windows 通知中心查看"), this);
+                };
+                if (!m_store->activate(m_notice, this, complete))
+                    complete(false);
+            });
+            if (hasDetails()) {
+                const QString name = m_expanded ? QStringLiteral("收起通知") : QStringLiteral("展开通知");
+                addHit(detailsRect().intersected(rect()), "notificationDetails", name, [this] {
+                    m_expanded = !m_expanded;
+                    m_expiry.stop();
+                    layoutBanner();
+                    scheduleDismissal();
+                });
+            }
+            if (m_showClose)
+                addHit(close.intersected(rect()), "closeNotification", QStringLiteral("关闭通知"),
+                       [this] { dismiss(); });
+        }
+        update();
+    }
+
+    void slideTo(qreal offset) {
+        m_slide.stop();
+        m_slide.setStartValue(m_offset);
+        m_slide.setEndValue(offset);
+        m_slide.setDuration(m_closing ? 180 : 360);
+        m_slide.setEasingCurve(m_closing ? QEasingCurve::InCubic : QEasingCurve::OutCubic);
+        m_slide.start();
+    }
+
     NotificationStore *m_store;
-    QString m_title, m_body;
+    DesktopNotification m_notice;
     std::function<void()> m_open;
+    QImage m_icon;
+    std::unique_ptr<QTextLayout> m_bodyLayout;
+    QRect m_workArea;
+    QRectF m_card;
+    QVariantAnimation m_slide;
+    QTimer m_expiry;
+    qreal m_offset = 0;
+    int m_close = -1, m_top = 0, m_cardWidth = 0, m_cardHeight = 0;
+    bool m_closing = false, m_showClose = false;
+    bool m_expanded = false, m_hasMoreBody = false;
 };
 
 qreal aboutMetric(const char *key) {
@@ -141,8 +370,25 @@ class ComputerPanel final : public ShellSurface {
         setWindowTitle(QStringLiteral("关于本机"));
         setAccessibleName(windowTitle());
         setDismissOnOutside(false);
-        setGlassRenderingEnabled(false);
+        setWindowFlag(Qt::WindowStaysOnTopHint, false);
+        setProperty("windowTransitionsExcluded", true);
         setDesktopCaptureEnabled(false);
+        setGlassObjectVisible(0, false);
+        enableShapeInput();
+
+        // Observed WindowServer bounds at 26B131, relative to the first visible frame.
+        m_opening.setDuration(207);
+        m_opening.setKeyValues({
+            {0., QSizeF(274, 493)}, {3. / 207, QSizeF(276, 495)},
+            {24. / 207, QSizeF(278, 497)}, {40. / 207, QSizeF(278, 499)},
+            {61. / 207, QSizeF(280, 501)}, {74. / 207, QSizeF(280, 503)},
+            {107. / 207, QSizeF(280, 505)}, {1., QSizeF(280, 503)},
+        });
+        connect(&m_opening, &QVariantAnimation::valueChanged, this, [this](const QVariant &value) {
+            const auto frame = openingFrame(value.toSizeF());
+            setFixedSize(frame.size());
+            move(frame.topLeft());
+        });
 
         QString cpu = QSysInfo::currentCpuArchitecture();
         QString ram, serial;
@@ -178,12 +424,84 @@ class ComputerPanel final : public ShellSurface {
         return QSize(qRound(aboutMetric("about.width")), qRound(aboutMetric("about.height")));
     }
 
-  protected:
-    void mousePressEvent(QMouseEvent *event) override {
-        if (event->button() == Qt::LeftButton && event->position().y() < m_titlebarHeight
-            && hitAt(event->position()) < 0 && windowHandle() && windowHandle()->startSystemMove()) {
-            event->accept();
+    void showAbout(const QRect &frame) {
+        m_opening.stop();
+        m_openFrame = frame;
+        bool animate = true;
+#ifdef Q_OS_WIN
+        BOOL systemAnimation = TRUE;
+        SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &systemAnimation, 0);
+        animate = systemAnimation != FALSE;
+#endif
+        if (isVisible() || !animate || frame.height() < referenceSize().height()) {
+            present(frame);
             return;
+        }
+        present(openingFrame(m_opening.startValue().toSizeF()));
+        m_opening.start();
+    }
+
+  protected:
+    void dismiss() override { close(); }
+
+    bool event(QEvent *event) override {
+        const bool handled = ShellSurface::event(event);
+        switch (event->type()) {
+        case QEvent::Show:
+        case QEvent::Move:
+        case QEvent::Resize:
+        case QEvent::WindowActivate:
+        case QEvent::DevicePixelRatioChange:
+            update();
+            if (isVisible() && windowHandle()) {
+                if (!m_shadow)
+                    m_shadow = NativeWindows::createWindowShadow(QStringLiteral("desktopComputerInfoShadow"));
+                if (m_shadow)
+                    NativeWindows::synchronizeWindowShadow(*m_shadow, *windowHandle());
+            }
+            break;
+        case QEvent::WindowDeactivate:
+            update();
+            break;
+        default:
+            break;
+        }
+        return handled;
+    }
+
+    void hideEvent(QHideEvent *event) override {
+        m_opening.stop();
+        if (m_shadow)
+            m_shadow->hide();
+        ShellSurface::hideEvent(event);
+    }
+
+    QRegion popupInkFootprint() const override {
+        QPainterPath mask;
+        const qreal radius = aboutMetric("about.radius") * panelScale();
+        mask.addRoundedRect(rect(), radius, radius);
+        return QRegion(mask.toFillPolygon().toPolygon());
+    }
+
+    void keyPressEvent(QKeyEvent *event) override {
+        if (event->matches(QKeySequence::Close)) {
+            event->accept();
+            close();
+            return;
+        }
+        ShellSurface::keyPressEvent(event);
+    }
+
+    void mousePressEvent(QMouseEvent *event) override {
+        if (event->button() == Qt::LeftButton && hitAt(event->position()) < 0 && windowHandle()) {
+            if (m_opening.state() == QAbstractAnimation::Running) {
+                m_opening.stop();
+                setFixedSize(m_openFrame.size());
+            }
+            if (windowHandle()->startSystemMove()) {
+                event->accept();
+                return;
+            }
         }
         ShellSurface::mousePressEvent(event);
     }
@@ -191,7 +509,7 @@ class ComputerPanel final : public ShellSurface {
     void paintOverlay(QPainter &p) override {
         m_hits.clear();
         const QSize design = referenceSize();
-        const qreal scale = qMin(width() / qreal(design.width()), height() / qreal(design.height()));
+        const qreal scale = panelScale();
         const QRectF frame(0, 0, design.width(), design.height());
         const qreal radius = aboutMetric("about.radius");
         const bool dark = darkModeEnabled();
@@ -199,27 +517,35 @@ class ComputerPanel final : public ShellSurface {
         const QColor text = color("about.ink");
         const QColor muted = color("about.secondary");
         const qreal titlebar = aboutMetric("about.titlebarHeight");
-        m_titlebarHeight = titlebar * scale;
         p.save();
         p.setRenderHint(QPainter::Antialiasing, true);
         p.setRenderHint(QPainter::SmoothPixmapTransform, true);
-        p.scale(scale, scale);
-        const QTransform inputTransform = QTransform::fromScale(scale, scale);
+        const qreal physicalStroke = 1. / devicePixelRatioF();
+        const qreal insetStroke = physicalStroke / 2;
+        // AppKit places its content-background effect inside the opaque window.
         p.setBrush(color("about.background"));
-        p.setPen(QPen(color("about.border"), 1. / (scale * devicePixelRatioF())));
-        const qreal stroke = p.pen().widthF() / 2;
-        p.drawRoundedRect(frame.adjusted(stroke, stroke, -stroke, -stroke), radius, radius);
+        p.setPen(QPen(color("about.border"), physicalStroke));
+        p.drawRoundedRect(QRectF(rect()).adjusted(insetStroke, insetStroke, -insetStroke, -insetStroke),
+                          radius * scale, radius * scale);
+
+        const QPointF offset((width() - frame.width() * scale) / 2, (height() - frame.height() * scale) / 2);
+        QTransform inputTransform;
+        inputTransform.translate(offset.x(), offset.y());
+        inputTransform.scale(scale, scale);
+        p.setWorldTransform(inputTransform, true);
+        const qreal stroke = insetStroke / scale;
 
         const qreal dot = aboutMetric("about.trafficDiameter");
         const qreal trafficX = aboutMetric("about.trafficX");
         const qreal step = aboutMetric("about.trafficGap");
         const QPointF closeCenter(trafficX, titlebar / 2);
-        const QRectF closeBounds(closeCenter - QPointF(step / 2, step / 2), QSizeF(step, step));
+        const QRectF closeBounds(closeCenter - QPointF(dot / 2, dot / 2), QSizeF(dot, dot));
         const QRectF closeHit = inputTransform.mapRect(closeBounds);
-        addHit(closeHit, "closeInfo", QStringLiteral("关闭"), [this] { hide(); });
-        const bool hoverClose = closeHit.contains(mapFromGlobal(QCursor::pos()));
+        addHit(closeHit, "closeInfo", QStringLiteral("关闭"), [this] { close(); });
+        const bool active = isActiveWindow();
+        const bool hoverClose = active && closeHit.contains(mapFromGlobal(QCursor::pos()));
         p.setPen(Qt::NoPen);
-        p.setBrush(ShellAppearance::sourceColor("about.trafficClose"));
+        p.setBrush(active ? ShellAppearance::sourceColor("about.trafficClose") : color("about.trafficInactive"));
         p.drawEllipse(closeCenter, dot / 2, dot / 2);
         p.setBrush(color("about.trafficInactive"));
         for (int index = 1; index <= 2; ++index)
@@ -229,9 +555,8 @@ class ComputerPanel final : public ShellSurface {
                   QStringLiteral("close"), ShellAppearance::sourceColor("about.trafficCloseInk"));
 
         const qreal inset = aboutMetric("about.contentInset");
-        const qreal artWidth = aboutMetric("about.deviceWidth");
-        const qreal artHeight = aboutMetric("about.deviceHeight");
-        const QRectF art((frame.width() - artWidth) / 2, aboutMetric("about.deviceTop"), artWidth, artHeight);
+        const qreal artSize = aboutMetric("about.deviceSize");
+        const QRectF art((frame.width() - artSize) / 2, aboutMetric("about.deviceTop"), artSize, artSize);
         const QSizeF deviceSize = QSizeF(m_device.size()).scaled(art.size(), Qt::KeepAspectRatio);
         p.drawImage(QRectF(art.center() - QPointF(deviceSize.width(), deviceSize.height()) / 2,
                            deviceSize), m_device);
@@ -245,7 +570,7 @@ class ComputerPanel final : public ShellSurface {
             QFont display = font();
             display.setPixelSize(size);
             display.setWeight(bold ? QFont::DemiBold : QFont::Normal);
-            return QFontMetrics(display).elidedText(value, Qt::ElideRight, qFloor(available));
+            return QFontMetrics(display).elidedText(value, Qt::ElideRight, qMax(0, qFloor(available)));
         };
         const qreal line = aboutMetric("about.lineHeight");
         const QRectF title = centeredText("about.titleTop", titleSize + line / 2);
@@ -255,18 +580,41 @@ class ComputerPanel final : public ShellSurface {
 
         const qreal axis = frame.width() * aboutMetric("about.detailsAxis");
         const qreal halfGap = aboutMetric("about.detailsGap") / 2;
-        qreal y = aboutMetric("about.detailsTop");
+        qreal y = subtitle.bottom() + aboutMetric("about.sectionSpacing");
         for (const auto &pair : m_details) {
             const QRectF name(inset, y, axis - halfGap - inset, line);
             const QRectF value(axis + halfGap, y, frame.width() - axis - halfGap - inset, line);
-            label(p, name, pair.first, bodySize, true, text, Qt::AlignRight | Qt::AlignVCenter);
-            label(p, value, clipped(pair.second.isEmpty() ? QStringLiteral("—") : pair.second,
-                                    value.width(), bodySize), bodySize, false, muted);
-            y += line;
+            label(p, name, pair.first, bodySize, false, text, Qt::AlignRight | Qt::AlignVCenter);
+            QString displayed = pair.second.isEmpty() ? QStringLiteral("—") : pair.second;
+            const bool osRow = pair.first == QStringLiteral("系统");
+            if (osRow && m_showSystemBuild) {
+                const QString suffix = systemBuildSuffix();
+                QFont bodyFont = font();
+                bodyFont.setPixelSize(bodySize);
+                const qreal buildWidth = QFontMetricsF(bodyFont).horizontalAdvance(suffix);
+                displayed = clipped(displayed, value.width() - buildWidth, bodySize) + suffix;
+            } else {
+                displayed = clipped(displayed, value.width(), bodySize);
+            }
+            label(p, value, displayed, bodySize, false, muted);
+            if (osRow && !m_showSystemBuild) {
+                addHit(inputTransform.mapRect(value), "showSystemBuild", QStringLiteral("显示系统版本号"),
+                       [this] {
+                           m_showSystemBuild = true;
+                           setAccessibleDescription(QSysInfo::prettyProductName() + systemBuildSuffix());
+                           update();
+                       });
+            }
+            if (pair.first == QStringLiteral("序列号") && !pair.second.isEmpty()) {
+                addHit(inputTransform.mapRect(value), "copySerial", QStringLiteral("拷贝序列号"),
+                       [serial = pair.second] { QGuiApplication::clipboard()->setText(serial); });
+            }
+            y += line + aboutMetric("about.detailSpacing");
         }
 
         const qreal buttonWidth = aboutMetric("about.buttonWidth");
-        const QRectF more((frame.width() - buttonWidth) / 2, aboutMetric("about.buttonTop"),
+        const qreal buttonTop = y - aboutMetric("about.detailSpacing") + aboutMetric("about.sectionSpacing");
+        const QRectF more((frame.width() - buttonWidth) / 2, buttonTop,
                           buttonWidth, aboutMetric("about.buttonHeight"));
         const QRectF moreHit = inputTransform.mapRect(more);
         p.setPen(Qt::NoPen);
@@ -278,7 +626,8 @@ class ComputerPanel final : public ShellSurface {
         addHit(moreHit, "moreInfo", QStringLiteral("更多信息…"),
                [] { QDesktopServices::openUrl(QUrl("ms-settings:about")); });
 
-        const QRectF report = centeredText("about.reportTop", line);
+        const QRectF report(inset, more.bottom() + aboutMetric("about.moreInfoSpacing"),
+                            frame.width() - 2 * inset, line);
         const QString reportText = QStringLiteral("系统报告");
         QFont reportFont = font();
         reportFont.setPixelSize(noteSize);
@@ -289,17 +638,38 @@ class ComputerPanel final : public ShellSurface {
         p.drawLine(reportLink.left(), reportLink.bottom() - stroke, reportLink.right(), reportLink.bottom() - stroke);
         addHit(inputTransform.mapRect(reportLink), "systemReport", reportText,
                [] { QProcess::startDetached("msinfo32.exe", {}); });
-        label(p, centeredText("about.noticeTop", line * 2),
-              QStringLiteral("© Microsoft Corporation\n保留所有权利。"), noteSize,
+        const QRectF notice(inset, report.bottom() + aboutMetric("about.legalSpacing"),
+                            frame.width() - 2 * inset, line * 2);
+        label(p, notice, QStringLiteral("© Microsoft Corporation\n保留所有权利。"), noteSize,
               false, muted, Qt::AlignCenter);
         p.restore();
     }
 
   private:
+    static QString systemBuildSuffix() {
+        return QStringLiteral(" (%1)").arg(QSysInfo::kernelVersion());
+    }
+
+    qreal panelScale() const {
+        const auto design = referenceSize();
+        return qMin(width() / qreal(design.width()), height() / qreal(design.height()));
+    }
+
+    QRect openingFrame(QSizeF sample) const {
+        const QSize design = referenceSize();
+        const QSize size(qRound(m_openFrame.width() * sample.width() / design.width()),
+                         qRound(m_openFrame.height() * sample.height() / design.height()));
+        const QPoint center = m_openFrame.topLeft() + QPoint(m_openFrame.width() / 2, m_openFrame.height() / 2);
+        return QRect(center - QPoint(size.width() / 2, size.height() / 2), size);
+    }
+
+    QVariantAnimation m_opening;
+    QRect m_openFrame;
+    std::unique_ptr<QWindow> m_shadow;
     QImage m_device{QStringLiteral(":/desktop/about-computer.png")};
     QList<QPair<QString, QString>> m_details;
     QString m_model, m_subtitle;
-    qreal m_titlebarHeight = 0;
+    bool m_showSystemBuild = false;
 };
 } // namespace
 DesktopController::DesktopController(QObject *parent, bool registerInput) : QObject(parent) {
@@ -315,34 +685,38 @@ DesktopController::DesktopController(QObject *parent, bool registerInput) : QObj
     const auto action = [this](const QString &command) { dispatch(command); };
     m_dock = new DockWindow(m_apps, m_windows, action);
     m_windows->setMinimizeTarget(
-        [this](const QString &executable) { return m_dock->minimizeTarget(executable); }, registerInput);
+        [this](const DesktopWindow &window) { return m_dock->minimizeTarget(window); }, registerInput);
     m_bar = new MenuBarWindow(m_apps, m_windows, m_system, action);
-    // Error reports are real notifications. No placeholder network or device
-    // data.
-    connect(m_notices, &NotificationStore::posted, this,
-            [this](const QString &title, const QString &body) {
-                auto *prefs = ShellPreferences::instance();
-                if (NotificationStore::localAlertsMuted())
-                    return;
-                if (prefs->value("shell/notifications/sound").toBool())
-                    QApplication::beep();
-                if (!prefs->value("shell/notifications/banner", true).toBool())
-                    return;
-                if (m_toast) {
-                    m_toast->hide();
-                    delete m_toast;
-                }
-                auto *banner = new NotificationBanner(
-                    m_notices, title, body, [this] { dispatch("notifications"); });
-                m_toast = banner;
-                if (auto *screen = targetScreen()) {
-                    const QRect area = screen->availableGeometry();
-                    const int width = qMin(380, area.width() - 24);
-                    banner->present(QRect(area.right() - width - 12, area.top() + 38, width, 124));
-                }
-            });
+    connect(m_notices, &NotificationStore::posted, this, [this](const QString &title, const QString &body) {
+        DesktopNotification notice;
+        notice.app = QStringLiteral("macdowsOS Desktop");
+        notice.title = title;
+        notice.body = body;
+        if (ShellPreferences::instance()->value("shell/notifications/enabled", true).toBool()
+            && !ShellPreferences::instance()->value("shell/focus").toBool()
+            && !NotificationStore::localAlertsMuted()
+            && ShellPreferences::instance()->value("shell/notifications/sound").toBool())
+            QApplication::beep();
+        queueNotificationBanner(std::move(notice));
+    });
+    connect(m_notices, &NotificationStore::systemPosted, this, &DesktopController::queueNotificationBanner);
+    connect(WindowsIntegration::instance(), &WindowsIntegration::stateChanged,
+            this, &DesktopController::updateNotificationRouting);
+    connect(m_notices, &NotificationStore::changed, this, [this] {
+        if (!m_notices->nativeBannersSuppressed())
+            updateNotificationRouting();
+    });
     connect(m_apps, &ApplicationCatalog::failed, this,
             [this](const QString &error) { m_notices->post(QStringLiteral("应用程序"), error); });
+    connect(m_windows, &WindowModel::changed, this, [this] {
+        if (!m_windows->stageEnabled())
+            return;
+        const auto *prefs = ShellPreferences::instance();
+        if (!prefs->value("shell/stage/desktopItems", true).toBool())
+            applyDesktopItems();
+        if (!prefs->value("shell/widgets/stage", true).toBool())
+            applyWidgets();
+    });
     connect(m_windows, &WindowModel::failed, this,
             [this](const QString &error) { m_notices->post(QStringLiteral("窗口操作"), error); });
     connect(m_system, &SystemControls::failed, this,
@@ -364,11 +738,24 @@ DesktopController::DesktopController(QObject *parent, bool registerInput) : QObj
         });
     }
     qApp->installEventFilter(this);
-    if (registerInput)
+    if (registerInput) {
         m_input = new DesktopInput(
             action,
             [this](const QString &error) { m_notices->post(QStringLiteral("快捷键"), error); },
             this);
+        m_input->setDockPointerMotionHandler([this](QPoint delta) {
+            m_dock->observeDisplayEdgeMotion(delta);
+        });
+        m_input->setStageDropHandler([this](quintptr id, QPoint pointer, const QRect &originalBounds,
+                                            int horizontalMovement) {
+            auto *strip = m_stageStrips.value(QGuiApplication::screenAt(pointer));
+            if (strip && strip->acceptStageDrop(id, pointer, horizontalMovement, originalBounds))
+                return true;
+            if (m_windows->stageEnabled())
+                m_windows->refresh();
+            return false;
+        });
+    }
 }
 DesktopController::~DesktopController() {
     qApp->removeEventFilter(this);
@@ -377,8 +764,10 @@ DesktopController::~DesktopController() {
     m_input = nullptr;
     closePanels();
     delete m_about;
+    m_notificationBanners.clear();
     delete m_toast;
-    delete m_stage;
+    qDeleteAll(m_stageStrips);
+    m_stageStrips.clear();
     delete m_overview;
     delete m_notificationPanel;
     delete m_control;
@@ -387,11 +776,16 @@ DesktopController::~DesktopController() {
     m_windows->setMinimizeTarget({});
     delete m_dock;
     m_windows->setStageEnabled(false);
+    applyDesktopItems();
     if (qApp->property("desktopShellController").value<QObject *>() == this)
         qApp->setProperty("desktopShellController", {});
 }
 void DesktopController::start() {
     m_started = true;
+    if (m_input) {
+        m_notices->enableNativeBannerTakeover();
+        m_dock->setDesktopIntegrationEnabled(true);
+    }
     apply();
 }
 QScreen *DesktopController::targetScreen() const {
@@ -437,9 +831,6 @@ void DesktopController::apply(const QString &key) {
         for (auto *widget : QApplication::allWidgets())
             if (auto *surface = qobject_cast<QtGlassFlowScene *>(widget))
                 surface->reloadShellAppearance();
-    if (key.isEmpty() || key == "shell/motion") {
-        qApp->setProperty("windowMotionDisabled", !prefs->motion());
-    }
     if (key.isEmpty() || key == "shell/sidebarSize") {
         qApp->setProperty(
             "desktopSidebarScale",
@@ -448,33 +839,20 @@ void DesktopController::apply(const QString &key) {
             if (auto *settings = dynamic_cast<SettingsDialog *>(w))
                 settings->refreshShellPreferences();
     }
-    if (key.isEmpty() || key.startsWith("shell/stage/")) {
+    if (key.isEmpty() || key.startsWith("shell/stage/") || key.startsWith("shell/dock/") || key == "shell/display") {
         m_windows->setStageEnabled(prefs->value("shell/stage/enabled").toBool());
-        const bool stage =
-            m_windows->stageEnabled() && prefs->value("shell/stage/recent", true).toBool();
-        if (stage) {
-            if (!m_stage)
-                m_stage = new WindowOverview(m_windows, true,
-                                             [this](const QString &action) { dispatch(action); });
-            m_stage->open(targetScreen());
-        } else if (m_stage)
-            m_stage->hide();
+        applyStageScreens();
+        applyDesktopItems();
     }
-    if (key == "shell/focus" || key.startsWith("shell/notifications/")) {
-        if (m_toast) {
-            if (prefs->value("shell/focus").toBool() ||
-                !prefs->value("shell/notifications/enabled", true).toBool() ||
-                !prefs->value("shell/notifications/banner", true).toBool() ||
-                NotificationStore::localAlertsMuted()) {
-                m_toast->hide();
-                m_toast->deleteLater();
-            } else
-                m_toast->update();
-        }
+    if (key.isEmpty() || key == "shell/focus" || key.startsWith("shell/notifications/"))
+        updateNotificationRouting();
+    if (key == "shell/desktop/icons") {
+        if (m_desktopIconsBeforeStage)
+            m_desktopIconsBeforeStage = prefs->value(key).toBool();
+        else
+            WindowModel::setDesktopIconsVisible(prefs->value(key).toBool());
     }
-    if (key == "shell/desktop/icons")
-        WindowModel::setDesktopIconsVisible(prefs->value(key).toBool());
-    if (key.isEmpty() || key.startsWith("shell/widgets/") || key.startsWith("shell/stage/"))
+    if (key.isEmpty() || key == "shell/display" || key.startsWith("shell/widgets/") || key.startsWith("shell/stage/"))
         applyWidgets();
     if (key.isEmpty() || key == "shell/scrollbars" || key == "shell/scrollClick")
         for (auto *widget : QApplication::allWidgets())
@@ -485,12 +863,115 @@ void DesktopController::apply(const QString &key) {
                          prefs->value("shell/bar/enabled", true).toBool());
     m_applying = false;
 }
+bool DesktopController::allowsBanner(bool system) const {
+    const auto *prefs = ShellPreferences::instance();
+    return prefs->value("shell/notifications/enabled", true).toBool()
+        && !prefs->value("shell/focus").toBool() && !NotificationStore::localAlertsMuted()
+        && (system ? m_relayWindowsBanners && m_notices->nativeBannersSuppressed()
+                   : prefs->value("shell/notifications/banner", true).toBool());
+}
+
+void DesktopController::updateNotificationRouting() {
+    const auto *prefs = ShellPreferences::instance();
+    const int mode = prefs->value(NotificationStore::relayBannerSetting, NotificationStore::defaultBannerRelayMode).toInt();
+    m_relayWindowsBanners = mode == NotificationStore::RelayAlways ||
+        (mode == NotificationStore::RelayWithFinder && WindowsIntegration::instance()->enabled());
+    if (m_started && m_input) {
+        m_notices->setSystemMonitoringEnabled(prefs->value("shell/notifications/enabled", true).toBool()
+            && m_relayWindowsBanners);
+    }
+    m_notificationBanners.removeIf([this](const DesktopNotification &notice) {
+        return !allowsBanner(notice.system);
+    });
+    if (m_toast) {
+        if (allowsBanner(m_toast->property("systemNotification").toBool()))
+            m_toast->update();
+        else {
+            m_toast->hide();
+            m_toast->deleteLater();
+        }
+    }
+}
+
+void DesktopController::queueNotificationBanner(DesktopNotification notice) {
+    if (!allowsBanner(notice.system))
+        return;
+    // The notification center retains history even when a burst exceeds the banner queue.
+    if (m_notificationBanners.size() == 12)
+        m_notificationBanners.dequeue();
+    m_notificationBanners.enqueue(std::move(notice));
+    presentNextNotificationBanner();
+}
+
+void DesktopController::presentNextNotificationBanner() {
+    if (m_toast || m_notificationBanners.isEmpty())
+        return;
+    auto *screen = targetScreen();
+    if (!screen)
+        return;
+    while (!m_notificationBanners.isEmpty()) {
+        auto notice = m_notificationBanners.dequeue();
+        if (!allowsBanner(notice.system))
+            continue;
+        auto *banner = new NotificationBanner(m_notices, std::move(notice), m_apps, [this] {
+            if (!m_notificationPanel || !m_notificationPanel->isVisible() || m_notificationPanel->isClosing())
+                dispatch("notifications");
+        });
+        m_toast = banner;
+        connect(banner, &QObject::destroyed, this, [this] {
+            QTimer::singleShot(0, this, &DesktopController::presentNextNotificationBanner);
+        });
+        const QRect area = screen->availableGeometry();
+        const int menuBarBottom = screen->geometry().top() + qRound(ShellAppearance::number("bar.height"));
+        const int gap = qRound(ShellAppearance::number("notificationPanel.anchorGap"));
+        banner->showAt(area, qMax(area.top(), menuBarBottom) + gap);
+        return;
+    }
+}
+
+void DesktopController::applyStageScreens() {
+    const auto screens = m_windows->stageEnabled() ? QGuiApplication::screens() : QList<QScreen *>{};
+    for (auto it = m_stageStrips.begin(); it != m_stageStrips.end();) {
+        if (screens.contains(it.key())) {
+            ++it;
+        } else {
+            delete it.value();
+            it = m_stageStrips.erase(it);
+        }
+    }
+    for (auto *screen : screens) {
+        auto *&strip = m_stageStrips[screen];
+        if (!strip) {
+            strip = new WindowOverview(m_windows, true, [this](const QString &action) { dispatch(action); });
+            strip->setStageDock(m_dock);
+        }
+        strip->setStageScreen(screen);
+    }
+}
+
+void DesktopController::applyDesktopItems() {
+    if (!m_windows->stageEnabled()) {
+        if (m_desktopIconsBeforeStage) {
+            WindowModel::setDesktopIconsVisible(*m_desktopIconsBeforeStage);
+            m_desktopIconsBeforeStage.reset();
+        }
+        return;
+    }
+    if (!m_desktopIconsBeforeStage)
+        m_desktopIconsBeforeStage = WindowModel::desktopIconsVisible();
+    const bool visible = m_windows->stageContentVisible(WindowModel::stageDisplay(targetScreen())) ||
+        ShellPreferences::instance()->value("shell/stage/desktopItems", true).toBool();
+    if (WindowModel::desktopIconsVisible() != visible)
+        WindowModel::setDesktopIconsVisible(visible);
+}
+
 void DesktopController::applyWidgets() {
     auto *p = ShellPreferences::instance();
-    const bool visible =
-        p->value("shell/widgets/desktop", true).toBool() &&
-        (!m_windows->stageEnabled() || p->value("shell/widgets/stage", true).toBool());
-    DesktopWidget::setShellVisibility(visible);
+    const bool stage = m_windows->stageEnabled();
+    const bool visible = p->value(stage ? "shell/widgets/stage" : "shell/widgets/desktop", true).toBool();
+    DesktopWidget::setShellVisibility([this, stage, visible](const QScreen *screen) {
+        return visible || (stage && m_windows->stageContentVisible(WindowModel::stageDisplay(screen)));
+    });
     DesktopWidget::setShellDimmed(p->value("shell/widgets/alwaysDim", false).toBool());
 }
 void DesktopController::closePanels(QWidget *except) {
@@ -531,24 +1012,46 @@ void DesktopController::dispatch(const QString &action) {
             m_notices->post(QStringLiteral("Finder"), QStringLiteral("无法创建访达窗口"));
         return;
     }
+    const QString finderSearch = QStringLiteral("finder:search:");
+    const QString cloudSearch = QStringLiteral("finder:search-icloud:");
+    if (action.startsWith(finderSearch) || action.startsWith(cloudSearch)) {
+        const bool inCloud = action.startsWith(cloudSearch);
+        finderHost()->search(action.mid(inCloud ? cloudSearch.size() : finderSearch.size()), inCloud);
+        return;
+    }
+    if (action.startsWith(QStringLiteral("finder:reveal:"))) {
+        revealFinderFile(action.mid(14));
+        return;
+    }
     if (action == "finder" || action.startsWith("finder:")) {
         m_apps->launch("builtin:finder", action.startsWith("finder:") ? QStringList{action.mid(7)} : QStringList{});
         return;
     }
     if (action == "search" || action == "launchpad" || action == "panel:search") {
+        QScreen *output = targetScreen();
+        if (prefs->value("shell/display").toString().isEmpty()) {
+            if (auto *pointerScreen = QGuiApplication::screenAt(QCursor::pos()))
+                output = pointerScreen;
+        }
         if (!m_search)
             m_search = new SearchPanel(m_apps, callback, m_bar);
+        if (action == "search") {
+            if (!m_search->isVisible() || m_search->launchpadMode())
+                closePanels(m_search);
+            m_search->toggleFromShortcut(output);
+            return;
+        }
         if (m_search->isVisible() && m_search->launchpadMode() == (action == "launchpad")) {
             m_search->dismiss();
             return;
         }
         closePanels(m_search);
-        m_search->open(action == "launchpad", targetScreen());
+        m_search->open(action == "launchpad", output);
         return;
     }
     if (action == "notifications") {
         if (!m_notificationPanel)
-            m_notificationPanel = new NotificationPanel(m_notices, callback, m_bar);
+            m_notificationPanel = new NotificationPanel(m_notices, callback, m_bar, m_apps);
         if (m_notificationPanel->isVisible() && !m_notificationPanel->isClosing()) {
             m_notificationPanel->dismiss();
             return;
@@ -624,9 +1127,27 @@ void DesktopController::dispatch(const QString &action) {
         prefs->setValue("shell/stage/enabled", !prefs->value("shell/stage/enabled").toBool());
         return;
     }
-    if (action == "showDesktop") {
+    if (action == "showDesktop" || action.startsWith("wallpaper:")) {
         closePanels();
-        WindowModel::showDesktop();
+        if (m_windows->stageEnabled()) {
+            auto *screen = QGuiApplication::screenAt(QCursor::pos());
+            if (action.startsWith("wallpaper:")) {
+                const auto clickedDisplay = action.mid(10);
+                for (auto *candidate : QGuiApplication::screens())
+                    if (WindowModel::stageDisplay(candidate) == clickedDisplay) {
+                        screen = candidate;
+                        break;
+                    }
+            }
+            if (!screen)
+                screen = targetScreen();
+            if (auto *strip = m_stageStrips.value(screen))
+                strip->toggleStageDesktop();
+            else if (screen)
+                m_windows->toggleStageDesktop(WindowModel::stageDisplay(screen));
+        } else {
+            WindowModel::showDesktop();
+        }
         return;
     }
     if (action == "hideApp") {
@@ -782,8 +1303,9 @@ void DesktopController::dispatch(const QString &action) {
         if (size.width() > area.width() || size.height() > area.height())
             size.scale(area.size(), Qt::KeepAspectRatio);
         const int x = area.left() + (area.width() - size.width()) / 2;
-        const int y = area.top() + qRound((area.height() - size.height()) * aboutMetric("about.verticalPosition"));
-        m_about->present(QRect(QPoint(x, y), size));
+        const int offsetY = qRound(area.height() * aboutMetric("about.verticalPosition") - size.height() / 2.);
+        const int y = area.top() + qBound(0, offsetY, area.height() - size.height());
+        static_cast<ComputerPanel *>(m_about.data())->showAbout(QRect(QPoint(x, y), size));
         return;
     }
     if (action == "help") {

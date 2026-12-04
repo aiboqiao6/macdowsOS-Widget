@@ -1,27 +1,70 @@
 #include "desktopinput.h"
+#include "notificationstore.h"
+#include "systemcontrols.h"
 #include "shellpreferences.h"
+#include "windowmodel.h"
 #include <QApplication>
 #include <QCursor>
 #include <QKeySequence>
+#include <QMouseEvent>
 #include <QPointer>
 #include <QScreen>
+#include <QWindow>
 #include <QtMath>
 #ifdef Q_OS_WIN
 #include <qt_windows.h>
+#include <algorithm>
 #include <commctrl.h>
+#include <iterator>
 #include <windowsx.h>
 #endif
 namespace {
 DesktopInput *current = nullptr;
 #ifdef Q_OS_WIN
+LRESULT CALLBACK dockRawMouseWindow(HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
+    if (message == WM_NCCREATE) {
+        const auto *create = reinterpret_cast<const CREATESTRUCTW *>(lParam);
+        SetWindowLongPtrW(window, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(create->lpCreateParams));
+    }
+    if (message == WM_INPUT) {
+        const auto *handler = reinterpret_cast<const std::function<void(QPoint)> *>(
+            GetWindowLongPtrW(window, GWLP_USERDATA));
+        RAWINPUT input{};
+        UINT size = sizeof(input);
+        if (handler && *handler
+            && GetRawInputData(reinterpret_cast<HRAWINPUT>(lParam), RID_INPUT,
+                               &input, &size, sizeof(RAWINPUTHEADER)) == sizeof(RAWINPUT)
+            && input.header.dwType == RIM_TYPEMOUSE
+            && !(input.data.mouse.usFlags & MOUSE_MOVE_ABSOLUTE)) {
+            const auto &mouse = input.data.mouse;
+            if (mouse.lLastX || mouse.lLastY)
+                (*handler)(QPoint(mouse.lLastX, mouse.lLastY));
+        }
+    }
+    return DefWindowProcW(window, message, wParam, lParam);
+}
+
 void CALLBACK moveHook(HWINEVENTHOOK, DWORD event, HWND window, LONG object, LONG, DWORD, DWORD) {
-    if (current && event == EVENT_SYSTEM_MOVESIZEEND && object == OBJID_WINDOW)
-        current->movedWindow(reinterpret_cast<quintptr>(window));
+    if (!current || object != OBJID_WINDOW)
+        return;
+    const auto id = reinterpret_cast<quintptr>(window);
+    if (event == EVENT_SYSTEM_MOVESIZESTART)
+        current->startWindowMove(id);
+    else if (event == EVENT_SYSTEM_MOVESIZEEND)
+        current->movedWindow(id);
 }
 LRESULT CALLBACK mouseHook(int code, WPARAM type, LPARAM data) {
     if (code == HC_ACTION && current) {
         const auto *info = reinterpret_cast<MSLLHOOKSTRUCT *>(data);
-        if (type == WM_LBUTTONUP) {
+        static POINT press{};
+        static HWND pressWindow = nullptr;
+        if (type == WM_LBUTTONDOWN) {
+            press = info->pt;
+            pressWindow = WindowFromPoint(press);
+        }
+        if (type == WM_LBUTTONUP && std::exchange(pressWindow, nullptr) == WindowFromPoint(info->pt)
+            && qAbs(press.x - info->pt.x) <= GetSystemMetrics(SM_CXDRAG)
+            && qAbs(press.y - info->pt.y) <= GetSystemMetrics(SM_CYDRAG)) {
             const auto *prefs = ShellPreferences::instance();
             const int policy = prefs->value("shell/desktop/clickWallpaper").toInt();
             if (policy == 1 || (policy == 2 && prefs->value("shell/stage/enabled").toBool())) {
@@ -30,18 +73,20 @@ LRESULT CALLBACK mouseHook(int code, WPARAM type, LPARAM data) {
                 GetClassNameW(window, name, 128);
                 const QString klass = QString::fromWCharArray(name);
                 if (klass == "SysListView32" || klass == "WorkerW" || klass == "Progman") {
+                    const auto *screen = QGuiApplication::screenAt(QCursor::pos());
+                    const QString action = QStringLiteral("wallpaper:") + WindowModel::stageDisplay(screen);
                     if (klass != "SysListView32")
-                        current->invoke("showDesktop");
+                        current->invoke(action);
                     else {
                         QPointer<DesktopInput> guard(current);
-                        QTimer::singleShot(35, current, [guard, window] {
+                        QTimer::singleShot(35, current, [guard, window, action] {
                             if (!guard || !IsWindow(window))
                                 return;
                             DWORD_PTR selected = 1;
                             if (SendMessageTimeoutW(window, LVM_GETSELECTEDCOUNT, 0, 0,
                                                     SMTO_ABORTIFHUNG, 10, &selected) &&
                                 selected == 0)
-                                guard->invoke("showDesktop");
+                                guard->invoke(action);
                         });
                     }
                 }
@@ -79,6 +124,59 @@ LRESULT CALLBACK mouseHook(int code, WPARAM type, LPARAM data) {
     }
     return CallNextHookEx(nullptr, code, type, data);
 }
+constexpr DWORD notificationModifierKeys[] = {
+    VK_LWIN, VK_RWIN, VK_LSHIFT, VK_RSHIFT, VK_LCONTROL, VK_RCONTROL, VK_LMENU, VK_RMENU
+};
+constexpr unsigned notificationWindowsKeys = 0x03;
+unsigned notificationModifiers = 0;
+bool notificationKeyHeld = false;
+
+void initializeNotificationModifiers() {
+    notificationModifiers = 0;
+    for (unsigned index = 0; index < std::size(notificationModifierKeys); ++index)
+        if (GetAsyncKeyState(int(notificationModifierKeys[index])) & 0x8000)
+            notificationModifiers |= 1u << index;
+}
+
+LRESULT CALLBACK notificationKeyHook(int code, WPARAM type, LPARAM data) {
+    if (code == HC_ACTION && current) {
+        const auto *key = reinterpret_cast<const KBDLLHOOKSTRUCT *>(data);
+        // Low-level events arrive before Windows updates the asynchronous key state.
+        const auto *begin = std::begin(notificationModifierKeys);
+        const auto *end = std::end(notificationModifierKeys);
+        const auto *modifier = std::find(begin, end, key->vkCode);
+        if (modifier != end) {
+            const unsigned mask = 1u << (modifier - begin);
+            if (key->flags & LLKHF_UP)
+                notificationModifiers &= ~mask;
+            else
+                notificationModifiers |= mask;
+        }
+        const bool nativeRequest = (key->flags & LLKHF_INJECTED) &&
+                                   key->dwExtraInfo == SystemControls::nativeNotificationShortcutTag;
+        if (key->vkCode == 'N' && !nativeRequest) {
+            if (type == WM_KEYUP || type == WM_SYSKEYUP) {
+                if (std::exchange(notificationKeyHeld, false))
+                    return 1;
+            } else if (type == WM_KEYDOWN || type == WM_SYSKEYDOWN) {
+                if (notificationKeyHeld)
+                    return 1;
+                if (notificationModifiers && !(notificationModifiers & ~notificationWindowsKeys)) {
+                    notificationKeyHeld = true;
+                    // Prevent Win key release from opening Start after consuming the chord.
+                    INPUT release{};
+                    release.type = INPUT_KEYBOARD;
+                    release.ki.wVk = 0xff;
+                    release.ki.dwFlags = KEYEVENTF_KEYUP;
+                    SendInput(1, &release, sizeof(release));
+                    current->invoke(QStringLiteral("notifications"));
+                    return 1;
+                }
+            }
+        }
+    }
+    return CallNextHookEx(nullptr, code, type, data);
+}
 int nativeKey(int key) {
     if (key >= Qt::Key_A && key <= Qt::Key_Z)
         return 'A' + key - Qt::Key_A;
@@ -107,6 +205,21 @@ int nativeKey(int key) {
 }
 #endif
 } // namespace
+
+bool DesktopInput::isPromotedTouch() {
+#ifdef Q_OS_WIN
+    // The native extra info marks mouse messages promoted from a touchscreen.
+    return (quintptr(GetMessageExtraInfo()) & 0xffffff80u) == 0xff515780u;
+#else
+    return false;
+#endif
+}
+
+bool DesktopInput::isDirectTouch(const QMouseEvent *event) {
+    return event->pointingDevice()->type() == QInputDevice::DeviceType::TouchScreen
+        || (event->source() == Qt::MouseEventSynthesizedBySystem && isPromotedTouch());
+}
+
 DesktopInput::DesktopInput(std::function<void(const QString &)> action,
                            std::function<void(const QString &)> error, QObject *parent)
     : QObject(parent), m_action(std::move(action)), m_error(std::move(error)) {
@@ -119,23 +232,83 @@ DesktopInput::DesktopInput(std::function<void(const QString &)> action,
             [this](const QString &key) {
                 if (key.startsWith("shell/shortcuts/") || key.startsWith("shell/corners/") ||
                     key.startsWith("shell/windows/") || key.startsWith("shell/desktop/") ||
-                    key == "shell/overview/topEdge")
+                    key == "shell/overview/topEdge" || key == "shell/stage/enabled" ||
+                    key == NotificationStore::takeOverSetting)
                     applyPreferences();
             });
+#ifdef Q_OS_WIN
+    connect(qApp, &QGuiApplication::screenAdded, this, &DesktopInput::updateRawMouseRegistration);
+    connect(qApp, &QGuiApplication::screenRemoved, this, &DesktopInput::updateRawMouseRegistration);
+    connect(ShellPreferences::instance(), &ShellPreferences::changed, this,
+            [this](const QString &key) {
+                if (key == "shell/dock/enabled" || key == "shell/display")
+                    updateRawMouseRegistration();
+            });
+#endif
     applyPreferences();
 }
 DesktopInput::~DesktopInput() {
     unregisterKeys();
     qApp->removeNativeEventFilter(this);
 #ifdef Q_OS_WIN
+    stopRawMouse();
     if (m_moveHook)
         UnhookWinEvent(reinterpret_cast<HWINEVENTHOOK>(m_moveHook));
     if (m_mouseHook)
         UnhookWindowsHookEx(reinterpret_cast<HHOOK>(m_mouseHook));
+    if (m_notificationKeyHook) {
+        UnhookWindowsHookEx(reinterpret_cast<HHOOK>(m_notificationKeyHook));
+        notificationKeyHeld = false;
+    }
 #endif
     if (current == this)
         current = nullptr;
 }
+void DesktopInput::setDockPointerMotionHandler(std::function<void(QPoint)> handler) {
+    m_dockPointerMotion = std::move(handler);
+#ifdef Q_OS_WIN
+    updateRawMouseRegistration();
+#endif
+}
+
+#ifdef Q_OS_WIN
+void DesktopInput::updateRawMouseRegistration() {
+    const auto *prefs = ShellPreferences::instance();
+    const bool needed = m_dockPointerMotion && QGuiApplication::screens().size() > 1
+        && prefs->value("shell/dock/enabled", true).toBool()
+        && prefs->value("shell/display").toString().isEmpty();
+    if (!needed) {
+        stopRawMouse();
+        return;
+    }
+    if (m_rawMouseReceiver)
+        return;
+    WNDCLASSW type{};
+    type.lpfnWndProc = dockRawMouseWindow;
+    type.hInstance = GetModuleHandleW(nullptr);
+    type.lpszClassName = L"macdowsOS.Dock.RawMouse";
+    if (!RegisterClassW(&type) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS)
+        return;
+    const HWND receiver = CreateWindowExW(0, type.lpszClassName, nullptr, 0, 0, 0, 0, 0,
+                                         HWND_MESSAGE, nullptr, type.hInstance, &m_dockPointerMotion);
+    if (!receiver)
+        return;
+    RAWINPUTDEVICE mouse{0x01, 0x02, RIDEV_INPUTSINK, receiver};
+    if (RegisterRawInputDevices(&mouse, 1, sizeof(mouse)))
+        m_rawMouseReceiver = reinterpret_cast<quintptr>(receiver);
+    else
+        DestroyWindow(receiver);
+}
+
+void DesktopInput::stopRawMouse() {
+    if (!m_rawMouseReceiver)
+        return;
+    RAWINPUTDEVICE mouse{0x01, 0x02, RIDEV_REMOVE, nullptr};
+    RegisterRawInputDevices(&mouse, 1, sizeof(mouse));
+    DestroyWindow(reinterpret_cast<HWND>(std::exchange(m_rawMouseReceiver, 0)));
+}
+#endif
+
 void DesktopInput::unregisterKeys() {
 #ifdef Q_OS_WIN
     for (auto it = m_keys.cbegin(); it != m_keys.cend(); ++it)
@@ -196,23 +369,44 @@ void DesktopInput::applyPreferences() {
     const bool moves = prefs->value("shell/windows/tileEdges").toBool() ||
                        prefs->value("shell/windows/tileTop").toBool() ||
                        prefs->value("shell/windows/tileModifier").toBool() ||
-                       prefs->value("shell/overview/topEdge").toBool();
+                       prefs->value("shell/overview/topEdge").toBool() ||
+                       prefs->value("shell/stage/enabled").toBool();
     if (moves && !m_moveHook)
         m_moveHook = reinterpret_cast<quintptr>(
-            SetWinEventHook(EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZEEND, nullptr, moveHook,
-                            0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS));
+            SetWinEventHook(EVENT_SYSTEM_MOVESIZESTART, EVENT_SYSTEM_MOVESIZEEND, nullptr, moveHook,
+                            0, 0, WINEVENT_OUTOFCONTEXT));
     else if (!moves && m_moveHook) {
         UnhookWinEvent(reinterpret_cast<HWINEVENTHOOK>(m_moveHook));
         m_moveHook = 0;
+        m_movingWindow = 0;
     }
-    const bool mouse = prefs->value("shell/desktop/clickWallpaper").toInt() != 0 ||
-                       prefs->value("shell/windows/titleDoubleClick").toInt() != 0;
+    // Windows waits for low-level hook callbacks on the installing thread.
+    // A breakpoint suspends that thread along with the rest of this process.
+    const bool allowLowLevelHooks = !IsDebuggerPresent();
+    const int wallpaper = prefs->value("shell/desktop/clickWallpaper").toInt();
+    const bool wallpaperClick = wallpaper == 1
+        || (wallpaper == 2 && prefs->value("shell/stage/enabled").toBool());
+    const bool mouse = allowLowLevelHooks
+        && (wallpaperClick || prefs->value("shell/windows/titleDoubleClick").toInt() != 0);
     if (mouse && !m_mouseHook)
         m_mouseHook = reinterpret_cast<quintptr>(
             SetWindowsHookExW(WH_MOUSE_LL, mouseHook, GetModuleHandleW(nullptr), 0));
     else if (!mouse && m_mouseHook) {
         UnhookWindowsHookEx(reinterpret_cast<HHOOK>(m_mouseHook));
         m_mouseHook = 0;
+    }
+    const bool takeOver = prefs->value(NotificationStore::takeOverSetting, true).toBool();
+    const bool notificationShortcut = allowLowLevelHooks && takeOver;
+    if (notificationShortcut && !m_notificationKeyHook) {
+        initializeNotificationModifiers();
+        m_notificationKeyHook = reinterpret_cast<quintptr>(
+            SetWindowsHookExW(WH_KEYBOARD_LL, notificationKeyHook, GetModuleHandleW(nullptr), 0));
+        if (!m_notificationKeyHook)
+            qWarning("Could not register the notification center shortcut (Win32 error %lu)", GetLastError());
+    } else if (!notificationShortcut && m_notificationKeyHook) {
+        UnhookWindowsHookEx(reinterpret_cast<HHOOK>(m_notificationKeyHook));
+        m_notificationKeyHook = 0;
+        notificationKeyHeld = false;
     }
 #endif
     bool corners = false;
@@ -229,6 +423,31 @@ void DesktopInput::applyPreferences() {
 void DesktopInput::invoke(const QString &action) {
     QTimer::singleShot(0, this, [this, action] { m_action(action); });
 }
+void DesktopInput::startWindowMove(quintptr id) {
+#ifdef Q_OS_WIN
+    const auto window = reinterpret_cast<HWND>(id);
+    DWORD process = 0;
+    if (!GetWindowThreadProcessId(window, &process))
+        return;
+    if (process == GetCurrentProcessId()) {
+        if (!ShellPreferences::instance()->value("shell/stage/enabled").toBool())
+            return;
+        const auto own = QGuiApplication::topLevelWindows();
+        if (std::none_of(own.cbegin(), own.cend(), [id](QWindow *candidate) {
+                return candidate->property("desktopApplicationWindow").toBool() &&
+                       candidate->isVisible() && candidate->winId() == id;
+            }))
+            return;
+    }
+    RECT bounds{};
+    m_movingWindow = 0;
+    if (GetWindowRect(window, &bounds)) {
+        m_movingWindow = id;
+        m_moveStart = QRect(bounds.left, bounds.top, bounds.right - bounds.left, bounds.bottom - bounds.top);
+    }
+#endif
+}
+
 void DesktopInput::movedWindow(quintptr id) {
 #ifdef Q_OS_WIN
     auto *prefs = ShellPreferences::instance();
@@ -237,6 +456,18 @@ void DesktopInput::movedWindow(quintptr id) {
         return;
     HWND window = reinterpret_cast<HWND>(id);
     if (!IsWindow(window))
+        return;
+    const bool tracked = m_movingWindow == id;
+    if (tracked)
+        m_movingWindow = 0;
+    RECT end{};
+    if (tracked && m_stageDrop && GetWindowRect(window, &end) &&
+        end.left != m_moveStart.left() && end.right - end.left == m_moveStart.width() &&
+        end.bottom - end.top == m_moveStart.height() &&
+        m_stageDrop(id, QCursor::pos(), m_moveStart, end.left - m_moveStart.left()))
+        return;
+    DWORD process = 0;
+    if (!GetWindowThreadProcessId(window, &process) || process == GetCurrentProcessId())
         return;
     MONITORINFOEXW info{};
     info.cbSize = sizeof(info);

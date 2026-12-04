@@ -91,12 +91,6 @@ void DesktopWidget::showSettingsDialog()
     scaleGroup->addWidget(scaleSelector);
 
     auto* renderingGroup = dialog.addGroup(SettingsDialog::Appearance, QStringLiteral("渲染"));
-    auto* liveBackdrop = new QCheckBox(&dialog);
-    liveBackdrop->setObjectName(QStringLiteral("liveBackdrop"));
-    liveBackdrop->setChecked(saved.value("appearance/liveBackdrop", true).toBool());
-    dialog.addRow(renderingGroup, QStringLiteral("实时背景"), liveBackdrop,
-        QStringLiteral("显示组件下方的窗口内容。关闭时使用桌面壁纸；右键菜单始终实时更新。"));
-
     auto* qualityBox = new MacComboBox(&dialog);
     qualityBox->setObjectName(QStringLiteral("renderQuality"));
     qualityBox->addItem(QStringLiteral("节能 · 60%"), 0.60);
@@ -261,8 +255,8 @@ void DesktopWidget::showSettingsDialog()
         for (QWidget* widget : QApplication::allWidgets()) {
             auto* surface = qobject_cast<QtGlassFlowScene*>(widget);
             if (surface) {
-                surface->setMaterialStyle(style);
-                surface->setMaterialParameters(parameters);
+                surface->applyMaterialConfiguration({style,
+                    transparencySlider->value() / float(transparencySlider->maximum()), parameters});
             }
         }
     };
@@ -332,7 +326,7 @@ void DesktopWidget::showSettingsDialog()
     lowPower->setChecked(saved.value("interaction/lowPowerRefresh", false).toBool());
     lowPower->setEnabled(mouseThrough->isChecked());
     dialog.addRow(generalGroup, QStringLiteral("节能刷新"), lowPower,
-        QStringLiteral("鼠标穿透开启时可用，以 4 FPS 降低后台开销。"));
+        QStringLiteral("鼠标穿透时降低小组件内容动画的刷新频率，玻璃背景仍实时更新。"));
 
     auto* startupGroup = dialog.addGroup(SettingsDialog::General, QStringLiteral("启动"));
     auto* startup = new QCheckBox(&dialog);
@@ -372,13 +366,6 @@ void DesktopWidget::showSettingsDialog()
         scaleTimer.stop();
         applyScaleSelection();
         dialog.setInterfaceScale(scaleSelector->percent() / 100.0);
-    });
-    connect(liveBackdrop, &QCheckBox::toggled, &dialog, [=](bool enabled) {
-        AppSettings().setValue(QStringLiteral("appearance/liveBackdrop"), enabled);
-        for (DesktopWidget* widget : s_instances) {
-            widget->setLiveBackdropEnabled(enabled, false);
-        }
-        if (m_library) m_library->setLiveBackdropEnabled(enabled, false);
     });
     connect(qualityBox, &QComboBox::currentIndexChanged, &dialog, [=] {
         const float quality = qualityBox->currentData().toFloat();

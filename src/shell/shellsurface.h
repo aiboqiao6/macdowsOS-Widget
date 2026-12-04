@@ -7,7 +7,7 @@
 class ShellSurface : public LiquidGlassWidget {
   public:
     explicit ShellSurface(const QString &name, bool interactive = false);
-    void synchronizeMaterial();
+    virtual void synchronizeMaterial();
     void present(const QRect &area, bool requestFocus = true);
     void setSurfaceRect(const QRectF &rect, qreal radius = 24);
     QColor ink() const;
@@ -17,7 +17,10 @@ class ShellSurface : public LiquidGlassWidget {
   protected:
     bool event(QEvent *) override;
     virtual void dismiss() { hide(); }
-    virtual bool containsPopupPress(const QPoint &point) const { return geometry().contains(point); }
+    virtual bool containsPopupPress(const QPoint &point) const;
+    virtual QRegion popupInkFootprint() const { return {}; }
+    void enableShapeInput();
+    void synchronizeInputRegion();
     virtual bool isOutsidePressExempt(const QPoint &) const { return false; }
     virtual bool hasPopupFocus() const { return isActiveWindow(); }
     friend class WidgetRegression;
@@ -52,7 +55,7 @@ class ShellSurface : public LiquidGlassWidget {
     bool eventFilter(QObject *, QEvent *) override;
 
   private:
-    bool m_dismissOutside = false, m_interactive = false;
+    bool m_dismissOutside = false, m_interactive = false, m_shapeInput = false;
     QString m_pressedId;
     quint64 m_presentationGeneration = 0;
 };

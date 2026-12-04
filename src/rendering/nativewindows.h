@@ -5,8 +5,10 @@
 #include <QVector>
 #include <QtGui/qwindowdefs.h>
 #include <functional>
+#include <memory>
 
 class QObject;
+class QString;
 
 // 捕获、遮挡和放置共用原生窗口拓扑；坐标为物理像素，不可变快照可安全交给工作线程。
 namespace NativeWindows {
@@ -26,6 +28,7 @@ struct HiddenWindow {
 };
 using HiddenWindows = QVector<HiddenWindow>;
 Stack snapshot();
+QRect visibleFrameBounds(WId id);
 const Stack& cachedStack(); // 仅界面线程调用，每帧最多枚举一次。
 void invalidate();
 int indexOf(const Stack& stack, WId id);
@@ -39,6 +42,9 @@ bool isCaptureCandidate(WId id);
 bool isSystemCaptureActive();
 // 临时隐藏可见且未最小化的应用窗口，保留指定组件和系统桌面宿主。
 HiddenWindows hideApplicationWindows(const QSet<WId>& preservedWindows);
+// UI-thread only. Windows are restored when the last holder releases the session.
+class ExternalWindowHiding;
+[[nodiscard]] std::shared_ptr<ExternalWindowHiding> hideExternalApplicationWindows();
 bool isApplicationWindowHidden(WId id);
 bool restoreApplicationWindow(WId id);
 void restoreApplicationWindows(const HiddenWindows& windows);
@@ -47,5 +53,7 @@ WId desktopInsertAfter(WId id);
 bool isAtDesktopLayer(WId id, const QSet<WId>& desktopWidgets);
 void placeDragging(WId id, WId panelAbove = 0);
 bool isTopmost(WId id);
+std::unique_ptr<QWindow> createWindowShadow(const QString &name);
+void synchronizeWindowShadow(QWindow &shadow, QWindow &owner);
 void observeTopology(QObject* context, std::function<void()> changed, bool externalOnly = false);
 }

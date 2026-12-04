@@ -22,6 +22,7 @@ public:
     bool activateExisting();
     Q_INVOKABLE bool openWindow(const QString &path = QString());
     bool revealFile(const QString &path);
+    bool search(const QString &query, const QString &folder = {});
     ExplorerWindowActivation prepareExplorerWindow(const ExplorerWindowState &state);
     Q_INVOKABLE void releaseWindow(QQuickWindow *window);
     Q_INVOKABLE void registerWindow(QQuickWindow *window);

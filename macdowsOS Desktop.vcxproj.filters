@@ -204,6 +204,10 @@
     <QtMoc Include="src/shell/menubarwindow.h" />
     <ClCompile Include="src/shell/searchpanel.cpp" />
     <ClInclude Include="src/shell/searchpanel.h" />
+    <ClCompile Include="src/shell/spotlightanswer.cpp" />
+    <ClInclude Include="src/shell/spotlightanswer.h" />
+    <ClCompile Include="src/shell/searchquery.cpp" />
+    <ClInclude Include="src/shell/searchquery.h" />
     <ClCompile Include="src/shell/shellsurface.cpp" />
     <ClInclude Include="src/shell/shellsurface.h" />
   </ItemGroup>

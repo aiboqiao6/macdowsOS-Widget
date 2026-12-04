@@ -48,16 +48,19 @@ bool DesktopWidget::nativeEvent(const QByteArray& eventType, void* message, qint
 }
 void DesktopWidget::resizeEvent(QResizeEvent* event) {
     LiquidGlassWidget::resizeEvent(event);
+    updateCardGeometry();
     if (m_customView) {
-        m_customView->setGeometry(WidgetGeometry::customLayout(size(), m_widgetScale).content.toRect());
-        m_customView->setContentScale(m_widgetScale);
+        const qreal scale = cardPaintScale();
+        m_customView->setGeometry(WidgetGeometry::customLayout(size(), scale).content.toRect());
+        m_customView->setContentScale(scale);
     }
 }
 void DesktopWidget::applyCustomContent() {
     if (m_cardKind != CardKind::Custom || m_previewOnly) return;
     if (!m_customView) m_customView = new HtmlWidgetView(this);
-    m_customView->setGeometry(WidgetGeometry::customLayout(size(), m_widgetScale).content.toRect());
-    m_customView->setContentScale(m_widgetScale);
+    const qreal scale = cardPaintScale();
+    m_customView->setGeometry(WidgetGeometry::customLayout(size(), scale).content.toRect());
+    m_customView->setContentScale(scale);
     m_customView->setDocument(CustomWidgets::sandboxedDocument(m_custom));
     m_customView->show();
     setToolTip(m_custom.name + QStringLiteral(" · 拖动顶部移动 · 双击顶部编辑"));

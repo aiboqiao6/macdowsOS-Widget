@@ -483,6 +483,17 @@ QString FileLocations::normalizeFolder(const QString &value)
     return QUrl::fromLocalFile(info.absoluteFilePath()).toString();
 }
 
+QString FileLocations::iCloudDriveFolder()
+{
+    const QDir home = QDir::home();
+    for (const auto *name : {"iCloud Drive", "iCloudDrive"}) {
+        const QString path = home.filePath(QString::fromLatin1(name));
+        if (QFileInfo(path).isDir())
+            return path;
+    }
+    return {};
+}
+
 QString FileLocations::computerUrl()
 {
     return QStringLiteral("computer:/");

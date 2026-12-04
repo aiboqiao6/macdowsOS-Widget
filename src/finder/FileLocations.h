@@ -37,6 +37,7 @@ public:
     Q_INVOKABLE static QString computerUrl();
     Q_INVOKABLE static QString trashUrl();
     static QVariantList volumeLocations();
+    static QString iCloudDriveFolder();
     Q_INVOKABLE QString recentUrl() const;
     Q_INVOKABLE QStringList recentFolders() const;
     Q_INVOKABLE QString recentFolderLabel(const QUrl &url) const;

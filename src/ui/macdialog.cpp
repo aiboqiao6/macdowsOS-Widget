@@ -10,6 +10,7 @@
 #include "rendering/liquidglasswidget.h"
 #include "shell/shellpreferences.h"
 #include <QTimer>
+#include <QChronoTimer>
 
 #include <QApplication>
 #include <QComboBox>
@@ -411,8 +412,12 @@ class MacAlertSurface final : public QtGlassFlowScene {
         setAnimationEnabled(false);
         setLiquidGlassSurface(LiquidGlassStyle::Surface::Alert);
         m_object = addGlassObject({}, host->size());
-        m_timer.setInterval(33);
-        connect(&m_timer, &QTimer::timeout, this, [this] { refreshBackdrop(); });
+        m_timer.setInterval(displayFrameInterval(screen()));
+        m_timer.setTimerType(Qt::PreciseTimer);
+        connect(this, &QtGlassFlowScene::displayCadenceChanged, this, [this] {
+            m_timer.setInterval(displayFrameInterval(screen()));
+        });
+        connect(&m_timer, &QChronoTimer::timeout, this, [this] { refreshBackdrop(); });
         host->installEventFilter(this);
         connect(ShellPreferences::instance(), &ShellPreferences::changed, this,
                 [this](const QString &key) {
@@ -427,8 +432,7 @@ class MacAlertSurface final : public QtGlassFlowScene {
     void synchronizeMaterial() {
         reloadMaterialFromSettings(m_host->property("settingsDark").toBool(), true);
         AppSettings settings;
-        const float scale =
-            qBound(.5f, settings.value("performance/renderScale", .6).toFloat(), 1.5f);
+        const float scale = qBound(.5f, settings.value("performance/renderScale", .6).toFloat(), 1.5f);
         const bool scaleChanged = !qFuzzyCompare(scale, renderScale());
         setRenderScale(scale);
         setImageAntialiasingEnabled(settings.value("appearance/imageAntialiasing", true).toBool());
@@ -503,9 +507,8 @@ class MacAlertSurface final : public QtGlassFlowScene {
         m_pending = false;
         m_cache.clear();
         m_last = {};
-        m_unchanged = 0;
         m_frameAvailable = false;
-        m_timer.setInterval(m_frameNotificationsActive ? 100 : 33);
+        m_timer.setInterval(displayFrameInterval(screen()));
         QTimer::singleShot(0, this, [this] { refreshBackdrop(); });
     }
     void refreshBackdrop() {
@@ -528,7 +531,10 @@ class MacAlertSurface final : public QtGlassFlowScene {
                     resetBackdrop();
                     return;
                 }
-                QImage image = m_cache.merge(std::move(frame));
+                const qreal scale = frame.scale;
+                QImage image = m_cache.merge(std::move(frame), [area, scale] {
+                    return LiquidGlassWidget::desktopWallpaper(area, scale);
+                });
                 if (image.isNull())
                     return;
                 LiquidGlassWidget::compositeDesktopGlass(image, area, id);
@@ -537,8 +543,6 @@ class MacAlertSurface final : public QtGlassFlowScene {
                     m_last = image;
                     setBackgroundImage(image);
                 }
-                m_unchanged = changed ? 0 : qMin(6, m_unchanged + 1);
-                m_timer.setInterval(m_frameNotificationsActive || m_unchanged >= 6 ? 100 : 33);
                 if (m_frameAvailable)
                     QTimer::singleShot(0, this, [this, generation] {
                         if (generation == m_generation && m_frameAvailable) refreshBackdrop();
@@ -547,13 +551,13 @@ class MacAlertSurface final : public QtGlassFlowScene {
             1, true);
     }
     MacDialog *m_host;
-    QTimer m_timer;
+    QChronoTimer m_timer;
     DesktopCapture::Cache m_cache;
     QImage m_last;
     quint64 m_generation = 0;
     bool m_pending = false;
     bool m_frameNotificationsActive = false, m_frameAvailable = false;
-    int m_object = -1, m_unchanged = 0;
+    int m_object = -1;
 };
 
 MacDialog::MacDialog(QWidget *parent, Qt::WindowFlags type, Presentation presentation)

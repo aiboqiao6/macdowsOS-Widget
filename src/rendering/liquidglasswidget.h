@@ -56,11 +56,14 @@ public:
     void setDesktopCaptureEnabled(bool enabled);
     bool desktopCaptureEnabled() const { return m_desktopCaptureEnabled; }
     void setDesktopLayerEnabled(bool enabled) { m_desktopLayerEnabled = enabled; }
+    bool desktopLayerEnabled() const { return m_desktopLayerEnabled; }
 
 
 protected:
     void setPanelWindow() { m_panelWindow = true; }
     static void preparePanelOpening();
+    void captureOpeningBackdrop();
+    void refreshDisplayBackdrop(bool enableCapture = false);
     bool windowDragging() const { return m_dragging; }
     bool captureExclusionAvailable() const { return m_captureExcluded; }
     // 供截图检测与回归测试切换采样状态。
@@ -72,9 +75,7 @@ protected:
     virtual void windowDragFinished() {}
     // 组件可选择静止时仅采样壁纸，拖动时再合成实时下层画面。
     virtual bool wallpaperOnlyWhenIdle() const { return false; }
-    // 拖动卡片期间普通应用窗口隐藏，可直接裁剪壁纸与下层玻璃以保持刷新速度。
-    virtual bool directBackdropDuringDrag() const { return false; }
-    static bool desktopDragActive();
+    virtual QRect backdropContentRect() const { return rect(); }
     // 按窗口所在显示器计算刷新间隔，供所有玻璃宿主复用。
     int activeDisplayInterval() const;
     bool event(QEvent* event) override;
@@ -93,18 +94,19 @@ private:
     bool rebuildWallpaperCanvas(QScreen* screen);
     // 壁纸换代后丢弃所有基于旧壁纸的缓存，并让暂停的卡片立即重绘。
     void invalidateWallpaperBackdrop();
+    void clearBackdropCache();
     QImage wallpaperBackdrop(const QRect& area, qreal scale);
     void updateRefreshRate();
     bool hasOverlappingDesktopWidget() const;
     void refreshBackdropTopology();
     void updateCaptureExclusion(bool resetBackdrop = true);
     void updateSystemCaptureMode();
-    bool captureCompositedBackdrop(QScreen* screen);
-    void updateCompositeCrop();
+    void refreshDesktopBackdrop(bool displayTick);
+    bool captureCompositedBackdrop(QScreen* screen, bool displayTick);
+    void updateCompositeCrop(bool captureCompleted = false);
     QRect backdropCaptureArea() const;
     void setCompositedBackdrop(const QImage& image, const QRect& area);
     static void queueCompositeRefresh();
-    static void refreshDragRendering();
     bool fullyOccluded() const;
     static void compositeGlassWindows(QImage& image, const QRect& area,
                                       const LiquidGlassWidget* excluded, WId target = 0);
@@ -142,15 +144,14 @@ private:
     QRect m_lastCropArea;
     quint64 m_lastCropSceneRevision = 0;
     bool m_lastCropHadLayers = false;
-    int m_unchangedCaptures = 0;
+    bool m_lastCropHadOwnWindows = false;
     QImage m_lastCompositedBackdrop;
     QRect m_lastBackdropRect;
     QElapsedTimer m_compositeCaptureClock;
-    QRect m_lastCompositeGeometry;
     QPoint m_dragOffset;
     QPoint m_pressPosition;
     bool m_dragPending = false;
-    QTimer* m_backdropTimer = nullptr;
+    QChronoTimer* m_backdropTimer = nullptr;
     QTimer* m_captureMonitorTimer = nullptr;
     QImage m_wallpaperCanvas;
     QString m_wallpaperSignature;

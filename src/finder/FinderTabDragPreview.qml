@@ -32,7 +32,7 @@ Window {
     y: Math.round(anchorPoint.y - height / 2)
 
     function returnTo(point) {
-        if (!visible || !FinderAppearance.motion) {
+        if (!visible) {
             destroy()
             return
         }
@@ -51,7 +51,7 @@ Window {
         onFinished: preview.destroy()
     }
     Behavior on blend {
-        enabled: FinderAppearance.motion && preview.visible
+        enabled: preview.visible
         NumberAnimation { duration: preview.transitionDuration; easing.type: Easing.Linear }
     }
 

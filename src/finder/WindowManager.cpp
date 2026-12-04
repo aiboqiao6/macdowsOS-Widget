@@ -83,11 +83,27 @@ bool WindowManager::openWindow(const QString &path)
     return showWindow(createWindow(folder));
 }
 
+bool WindowManager::search(const QString &query, const QString &folder)
+{
+    if (query.trimmed().isEmpty())
+        return false;
+    const bool computer = folder.isEmpty();
+    const QString path = computer ? FileLocations().homeUrl() : FileLocations::normalizeFolder(folder);
+    const QVariantMap tab{{QStringLiteral("path"), path},
+                          {QStringLiteral("search"), query},
+                          {QStringLiteral("searchComputer"), computer},
+                          {QStringLiteral("searchExpanded"), true},
+                          {QStringLiteral("recursiveSearch"), true}};
+    return showWindow(createWindow(path, {tab}));
+}
+
 bool WindowManager::revealFile(const QString &path)
 {
     const QFileInfo file(path);
-    if (!file.isFile() && !file.isSymLink())
+    if (!file.isFile() && !file.isDir() && !file.isSymLink())
         return false;
+    if (file.isRoot())
+        return openWindow(file.absoluteFilePath());
     const QString folder = FileLocations().normalizeFolder(file.absolutePath());
     const QStringList selection{QUrl::fromLocalFile(file.absoluteFilePath()).toString()};
     const QVariantMap tab{{QStringLiteral("path"), folder},

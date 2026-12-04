@@ -22,6 +22,7 @@
 #include <QTimer>
 #include <QQuickWindow>
 #include <QQuickStyle>
+#include <QSurfaceFormat>
 
 #ifdef Q_OS_WIN
 #  ifndef NOMINMAX
@@ -42,6 +43,9 @@ int main(int argc, char* argv[])
 #endif
     QQuickStyle::setStyle(QStringLiteral("Basic"));
     QQuickWindow::setDefaultAlphaBuffer(true);
+    auto surfaceFormat = QSurfaceFormat::defaultFormat();
+    surfaceFormat.setSwapInterval(1);
+    QSurfaceFormat::setDefaultFormat(surfaceFormat);
     QApplication app(argc, argv);
     QCommandLineParser parser;
     parser.setApplicationDescription(QStringLiteral("macdowsOS Desktop"));
@@ -165,7 +169,7 @@ int main(int argc, char* argv[])
         const AppSettings saved;
         RenderDiagnostics::write("render.settings", QString("renderScale=%1 liveBackdrop=%2 lowPower=%3 mouseThrough=%4 material=liquidGlass fontSmoothing=%5")
             .arg(saved.value("performance/renderScale").toDouble())
-            .arg(saved.value("appearance/liveBackdrop").toBool())
+            .arg(true)
             .arg(saved.value("interaction/lowPowerRefresh").toBool())
             .arg(saved.value("interaction/mouseThrough").toBool())
             .arg(saved.value("appearance/fontSmoothing").toInt()));
@@ -187,7 +191,6 @@ int main(int argc, char* argv[])
     if (firstRun)
         QTimer::singleShot(0, &app, &DesktopWidget::showSettingsDialog);
     auto* desktop = new DesktopController(&app);
-    desktop->start();
     activation.setHandler([desktop](const FinderActivation::Request &request) {
         if (!request.revealFile.isEmpty())
             desktop->revealFinderFile(request.revealFile);
@@ -198,6 +201,10 @@ int main(int argc, char* argv[])
         auto *integration = WindowsIntegration::instance();
         if (!parser.isSet(QStringLiteral("no-finder-takeover")) && !integration->applyStartupDefault())
             qWarning().noquote() << integration->lastError();
+    }
+    desktop->start();
+    if (app.property("finderActivationReady").toBool()) {
+        auto *integration = WindowsIntegration::instance();
         integration->startExplorerRouting([desktop](const ExplorerWindowState &state) {
             return desktop->prepareExplorerWindow(state);
         });

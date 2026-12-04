@@ -132,6 +132,20 @@
         <file alias="spotify.png">src/shell/assets/dock/spotify.png</file>
         <file alias="steam.png">src/shell/assets/dock/steam.png</file>
         <file alias="telegram.png">src/shell/assets/dock/telegram.png</file>
+        <file alias="trash-full.png">src/shell/assets/dock/trash-full.png</file>
+        <file alias="trash.png">src/shell/assets/dock/trash.png</file>
+        <file alias="stack-open-bottom-light.png">src/shell/assets/dock/stack-open-bottom-light.png</file>
+        <file alias="stack-open-bottom-dark.png">src/shell/assets/dock/stack-open-bottom-dark.png</file>
+        <file alias="stack-open-left-light.png">src/shell/assets/dock/stack-open-left-light.png</file>
+        <file alias="stack-open-left-dark.png">src/shell/assets/dock/stack-open-left-dark.png</file>
+        <file alias="stack-open-right-light.png">src/shell/assets/dock/stack-open-right-light.png</file>
+        <file alias="stack-open-right-dark.png">src/shell/assets/dock/stack-open-right-dark.png</file>
+        <file alias="trash-dark.png">src/shell/assets/dock/trash-dark.png</file>
+        <file alias="trash-full-dark.png">src/shell/assets/dock/trash-full-dark.png</file>
+        <file alias="trash-full-clear.png">src/shell/assets/dock/trash-full-clear.png</file>
+        <file alias="trash-sdf.png">src/shell/assets/dock/trash-sdf.png</file>
+        <file alias="trash-tint-background.png">src/shell/assets/dock/trash-tint-background.png</file>
+        <file alias="trash-tint-foreground.png">src/shell/assets/dock/trash-tint-foreground.png</file>
         <file alias="vscode.png">src/shell/assets/dock/vscode.png</file>
         <file alias="wechat.png">src/shell/assets/dock/wechat.png</file>
         <file alias="whatsapp.png">src/shell/assets/dock/whatsapp.png</file>
@@ -151,6 +165,8 @@
     </qresource>
     <qresource prefix="/fonts">
         <file alias="pingfang0.ttf">assets/fonts/pingfang0.ttf</file>
+        <file alias="sfns-menu.ttf">assets/fonts/sfns-menu.ttf</file>
+        <file alias="pingfang-ui-menu.ttf">assets/fonts/pingfang-ui-menu.ttf</file>
     </qresource>
     <qresource prefix="/">
         <file alias="weather/00.png">assets/weather/00.png</file>

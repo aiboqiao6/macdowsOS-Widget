@@ -2,6 +2,7 @@
 #include "FileFilterModel.h"
 #include "FileLocations.h"
 #include "shell/shellappearance.h"
+#include "shell/searchquery.h"
 
 #include <QQmlEngine>
 #include <QUrl>
@@ -97,7 +98,8 @@ QPair<int, QString> fileKind(bool directory, const QString &suffix)
     return {7, QStringLiteral("其他")};
 }
 
-SearchResult loadRecent(const QString &path, const QString &query, bool hidden, const FinderSearchState &state)
+SearchResult loadRecent(const QString &path, const DesktopSearch::Query &query, bool hidden,
+                        const FinderSearchState &state)
 {
     SearchResult result;
     const QFileInfo root(path);
@@ -111,7 +113,8 @@ SearchResult loadRecent(const QString &path, const QString &query, bool hidden, 
     while (!state.cancelled && iterator.hasNext()) {
         const QFileInfo shortcut(iterator.next());
         const QFileInfo target(shortcut.symLinkTarget());
-        if (target.isFile() && (hidden || !target.isHidden()) && target.fileName().contains(query, Qt::CaseInsensitive)) {
+        if (target.isFile() && (hidden || !target.isHidden())
+            && (query.matchFileName(target) != DesktopSearch::NoMatch || query.matchesLocalFile(target))) {
             const auto opened = shortcutTimestamp(shortcut.absoluteFilePath());
             const auto key = target.absoluteFilePath();
             const auto cached = targets.constFind(key);
@@ -240,7 +243,7 @@ void FileFilterModel::setSearchComputer(bool computer)
 
 bool FileFilterModel::requiresBackgroundSearch() const
 {
-    return m_searchKind >= 0 || ((m_searchComputer || m_recursiveSearch) && !m_searchText.isEmpty());
+    return m_searchKind >= 0 || !m_searchText.trimmed().isEmpty();
 }
 
 void FileFilterModel::setRecursiveSearch(bool recursive)
@@ -264,8 +267,8 @@ void FileFilterModel::scheduleSearch()
         emit searchStateChanged();
         return;
     }
-    // Apply the literal filename filter only after the directory reset completes.
-    setFilterFixedString(m_searchText);
+    // Search results already match by name or content. Bypass the directory's filename filter.
+    setFilterFixedString(m_searching ? QString{} : m_searchText.trimmed());
     if (m_searching || (m_computer && m_directoryModel)) {
         if (m_results->rowCount())
             m_results->removeRows(0, m_results->rowCount());
@@ -336,8 +339,9 @@ void FileFilterModel::startSearch()
     watcher->setFuture(promise->future());
     QThreadPool::globalInstance()->start([promise, state, path, query, kind, recursive, hidden, recent, computerScope] {
         promise->start();
+        const DesktopSearch::Query terms(query, DesktopSearch::Query::Syntax::Metadata);
         if (recent) {
-            promise->addResult(loadRecent(path, query, hidden, *state));
+            promise->addResult(loadRecent(path, terms, hidden, *state));
             promise->finish();
             return;
         }
@@ -361,6 +365,21 @@ void FileFilterModel::startSearch()
         QElapsedTimer elapsed;
         elapsed.start();
         qsizetype scanned = 0;
+        const auto kindMatches = [kind](const QFileInfo &info) {
+            return kind < 0 || fileKind(info.isDir(), info.suffix().toLower()).first == kind;
+        };
+        QSet<QString> included;
+        const QStringList indexed = DesktopSearch::indexedContentPaths(roots, terms, recursive,
+                                                                         50000, state->cancelled);
+        for (const QString &path : indexed) {
+            if (state->cancelled)
+                break;
+            const QFileInfo info(path);
+            if (info.isFile() && (hidden || !info.isHidden()) && kindMatches(info)) {
+                included.insert(DesktopSearch::pathKey(path));
+                result.entries.append(entryForFile(info));
+            }
+        }
         bool openedRoot = false;
         for (const QString &root : roots) {
             if (state->cancelled || result.incomplete)
@@ -375,8 +394,9 @@ void FileFilterModel::startSearch()
             while (!state->cancelled && iterator.hasNext()) {
                 iterator.next();
                 const auto info = iterator.fileInfo();
-                if (info.fileName().contains(query, Qt::CaseInsensitive)
-                    && (kind < 0 || fileKind(info.isDir(), info.suffix().toLower()).first == kind))
+                if (kindMatches(info) && !included.contains(DesktopSearch::pathKey(info.absoluteFilePath()))
+                    && (terms.matchFileName(info) != DesktopSearch::NoMatch
+                        || (!computerScope && terms.matchesLocalFile(info))))
                     result.entries.append(entryForFile(info));
                 // Resource limits, never silent truncation of a successful search.
                 if (++scanned >= 2000000 || result.entries.size() >= 50000 || elapsed.elapsed() >= 30000) {
@@ -385,7 +405,7 @@ void FileFilterModel::startSearch()
                 }
             }
         }
-        result.unavailable = !openedRoot;
+        result.unavailable = result.entries.isEmpty() && !openedRoot;
         promise->addResult(std::move(result));
         promise->finish();
     });

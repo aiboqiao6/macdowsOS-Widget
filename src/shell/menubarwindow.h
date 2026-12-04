@@ -7,12 +7,14 @@
 #include <QPointer>
 #include <QTimer>
 #include <QVariantAnimation>
+#include <optional>
 class ApplicationCatalog;
 class WindowModel;
 class SystemControls;
 class LiquidGlassMenu;
 class QDragEnterEvent;
 class QDropEvent;
+class QQuickWindow;
 class MenuBarWindow final : public ShellSurface {
     Q_OBJECT
   public:
@@ -45,6 +47,10 @@ class MenuBarWindow final : public ShellSurface {
     bool nativeEvent(const QByteArray &, void *, qintptr *) override;
 
   private:
+    void presentMenu(const QString &name, const QPoint &point, const QVariantMap &updatedFinderContext);
+    QVariantMap finderMenuContext(QQuickWindow *owner, const QString &name) const;
+    void loadFinderMenuDetails(const QString &name, const QString &path, const QPointer<QQuickWindow> &owner,
+                               const std::function<void(const QString &)> &dispatch);
     friend class WidgetRegression;
     void rebuild();
     void refreshTray();
@@ -93,7 +99,14 @@ class MenuBarWindow final : public ShellSurface {
     QString m_time, m_application, m_openMenu, m_controlItem;
     QHash<QString, QRectF> m_items;
     LiquidGlassMenu *m_menu = nullptr;
+    QPointer<QQuickWindow> m_finderMenuWindow;
+    QVariantMap m_finderMenuContext;
+    QTimer m_finderMenuRefresh;
     quint64 m_menuTrackingRevision = 0;
+    QPoint m_menuPointer;
+    bool m_menuMotionQueued = false;
+    bool m_menuPressHandled = false;
+    std::optional<quint64> m_popupTitlePress;
     quintptr m_menuOwner = 0;
     quint32 m_menuOwnerProcess = 0;
     bool m_registered = false, m_applying = false, m_hidden = false;

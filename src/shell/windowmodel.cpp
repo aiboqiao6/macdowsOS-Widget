@@ -13,20 +13,34 @@
 #include <QEvent>
 #include <QtMath>
 #include <algorithm>
+#include <cstring>
 #include <QtConcurrent/QtConcurrentRun>
 #ifdef Q_OS_WIN
 #include <qt_windows.h>
 #include <dwmapi.h>
+#include <appmodel.h>
+#include <propkey.h>
+#include <propsys.h>
 #include <psapi.h>
 #include <shlobj.h>
+#include <shobjidl.h>
+#include <wrl/client.h>
 #pragma comment(lib, "dwmapi.lib")
 #endif
 namespace {
+constexpr int stageAdmissionMs = 180;
+
 bool sameApp(const QString &a, const QString &b) {
     const QString left = a == "builtin:settings" ? QCoreApplication::applicationFilePath() : a;
     const QString right = b == "builtin:settings" ? QCoreApplication::applicationFilePath() : b;
     return !left.isEmpty() && QDir::fromNativeSeparators(left).compare(
                                  QDir::fromNativeSeparators(right), Qt::CaseInsensitive) == 0;
+}
+bool sameStageApp(const DesktopWindow &a, const DesktopWindow &b) {
+    if (!a.userModelId.isEmpty() || !b.userModelId.isEmpty())
+        return !a.userModelId.isEmpty() && a.userModelId.compare(b.userModelId, Qt::CaseInsensitive) == 0;
+    return sameApp(a.executable, b.executable) || (a.executable.isEmpty() && b.executable.isEmpty()
+                                                  && a.process && a.process == b.process);
 }
 // Resolve Qt ownership on the UI thread; background scans receive only HWND values.
 QSet<quintptr> ownedApplicationWindows() {
@@ -43,6 +57,67 @@ QSet<quintptr> ownedApplicationWindows() {
     return result;
 }
 #ifdef Q_OS_WIN
+QString monitorDeviceName(HMONITOR monitor) {
+    MONITORINFOEXW info{};
+    info.cbSize = sizeof(info);
+    return GetMonitorInfoW(monitor, &info) ? QString::fromWCharArray(info.szDevice).toCaseFolded() : QString();
+}
+
+struct VirtualDesktopState {
+    QUuid current;
+    QSet<QUuid> available;
+};
+
+QByteArray readVirtualDesktopValue(const QString &path, const wchar_t *name) {
+    DWORD size = 0;
+    const auto key = reinterpret_cast<const wchar_t *>(path.utf16());
+    if (RegGetValueW(HKEY_CURRENT_USER, key, name, RRF_RT_REG_BINARY, nullptr, nullptr, &size) != ERROR_SUCCESS
+        || !size || size % sizeof(GUID) != 0)
+        return {};
+    QByteArray value(size, Qt::Uninitialized);
+    if (RegGetValueW(HKEY_CURRENT_USER, key, name, RRF_RT_REG_BINARY, nullptr, value.data(), &size) != ERROR_SUCCESS)
+        return {};
+    value.truncate(size);
+    return value;
+}
+
+QUuid desktopGuid(const char *bytes) {
+    GUID guid{};
+    std::memcpy(&guid, bytes, sizeof(guid));
+    return QUuid(guid);
+}
+
+VirtualDesktopState virtualDesktopState(bool includeAvailable = false) {
+    // IVirtualDesktopManager can query a window's membership. The Explorer
+    // values identify the active desktop even when it has no application HWND.
+    const QString explorer = QStringLiteral("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\");
+    const QString path = explorer + QStringLiteral("VirtualDesktops");
+    auto current = readVirtualDesktopValue(path, L"CurrentVirtualDesktop");
+    if (current.size() != qsizetype(sizeof(GUID))) {
+        DWORD session = 0;
+        if (ProcessIdToSessionId(GetCurrentProcessId(), &session)) {
+            const auto sessionPath = explorer + QStringLiteral("SessionInfo\\%1\\VirtualDesktops").arg(session);
+            current = readVirtualDesktopValue(sessionPath, L"CurrentVirtualDesktop");
+        }
+    }
+    VirtualDesktopState state;
+    if (current.size() == qsizetype(sizeof(GUID)))
+        state.current = desktopGuid(current.constData());
+    if (includeAvailable || state.current.isNull()) {
+        const auto desktops = readVirtualDesktopValue(path, L"VirtualDesktopIDs");
+        for (qsizetype offset = 0; offset + qsizetype(sizeof(GUID)) <= desktops.size(); offset += sizeof(GUID)) {
+            const auto id = desktopGuid(desktops.constData() + offset);
+            if (!id.isNull())
+                state.available.insert(id);
+        }
+        if (state.current.isNull() && state.available.size() == 1)
+            state.current = *state.available.cbegin();
+        if (!state.available.contains(state.current))
+            state.available.clear();
+    }
+    return state;
+}
+
 HWND desktopList() {
     HWND found = nullptr;
     EnumWindows(
@@ -61,15 +136,27 @@ HWND desktopList() {
 #endif
 } // namespace
 QVector<DesktopWindow> WindowModel::enumerate(const QSet<quintptr> &ownedWindows) {
+    return enumerateCurrent(ownedWindows, false);
+}
+
+QVector<DesktopWindow> WindowModel::enumerateCurrent(const QSet<quintptr> &ownedWindows, bool checkWorkspaces) {
     QVector<DesktopWindow> result;
 #ifdef Q_OS_WIN
+    struct Apartment {
+        HRESULT initialization;
+        ~Apartment() { if (SUCCEEDED(initialization)) CoUninitialize(); }
+    } apartment{checkWorkspaces ? CoInitializeEx(nullptr, COINIT_MULTITHREADED) : E_FAIL};
+    Microsoft::WRL::ComPtr<IVirtualDesktopManager> desktops;
+    if (SUCCEEDED(apartment.initialization) || apartment.initialization == RPC_E_CHANGED_MODE)
+        CoCreateInstance(CLSID_VirtualDesktopManager, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(desktops.GetAddressOf()));
     struct Context {
         QVector<DesktopWindow> *out;
         HWND active;
         DWORD self;
         const QSet<quintptr> *owned;
+        IVirtualDesktopManager *desktops;
     };
-    Context context{&result, GetForegroundWindow(), GetCurrentProcessId(), &ownedWindows};
+    Context context{&result, GetForegroundWindow(), GetCurrentProcessId(), &ownedWindows, desktops.Get()};
     EnumWindows(
         [](HWND handle, LPARAM parameter) -> BOOL {
             auto *c = reinterpret_cast<Context *>(parameter);
@@ -97,6 +184,10 @@ QVector<DesktopWindow> WindowModel::enumerate(const QSet<quintptr> &ownedWindows
             if (klass == "Progman" || klass == "WorkerW" || klass == "Shell_TrayWnd" ||
                 klass == "Shell_SecondaryTrayWnd")
                 return TRUE;
+            BOOL onCurrentDesktop = TRUE;
+            if (c->desktops && SUCCEEDED(c->desktops->IsWindowOnCurrentVirtualDesktop(handle, &onCurrentDesktop))
+                && !onCurrentDesktop)
+                return TRUE;
             wchar_t title[2048]{};
             GetWindowTextW(handle, title, 2048);
             DesktopWindow w;
@@ -109,12 +200,42 @@ QVector<DesktopWindow> WindowModel::enumerate(const QSet<quintptr> &ownedWindows
                 DWORD size = 32768;
                 if (QueryFullProcessImageNameW(process, 0, file, &size))
                     w.executable = QString::fromWCharArray(file, size);
+                if (!owned) {
+                    wchar_t identity[APPLICATION_USER_MODEL_ID_MAX_LENGTH + 1]{};
+                    UINT32 length = DWORD(std::size(identity));
+                    if (GetApplicationUserModelId(process, &length, identity) == ERROR_SUCCESS)
+                        w.userModelId = QString::fromWCharArray(identity);
+                }
                 CloseHandle(process);
+            }
+            if (!owned && w.userModelId.isEmpty()
+                && w.executable.endsWith(QStringLiteral("ApplicationFrameHost.exe"), Qt::CaseInsensitive)) {
+                Microsoft::WRL::ComPtr<IPropertyStore> properties;
+                if (SUCCEEDED(SHGetPropertyStoreForWindow(handle, IID_PPV_ARGS(&properties)))) {
+                    PROPVARIANT identity{};
+                    if (SUCCEEDED(properties->GetValue(PKEY_AppUserModel_ID, &identity))
+                        && identity.vt == VT_LPWSTR && identity.pwszVal)
+                        w.userModelId = QString::fromWCharArray(identity.pwszVal);
+                    PropVariantClear(&identity);
+                }
             }
             RECT rect{};
             GetWindowRect(handle, &rect);
             w.bounds = QRect(rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top);
             w.minimized = IsIconic(handle);
+            w.display = monitorDeviceName(MonitorFromWindow(handle, MONITOR_DEFAULTTONEAREST));
+            if (!w.minimized) {
+                w.visibleFrame = NativeWindows::visibleFrameBounds(w.id);
+                MONITORINFO info{sizeof(info)};
+                const auto monitor = MonitorFromWindow(handle, MONITOR_DEFAULTTONULL);
+                if (GetMonitorInfoW(monitor, &info)) {
+                    const auto &r = info.rcMonitor;
+                    const QRect screen(r.left, r.top, r.right - r.left, r.bottom - r.top);
+                    const auto frame = w.visibleFrame.isEmpty() ? w.bounds : w.visibleFrame;
+                    w.fullscreen = !(GetWindowLongPtrW(handle, GWL_STYLE) & WS_CAPTION)
+                        && !IsZoomed(handle) && frame.adjusted(-1, -1, 1, 1).contains(screen);
+                }
+            }
             w.active = false;
             DWORD_PTR icon = 0;
             SendMessageTimeoutW(handle, WM_GETICON, ICON_SMALL2, 0, SMTO_ABORTIFHUNG | SMTO_BLOCK,
@@ -128,9 +249,22 @@ QVector<DesktopWindow> WindowModel::enumerate(const QSet<quintptr> &ownedWindows
         },
         reinterpret_cast<LPARAM>(&context));
     resolveActiveWindow(result, reinterpret_cast<quintptr>(context.active));
+#else
+    Q_UNUSED(ownedWindows);
+    Q_UNUSED(checkWorkspaces);
 #endif
     return result;
 }
+QString WindowModel::stageDisplay(const QScreen *screen) {
+    if (!screen)
+        return {};
+#ifdef Q_OS_WIN
+    if (const auto *native = screen->nativeInterface<QNativeInterface::QWindowsScreen>())
+        return monitorDeviceName(native->handle());
+#endif
+    return screen->name().toCaseFolded();
+}
+
 void WindowModel::resolveActiveWindow(QVector<DesktopWindow> &windows, quintptr foreground) {
     for (auto &window : windows) window.active = false;
 #ifdef Q_OS_WIN
@@ -162,6 +296,9 @@ WindowModel::WindowModel(QObject *parent, bool autoTrack) : QObject(parent) {
     m_verify.setInterval(2500);
     m_verify.setTimerType(Qt::VeryCoarseTimer);
     connect(&m_verify, &QTimer::timeout, this, &WindowModel::refresh);
+    m_stageAdmission.setSingleShot(true);
+    m_stageAdmission.setTimerType(Qt::PreciseTimer);
+    connect(&m_stageAdmission, &QTimer::timeout, this, &WindowModel::refresh);
     if (autoTrack) {
         m_verify.start();
         qApp->installEventFilter(this);
@@ -169,14 +306,22 @@ WindowModel::WindowModel(QObject *parent, bool autoTrack) : QObject(parent) {
     connect(&m_scan, &QFutureWatcherBase::finished, this, [this] {
         auto snapshot = m_scan.result();
         bool shellForeground = false;
+        QSet<QUuid> availableWorkspaces;
 #ifdef Q_OS_WIN
+        const auto state = virtualDesktopState(true);
+        if (snapshot.workspace != state.current) {
+            m_again = false;
+            QTimer::singleShot(50, this, &WindowModel::refresh);
+            return;
+        }
+        availableWorkspaces = state.available;
         DWORD process = 0;
         const HWND foreground = GetForegroundWindow();
         GetWindowThreadProcessId(foreground, &process);
-        resolveActiveWindow(snapshot, reinterpret_cast<quintptr>(foreground));
+        resolveActiveWindow(snapshot.windows, reinterpret_cast<quintptr>(foreground));
         shellForeground = process == GetCurrentProcessId();
 #endif
-        acceptSnapshot(std::move(snapshot), shellForeground);
+        acceptSnapshot(std::move(snapshot.windows), shellForeground, snapshot.workspace, availableWorkspaces);
         if (m_again) {
             m_again = false;
             QTimer::singleShot(50, this, &WindowModel::refresh);
@@ -184,26 +329,63 @@ WindowModel::WindowModel(QObject *parent, bool autoTrack) : QObject(parent) {
     });
     connect(ShellPreferences::instance(), &ShellPreferences::changed, this,
             [this](const QString &key) {
-                if (key == "shell/motion" && !ShellPreferences::instance()->motion())
-                    DesktopWindowMotion::cancelAll(true);
-                if (m_nativeTakeover && (key.isEmpty() || key == "shell/motion" || key == "shell/dock/enabled"
+                if (m_nativeTakeover && (key.isEmpty() || key == "shell/dock/enabled"
                     || key == "shell/dock/minimizeAnimation" || key == "shell/dock/nativeMinimize"))
                     updateNativeMinimizeWindows();
                 if (key == "shell/stage/allWindows" && m_stage) {
-                    applyStage(m_active);
+                    reconcileStages();
                     emit changed();
                 }
             });
     if (autoTrack)
         QTimer::singleShot(0, this, &WindowModel::refresh);
 }
-void WindowModel::acceptSnapshot(QVector<DesktopWindow> next, bool shellForeground) {
+const WindowModel::StageWorkspace &WindowModel::stageWorkspace() const {
+    const auto found = m_stageWorkspaces.constFind(m_stageWorkspaceId);
+    static const StageWorkspace empty;
+    return found == m_stageWorkspaces.cend() ? empty : found.value();
+}
+
+WindowModel::StageWorkspace &WindowModel::stageWorkspace() {
+    return m_stageWorkspaces[m_stageWorkspaceId];
+}
+
+bool WindowModel::stageWorkspaceIsCurrent() {
+#ifdef Q_OS_WIN
+    const auto current = virtualDesktopState().current;
+    if (!m_stageWorkspaceId.isNull() && !current.isNull() && current != m_stageWorkspaceId) {
+        refresh();
+        return false;
+    }
+#endif
+    return true;
+}
+
+void WindowModel::acceptSnapshot(QVector<DesktopWindow> next, bool shellForeground,
+                                 const QUuid &workspace, const QSet<QUuid> &availableWorkspaces) {
+    const bool workspaceChanged = !workspace.isNull() && workspace != m_stageWorkspaceId;
+    if (workspaceChanged) {
+        if (m_stageWorkspaceId.isNull() && m_stageWorkspaces.contains(m_stageWorkspaceId))
+            m_stageWorkspaces.insert(workspace, m_stageWorkspaces.take(m_stageWorkspaceId));
+        m_stageWorkspaceId = workspace;
+        m_stageIncoming = 0;
+        DesktopWindowMotion::cancelStageRestores();
+        for (const auto outgoing : DesktopWindowMotion::stageExitPreviewSources())
+            DesktopWindowMotion::cancelStageExit(outgoing);
+    }
+    if (!availableWorkspaces.isEmpty() && availableWorkspaces.contains(m_stageWorkspaceId))
+        m_stageWorkspaces.removeIf([&availableWorkspaces](const auto &entry) {
+            return !availableWorkspaces.contains(entry.key());
+        });
+    auto &stage = stageWorkspace();
     quintptr active = 0;
-    QHash<quintptr, const DesktopWindow *> previousWindows;
-    for (const auto &window : m_windows)
-        previousWindows.insert(window.id, &window);
     bool previousTargetValid = true;
+    bool stageIncomingValid = true;
+    bool desktopChanged = false;
     QSet<quintptr> live;
+    QSet<QString> connectedDisplays;
+    for (const auto *screen : QGuiApplication::screens())
+        connectedDisplays.insert(stageDisplay(screen));
     for (auto &window : next) {
         if (window.process == QCoreApplication::applicationPid()) {
             for (auto *owned : QGuiApplication::topLevelWindows()) {
@@ -214,33 +396,99 @@ void WindowModel::acceptSnapshot(QVector<DesktopWindow> next, bool shellForegrou
                 }
             }
         }
-        const auto *previous = previousWindows.value(window.id);
-        if (previous && previous->process != window.process) {
+        const auto previous = m_trackedWindows.constFind(window.id);
+        const bool known = previous != m_trackedWindows.cend() && previous->process == window.process;
+        if (previous != m_trackedWindows.cend() && !known) {
             previousTargetValid &= m_active != window.id;
-            m_recency.remove(window.id);
+            stageIncomingValid &= m_stageIncoming != window.id;
+            for (auto &saved : m_stageWorkspaces) {
+                saved.recency.remove(window.id);
+                saved.selections.removeIf([&window](const auto &selection) {
+                    return selection.value() == window.id;
+                });
+                for (auto &group : saved.groups)
+                    group.remove(window.id);
+            }
             m_restore.remove(window.id);
             m_tileRequests.remove(window.id);
             m_hidden.remove(window.id);
             m_stageHidden.remove(window.id);
             m_pendingMinimize.remove(window.id);
         }
+        if (m_stage && !workspaceChanged && previous != m_trackedWindows.cend()
+            && previous->process == window.process && previous->display != window.display
+            && !window.minimized && connectedDisplays.contains(previous->display)) {
+#ifdef Q_OS_WIN
+            // Commit the display change when the system's title-bar drag finishes.
+            GUITHREADINFO info{sizeof(info)};
+            const auto thread = GetWindowThreadProcessId(reinterpret_cast<HWND>(window.id), nullptr);
+            if (thread && GetGUIThreadInfo(thread, &info) && (info.flags & GUI_INMOVESIZE)
+                && reinterpret_cast<quintptr>(info.hwndMoveSize) == window.id)
+                window.display = previous->display;
+#endif
+            if (window.display != previous->display) {
+                if (window.active || stage.selections.value(previous->display) == window.id) {
+                    stage.selections.insert(window.display, window.id);
+                    desktopChanged |= stage.desktopDisplays.remove(window.display);
+                }
+                for (auto &group : stage.groups)
+                    if (group.size() > 1)
+                        group.remove(window.id);
+            }
+        }
+        if (m_stage && stageWindowMinimized(window)) {
+            for (auto &group : stage.groups)
+                if (group.size() > 1)
+                    group.remove(window.id);
+        }
         if (!window.minimized)
             window.lastVisibleBounds = window.bounds;
-        else if (previous && previous->process == window.process)
+        else if (previous != m_trackedWindows.cend() && previous->process == window.process) {
             window.lastVisibleBounds = previous->lastVisibleBounds;
-        live.insert(window.id);
-        if (window.active) {
-            active = window.id;
-            if (active != m_active)
-                m_recency[window.id] = QDateTime::currentMSecsSinceEpoch();
+            window.visibleFrame = previous->visibleFrame;
+            if (connectedDisplays.contains(previous->display))
+                window.display = previous->display;
         }
-        window.activated = m_recency.value(window.id);
+        QDeadlineTimer admission;
+        if (m_stage && !workspaceChanged && !window.active && !window.minimized) {
+            // A window can be enumerated before its initial foreground event arrives.
+            admission = known ? previous->stageAdmission : QDeadlineTimer(stageAdmissionMs, Qt::PreciseTimer);
+        }
+        m_trackedWindows.insert(window.id, {window.process, window.lastVisibleBounds,
+                                            window.visibleFrame, window.display, admission});
+        live.insert(window.id);
+        if (window.active)
+            active = window.id;
+        window.activated = stage.recency.value(window.id);
     }
-    for (auto it = m_recency.begin(); it != m_recency.end();)
-        if (!live.contains(it.key()))
-            it = m_recency.erase(it);
-        else
-            ++it;
+    auto retained = live;
+#ifdef Q_OS_WIN
+    // Cloaking hides other desktops' HWNDs from enumeration without closing them.
+    for (auto it = m_trackedWindows.cbegin(); it != m_trackedWindows.cend(); ++it) {
+        if (live.contains(it.key()))
+            continue;
+        DWORD process = 0;
+        GetWindowThreadProcessId(reinterpret_cast<HWND>(it.key()), &process);
+        if (process && process == it->process)
+            retained.insert(it.key());
+    }
+#endif
+    m_trackedWindows.removeIf([&retained](const auto &entry) {
+        return !retained.contains(entry.key());
+    });
+    bool desktopDisplayRemoved = false;
+    for (auto &saved : m_stageWorkspaces) {
+        saved.selections.removeIf([&retained](const auto &entry) { return !retained.contains(entry.value()); });
+        saved.recency.removeIf([&retained](const auto &entry) { return !retained.contains(entry.key()); });
+        for (auto &group : saved.groups)
+            group.intersect(retained);
+        saved.groups.removeIf([](const auto &group) { return group.isEmpty(); });
+        const auto disconnected = saved.desktopDisplays.removeIf([&connectedDisplays](const QString &display) {
+            return !display.isEmpty() && !connectedDisplays.contains(display);
+        });
+        if (&saved == &stage)
+            desktopDisplayRemoved = disconnected != 0;
+    }
     for (auto it = m_restore.begin(); it != m_restore.end();)
         if (!live.contains(it.key()))
             it = m_restore.erase(it);
@@ -251,27 +499,68 @@ void WindowModel::acceptSnapshot(QVector<DesktopWindow> next, bool shellForegrou
             it = m_tileRequests.erase(it);
         else
             ++it;
-    m_pendingMinimize.intersect(live);
+    m_pendingMinimize.intersect(retained);
     for (const auto &window : next)
         if (window.minimized)
             m_pendingMinimize.remove(window.id);
-    m_hidden.intersect(live);
-    m_stageHidden.intersect(live);
-    // A shell menu temporarily takes foreground focus, so retain its target.
-    // A desktop/other non-app foreground must clear that target instead.
-    if (!active && shellForeground && previousTargetValid && live.contains(m_active))
+    m_hidden.intersect(retained);
+    m_stageHidden.intersect(retained);
+    const bool staging = m_stageIncoming && stageIncomingValid && live.contains(m_stageIncoming)
+                         && DesktopWindowMotion::stageRestorePreviewVisible(m_stageIncoming);
+    // Windows may focus an outgoing group member as the foreground window minimizes.
+    const bool outgoingFocus = staging && m_stageHidden.contains(m_active) && stageGroup(m_active).contains(active);
+    if (!workspaceChanged && previousTargetValid && live.contains(m_active)
+        && (outgoingFocus || (!active && (shellForeground || staging))))
         active = m_active;
-    const bool activeChange = active != m_active || !previousTargetValid;
+    const auto foreground = std::find_if(next.cbegin(), next.cend(), [active](const auto &window) {
+        return window.id == active && window.active && !window.minimized;
+    });
+    const bool interrupted = m_stageIncoming && (!staging || active != m_active);
+    if (foreground != next.cend() && (!staging || interrupted) && !m_pendingMinimize.contains(active)) {
+        const auto &display = foreground->display;
+        // Windows chooses a foreground window during a desktop switch.
+        // Restore the stage and wallpaper state saved for the destination.
+        const auto selected = stage.selections.value(display);
+        const auto saved = std::find_if(next.cbegin(), next.cend(), [this, selected, &display](const auto &window) {
+            return window.id == selected && window.display == display && stageWindowAvailable(window);
+        });
+        if (!workspaceChanged || !m_stage || (saved == next.cend() && !stage.desktopDisplays.contains(display))) {
+            stage.selections.insert(display, active);
+            desktopChanged |= stage.desktopDisplays.remove(display);
+        }
+    }
+    const bool activeChange = workspaceChanged || active != m_active || !previousTargetValid;
+    if (activeChange && active && (!workspaceChanged || !stage.recency.contains(active)))
+        for (auto &window : next)
+            if (window.id == active && window.active) {
+                window.activated = QDateTime::currentMSecsSinceEpoch();
+                stage.recency[active] = window.activated;
+                break;
+            }
+    const auto *prefs = ShellPreferences::instance();
+    if (m_nativeTakeover && foreground != next.cend() &&
+        prefs->value("shell/dock/enabled").toBool() &&
+        prefs->value("shell/dock/minimizeAnimation").toInt() == DesktopWindowMotion::Genie) {
+        DesktopWindowMotion::primeGenieSource(foreground->id,
+                                             foreground->visibleFrame.intersected(foreground->bounds));
+    }
     m_windows = std::move(next);
     if (m_nativeTakeover)
         updateNativeMinimizeWindows();
     m_active = active;
-    emit changed();
-    if (activeChange) {
-        emit activeChanged(active);
-        if (m_stage && active)
-            applyStage(active);
+    if (activeChange || interrupted) {
+        m_stageIncoming = 0;
+        DesktopWindowMotion::cancelStageRestores(active);
     }
+    if (m_stage)
+        reconcileStages();
+    if (workspaceChanged)
+        emit stageWorkspaceChanged();
+    if (workspaceChanged || desktopChanged || desktopDisplayRemoved)
+        emit stageDesktopChanged();
+    emit changed();
+    if (activeChange)
+        emit activeChanged(active);
 }
 WindowModel::~WindowModel() {
     setMinimizeTarget({});
@@ -291,7 +580,14 @@ void WindowModel::refresh() {
         return;
     }
     const auto owned = ownedApplicationWindows();
-    m_scan.setFuture(QtConcurrent::run([owned] { return enumerate(owned); }));
+    m_scan.setFuture(QtConcurrent::run([owned] {
+#ifdef Q_OS_WIN
+        const auto state = virtualDesktopState(true);
+        return WindowSnapshot{enumerateCurrent(owned, state.available.size() > 1), state.current};
+#else
+        return WindowSnapshot{enumerate(owned), {}};
+#endif
+    }));
 }
 bool WindowModel::eventFilter(QObject *object, QEvent *event) {
     switch (event->type()) {
@@ -333,27 +629,96 @@ bool WindowModel::exists(quintptr id) {
 #endif
 }
 bool WindowModel::activate(quintptr id) {
+    return activateWindow(id, {});
+}
+
+bool WindowModel::activateWindow(quintptr id, const QHash<quintptr, DesktopWindowMotion::StagePreviewSlices> &exitTargets,
+                                 const QRect &restoreBounds) {
 #ifdef Q_OS_WIN
     const HWND handle = reinterpret_cast<HWND>(id);
-    if (!exists(id))
+    if (!exists(id) || (m_stage && !stageWorkspaceIsCurrent()))
         return false;
+    m_stageIncoming = 0;
+    DesktopWindowMotion::cancelStageRestores(id);
+    DesktopWindowMotion::cancelStageExit(id);
     const bool restoredHidden = NativeWindows::restoreApplicationWindow(id);
-    if (IsIconic(handle) || m_pendingMinimize.contains(id))
-        ShowWindowAsync(handle, SW_RESTORE);
-    else if (!restoredHidden && !IsWindowVisible(handle))
+    if (IsIconic(handle) || m_pendingMinimize.contains(id)) {
+        if (m_stage)
+            DesktopWindowMotion::setStageWindowMinimized(id, false, restoreBounds);
+        else
+            ShowWindowAsync(handle, SW_RESTORE);
+    } else if (!restoredHidden && !IsWindowVisible(handle)) {
         ShowWindowAsync(handle, SW_SHOW);
+    }
     m_pendingMinimize.remove(id);
-    if (m_stage)
-        applyStage(id);
-    SetForegroundWindow(handle);
+    if (m_stage) {
+        if (const auto *window = windowById(id)) {
+            stageWorkspace().selections.insert(window->display, id);
+            if (stageWorkspace().desktopDisplays.remove(window->display))
+                emit stageDesktopChanged();
+            auto plan = stagePlan(id);
+            // The selected HWND already has a native restore request above.
+            if (plan.restore.removeOne(id))
+                m_stageHidden.remove(id);
+            applyStagePlan(plan, exitTargets);
+        }
+    }
+    const auto popup = GetWindow(handle, GW_ENABLEDPOPUP);
+    SetForegroundWindow(popup && IsWindowVisible(popup) && !IsIconic(popup) ? popup : handle);
     m_hidden.remove(id);
-    m_recency[id] = QDateTime::currentMSecsSinceEpoch();
+    stageWorkspace().recency[id] = QDateTime::currentMSecsSinceEpoch();
     refresh();
+    if (m_stage)
+        emit changed();
     return true;
 #else
     return false;
 #endif
 }
+bool WindowModel::activateFromStage(quintptr id,
+                                    const QList<DesktopWindowMotion::StagePreviewSlice> &preview,
+                                    const QHash<quintptr, DesktopWindowMotion::StagePreviewSlices> &exitTargets,
+                                    const QRect &restoreBounds) {
+    if (!stageWorkspaceIsCurrent())
+        return false;
+    DesktopWindowMotion::cancelStageRestores();
+    const auto *source = windowById(id);
+    if (m_stage && source && (m_stageHidden.contains(id) || stageWindowMinimized(*source)) && !preview.isEmpty()) {
+        const QPointer<WindowModel> self(this);
+        const QRect target = restoreBounds.isEmpty() ? source->lastVisibleBounds : restoreBounds;
+        if (DesktopWindowMotion::restoreFromStage(id, target, preview, [self, id, exitTargets, restoreBounds] {
+                if (self && self->stageEnabled() && self->m_stageIncoming == id)
+                    self->activateWindow(id, exitTargets, restoreBounds);
+            })) {
+            m_stageIncoming = id;
+            for (auto target = exitTargets.cbegin(); target != exitTargets.cend(); ++target)
+                minimizeStageWindow(target.key(), target.value(), false);
+            emit changed();
+            return true;
+        }
+    }
+    return activateWindow(id, exitTargets, restoreBounds);
+}
+
+QRect WindowModel::stageCycleBounds(quintptr id, quintptr outgoing) const {
+#ifdef Q_OS_WIN
+    const auto *anchor = windowById(outgoing);
+    const auto *window = windowById(id);
+    if (!anchor || !window || id == outgoing || window->display != anchor->display
+        || anchor->lastVisibleBounds.isEmpty() || window->lastVisibleBounds.isEmpty())
+        return {};
+    const auto native = reinterpret_cast<HWND>(id);
+    WINDOWPLACEMENT placement{sizeof(placement)};
+    if (IsIconic(native) && GetWindowPlacement(native, &placement)
+        && !(placement.flags & WPF_RESTORETOMAXIMIZED))
+        return QRect(anchor->lastVisibleBounds.topLeft(), window->lastVisibleBounds.size());
+#else
+    Q_UNUSED(id);
+    Q_UNUSED(outgoing);
+#endif
+    return {};
+}
+
 bool WindowModel::activateFromDock(quintptr id, const QRect &dockItem, int dockPosition) {
     const auto *prefs = ShellPreferences::instance();
     if (!dockItem.isEmpty() &&
@@ -361,17 +726,18 @@ bool WindowModel::activateFromDock(quintptr id, const QRect &dockItem, int dockP
         const auto item = std::find_if(m_windows.cbegin(), m_windows.cend(),
                                        [id](const DesktopWindow &window) { return window.id == id; });
         const QRect lastBounds = item == m_windows.cend() ? QRect() : item->lastVisibleBounds;
+        const QRect lastVisibleFrame = item == m_windows.cend() ? QRect() : item->visibleFrame;
         const QPointer<WindowModel> self(this);
         if (DesktopWindowMotion::restoreFromDock(id, lastBounds, dockItem, dockPosition, [self, id] {
                 if (self)
                     self->activate(id);
-            }))
+            }, lastVisibleFrame))
             return true;
     }
     return activate(id);
 }
 
-void WindowModel::setMinimizeTarget(std::function<QRect(const QString &)> resolver, bool nativeTakeover) {
+void WindowModel::setMinimizeTarget(std::function<QRect(const DesktopWindow &)> resolver, bool nativeTakeover) {
     m_minimizeTarget = std::move(resolver);
     if (!m_nativeTakeover && !nativeTakeover)
         return;
@@ -381,7 +747,7 @@ void WindowModel::setMinimizeTarget(std::function<QRect(const QString &)> resolv
 
 bool WindowModel::nativeMinimizeEnabled() const {
     const auto *prefs = ShellPreferences::instance();
-    return m_nativeTakeover && m_minimizeTarget && prefs->motion()
+    return m_nativeTakeover && m_minimizeTarget
         && prefs->value("shell/dock/enabled").toBool()
         && prefs->value("shell/dock/nativeMinimize").toBool()
         && prefs->value("shell/dock/minimizeAnimation").toInt() != 2;
@@ -404,36 +770,64 @@ bool WindowModel::nativeMinimizeStarted(quintptr id) {
         return false;
     const auto match = std::find_if(m_windows.cbegin(), m_windows.cend(),
                                    [id](const DesktopWindow &window) { return window.id == id; });
-    if (match == m_windows.cend() || match->minimized)
+    if (match == m_windows.cend())
         return false;
+#ifdef Q_OS_WIN
+    DWORD process = 0;
+    const auto window = reinterpret_cast<HWND>(id);
+    if (!GetWindowThreadProcessId(window, &process) || process != match->process)
+        return false;
+    if (match->minimized && !IsIconic(window))
+        return false;
+#endif
     const auto *prefs = ShellPreferences::instance();
-    return DesktopWindowMotion::animateNativeMinimize(id, match->bounds, m_minimizeTarget(match->executable),
-        prefs->value("shell/dock/minimizeAnimation").toInt(), prefs->value("shell/dock/position").toInt());
+    const QRect bounds = match->lastVisibleBounds.isEmpty() ? match->bounds : match->lastVisibleBounds;
+    if (!DesktopWindowMotion::animateNativeMinimize(id, bounds, m_minimizeTarget(*match),
+        prefs->value("shell/dock/minimizeAnimation").toInt(), prefs->value("shell/dock/position").toInt(),
+        match->visibleFrame))
+        return false;
+    emit dockMinimizeStarted();
+    return true;
 }
 
 bool WindowModel::minimize(quintptr id) {
 #ifdef Q_OS_WIN
     if (!exists(id))
         return false;
+    const bool managedByStage = m_stageHidden.remove(id);
+    if (managedByStage && IsIconic(reinterpret_cast<HWND>(id))) {
+        DesktopWindowMotion::cancelStageExit(id);
+        emit changed();
+        return true;
+    }
     auto *prefs = ShellPreferences::instance();
     const int style = prefs->value("shell/dock/minimizeAnimation").toInt();
-    if (prefs->motion() && style != 2 &&
+    if (style != 2 &&
         (!nativeMinimizeEnabled() || !DesktopWindowMotion::isNativeMinimizeAttached(id))) {
-        QString executable;
-        for (const auto &w : m_windows)
-            if (w.id == id) {
-                executable = w.executable;
-                break;
+        QRect target;
+        if (m_minimizeTarget) {
+            const auto item = std::find_if(m_windows.cbegin(), m_windows.cend(),
+                [id](const DesktopWindow &window) { return window.id == id; });
+            if (item != m_windows.cend()) {
+                target = m_minimizeTarget(*item);
+            } else {
+                DesktopWindow window;
+                window.id = id;
+                window.visibleFrame = NativeWindows::visibleFrameBounds(id);
+                target = m_minimizeTarget(window);
             }
-        const QRect target = m_minimizeTarget ? m_minimizeTarget(executable) : QRect{};
+        }
         if (DesktopWindowMotion::minimize(id, target, style, prefs->value("shell/dock/position").toInt())) {
             m_pendingMinimize.insert(id);
+            emit dockMinimizeStarted();
             return true;
         }
     }
     const bool accepted = ShowWindowAsync(reinterpret_cast<HWND>(id), SW_MINIMIZE);
     if (accepted)
         m_pendingMinimize.insert(id);
+    else if (managedByStage)
+        m_stageHidden.insert(id);
     return accepted;
 #else
     return false;
@@ -648,9 +1042,19 @@ void WindowModel::hideApplication(const QString &path, bool others) {
     }
 }
 void WindowModel::restoreManagedWindow(quintptr id) {
+    DesktopWindowMotion::cancelStageExit(id);
 #ifdef Q_OS_WIN
-    if (exists(id) && (IsIconic(reinterpret_cast<HWND>(id)) || m_pendingMinimize.contains(id)))
-        ShowWindowAsync(reinterpret_cast<HWND>(id), SW_RESTORE);
+    const auto window = reinterpret_cast<HWND>(id);
+    DWORD process = 0;
+    const auto tracked = m_trackedWindows.constFind(id);
+    if (GetWindowThreadProcessId(window, &process)
+        && (tracked == m_trackedWindows.cend() || tracked->process == process)
+        && (IsIconic(window) || m_pendingMinimize.contains(id))) {
+        if (m_stageHidden.contains(id))
+            DesktopWindowMotion::setStageWindowMinimized(id, false);
+        else
+            ShowWindowAsync(window, SW_RESTORE);
+    }
 #endif
     m_pendingMinimize.remove(id);
 }
@@ -663,58 +1067,463 @@ void WindowModel::restoreHidden() {
     m_hidden.clear();
     m_stageHidden.clear();
 }
-WindowModel::StagePlan WindowModel::stagePlan(quintptr selected) const {
-    StagePlan plan;
-    QString app;
-    for (const auto &w : m_windows)
-        if (w.id == selected) {
-            app = w.executable;
-            break;
+const DesktopWindow *WindowModel::windowById(quintptr id) const {
+    const auto found = std::find_if(m_windows.cbegin(), m_windows.cend(),
+                                    [id](const auto &window) { return window.id == id; });
+    return found == m_windows.cend() ? nullptr : &*found;
+}
+
+bool WindowModel::stageWindowMinimized(const DesktopWindow &window) const {
+    return !m_stageHidden.contains(window.id)
+        && (m_pendingMinimize.contains(window.id)
+            || (window.minimized && !(m_stage && DesktopWindowMotion::stageNativeRestorePending(window.id))));
+}
+
+bool WindowModel::stageWindowAvailable(const DesktopWindow &window) const {
+    return !m_hidden.contains(window.id) && !stageWindowMinimized(window);
+}
+
+bool WindowModel::stageFullscreen(const QString &display) const {
+    const auto *window = windowById(stageSelection(display));
+    return window && window->fullscreen && !stageDesktopVisible(display);
+}
+
+bool WindowModel::stageContentVisible(const QString &display) const {
+    return stageDesktopVisible(display) || !stageSelection(display);
+}
+
+bool WindowModel::explicitStage(quintptr id) const {
+    const auto &groups = stageWorkspace().groups;
+    return std::any_of(groups.cbegin(), groups.cend(),
+                       [id](const auto &group) { return group.contains(id); });
+}
+
+quintptr WindowModel::stageSelection(const QString &display) const {
+    const auto valid = [this, &display](quintptr id) -> bool {
+        const auto *window = windowById(id);
+        return window && window->display == display && stageWindowAvailable(*window);
+    };
+    const auto saved = stageWorkspace().selections.value(display);
+    if (valid(saved))
+        return saved;
+    if (valid(m_active))
+        return m_active;
+    const DesktopWindow *best = nullptr;
+    const DesktopWindow *hidden = nullptr;
+    for (const auto &window : m_windows) {
+        if (window.display != display || !stageWindowAvailable(window))
+            continue;
+        auto *&candidate = m_stageHidden.contains(window.id) ? hidden : best;
+        if (!candidate || window.activated > candidate->activated)
+            candidate = &window;
+    }
+    if (best)
+        return best->id;
+    const auto *previous = windowById(saved);
+    if (previous && previous->display == display && stageWindowMinimized(*previous))
+        return 0;
+    return hidden ? hidden->id : 0;
+}
+
+QSet<quintptr> WindowModel::stageGroup(quintptr selected) const {
+    const auto *window = windowById(selected);
+    if (!window || m_hidden.contains(selected))
+        return {};
+    if (window->fullscreen || stageWindowMinimized(*window))
+        return {selected};
+    for (const auto &group : stageWorkspace().groups) {
+        if (!group.contains(selected))
+            continue;
+        QSet<quintptr> local;
+        for (const auto &candidate : m_windows)
+            if (candidate.display == window->display && group.contains(candidate.id)
+                && stageWindowAvailable(candidate) && !candidate.fullscreen)
+                local.insert(candidate.id);
+        return local;
+    }
+
+    QSet<quintptr> group{selected};
+    if (ShellPreferences::instance()->value("shell/stage/allWindows").toInt() == 0) {
+        for (const auto &candidate : m_windows)
+            if (candidate.display == window->display && sameStageApp(candidate, *window)
+                && stageWindowAvailable(candidate) && !candidate.fullscreen && !explicitStage(candidate.id))
+                group.insert(candidate.id);
+    }
+    return group;
+}
+
+QVector<quintptr> WindowModel::stageWindowCycle(quintptr id) const {
+    const auto *window = windowById(id);
+    if (!window || !stageWindowAvailable(*window) || window->fullscreen || explicitStage(id)
+        || ShellPreferences::instance()->value("shell/stage/allWindows").toInt() != 1)
+        return {};
+    QVector<const DesktopWindow *> siblings;
+    for (const auto &candidate : m_windows)
+        if (candidate.display == window->display && sameStageApp(candidate, *window)
+            && stageWindowAvailable(candidate) && !candidate.fullscreen && !explicitStage(candidate.id))
+            siblings.append(&candidate);
+    std::stable_sort(siblings.begin(), siblings.end(), [](const auto *a, const auto *b) {
+        return a->activated > b->activated;
+    });
+    QVector<quintptr> cycle;
+    for (const auto *sibling : siblings)
+        cycle.append(sibling->id);
+    return cycle;
+}
+
+QVector<QVector<DesktopWindow>> WindowModel::recentStageGroupsForDisplay(const QString &display,
+                                                                       std::optional<quintptr> incoming) const {
+    QVector<DesktopWindow> sorted;
+    for (const auto &window : m_windows)
+        if (window.display == display && !m_hidden.contains(window.id) && !window.fullscreen)
+            sorted.append(window);
+    std::stable_sort(sorted.begin(), sorted.end(), [this](const auto &a, const auto &b) {
+        if (stageWindowMinimized(a) != stageWindowMinimized(b))
+            return !stageWindowMinimized(a);
+        return a.activated > b.activated;
+    });
+    if (!incoming) {
+        const auto *pending = windowById(m_stageIncoming);
+        if (pending && pending->display == display)
+            incoming = pending->id;
+        else if (m_stage && !stageDesktopVisible(display))
+            incoming = stageSelection(display);
+    }
+    QSet<quintptr> used = stageGroup(incoming.value_or(0));
+    QVector<QVector<DesktopWindow>> groups;
+    for (const auto &w : sorted) {
+        if (used.contains(w.id))
+            continue;
+        auto group = stageGroup(w.id);
+        for (const auto id : stageWindowCycle(w.id))
+            group.insert(id);
+        group.subtract(used);
+        QVector<DesktopWindow> pile;
+        for (const auto &candidate : sorted)
+            if (group.contains(candidate.id))
+                pile.append(candidate);
+        used.unite(group);
+        if (!pile.isEmpty())
+            groups.append(std::move(pile));
+    }
+    return groups;
+}
+
+bool WindowModel::addToStageGroup(quintptr id, std::optional<QPoint> drop) {
+    const auto *window = windowById(id);
+    if (!m_stage || !window || m_hidden.contains(id) || !stageWorkspaceIsCurrent())
+        return false;
+    const auto selected = stageSelection(window->display);
+    const quint32 process = window->process;
+    const bool userMinimized = stageWindowMinimized(*window);
+    if (!selected || stageDesktopVisible(window->display)) {
+        const bool activated = activate(id);
+        if (activated && drop)
+            positionStageDrop(id, process, *drop);
+        return activated;
+    }
+    auto group = stageGroup(selected);
+    const auto incoming = stageGroup(id);
+    if (group.contains(id))
+        return false;
+    group.unite(incoming);
+    if (userMinimized && !activate(id))
+        return false;
+    auto &groups = stageWorkspace().groups;
+    for (auto &other : groups)
+        other.subtract(group);
+    groups.removeIf([](const auto &other) { return other.isEmpty(); });
+    groups.append(std::move(group));
+    if (!userMinimized)
+        applyStage(selected);
+    if (drop)
+        positionStageDrop(id, process, *drop);
+    emit changed();
+    return true;
+}
+
+void WindowModel::positionStageDrop(quintptr id, quint32 process, QPoint drop, int attempts) {
+#ifdef Q_OS_WIN
+    const auto handle = reinterpret_cast<HWND>(id);
+    DWORD current = 0;
+    if (!m_stage || !GetWindowThreadProcessId(handle, &current) || current != process || IsZoomed(handle)
+        || m_stageHidden.contains(id))
+        return;
+    if (IsIconic(handle)) {
+        if (attempts < 20)
+            QTimer::singleShot(25, this, [this, id, process, drop, attempts] {
+                positionStageDrop(id, process, drop, attempts + 1);
+            });
+        return;
+    }
+    auto *screen = QGuiApplication::screenAt(drop);
+    MONITORINFO monitor{};
+    monitor.cbSize = sizeof(monitor);
+    RECT bounds{};
+    const auto *native = screen ? screen->nativeInterface<QNativeInterface::QWindowsScreen>() : nullptr;
+    if (!native || !GetWindowRect(handle, &bounds)
+        || native->handle() != MonitorFromWindow(handle, MONITOR_DEFAULTTONULL)
+        || !GetMonitorInfoW(native->handle(), &monitor))
+        return;
+    const auto point = drop - screen->geometry().topLeft();
+    const qreal scale = screen->devicePixelRatio();
+    const LONG width = bounds.right - bounds.left;
+    const LONG xmax = qMax(monitor.rcWork.left, monitor.rcWork.right - width);
+    const LONG ymax = qMax(monitor.rcWork.top, monitor.rcWork.bottom - qRound(50 * scale));
+    const LONG anchor = qRound(100 * scale);
+    const LONG x = qBound(monitor.rcWork.left, monitor.rcMonitor.left + qRound(point.x() * scale)
+                          - qMin(anchor, width / 2), xmax);
+    const LONG y = qBound(monitor.rcWork.top, monitor.rcMonitor.top + qRound(point.y() * scale)
+                          - qMin(anchor, (bounds.bottom - bounds.top) / 2), ymax);
+    SetWindowPos(handle, nullptr, x, y, 0, 0,
+                 SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
+#else
+    Q_UNUSED(id);
+    Q_UNUSED(process);
+    Q_UNUSED(drop);
+    Q_UNUSED(attempts);
+#endif
+}
+
+bool WindowModel::sendToStageStrip(quintptr id, const QString &display, const QRect &originalBounds) {
+    const auto *window = windowById(id);
+    if (!m_stage || !window || window->display != display || window->minimized || m_stageHidden.contains(id)
+        || !stageWorkspaceIsCurrent())
+        return false;
+    auto selected = stageSelection(display);
+    auto group = stageGroup(selected);
+    if (!group.remove(id))
+        return false;
+
+    const bool wasSelected = id == selected;
+    if (wasSelected) {
+        const DesktopWindow *next = nullptr;
+        for (const auto &candidate : m_windows)
+            if (group.contains(candidate.id) && stageWindowAvailable(candidate) && exists(candidate.id)
+                && (!next || candidate.activated > next->activated))
+                next = &candidate;
+        selected = next ? next->id : 0;
+    }
+#ifdef Q_OS_WIN
+    // Keep a usable restore position on the display that received the drop.
+    const auto handle = reinterpret_cast<HWND>(id);
+    if (!originalBounds.isEmpty() && !IsZoomed(handle)) {
+        const RECT original{originalBounds.left(), originalBounds.top(),
+                            originalBounds.right() + 1, originalBounds.bottom() + 1};
+        const auto monitor = MonitorFromWindow(handle, MONITOR_DEFAULTTONULL);
+        POINT restore{original.left, original.top};
+        if (MonitorFromRect(&original, MONITOR_DEFAULTTONULL) != monitor) {
+            MONITORINFO target{sizeof(target)};
+            RECT current{};
+            if (!monitor || !GetMonitorInfoW(monitor, &target) || !GetWindowRect(handle, &current))
+                return false;
+            const auto &work = target.rcWork;
+            restore.x = qBound(work.left, current.left, qMax(work.left, work.right - (current.right - current.left)));
+            restore.y = qBound(work.top, current.top, qMax(work.top, work.bottom - (current.bottom - current.top)));
         }
-    if (app.isEmpty())
-        return plan;
-    const bool all = ShellPreferences::instance()->value("shell/stage/allWindows").toInt() == 0;
-    for (const auto &w : m_windows) {
-        const bool show = w.id == selected || (all && sameApp(w.executable, app));
-        if (show && m_stageHidden.contains(w.id))
-            plan.restore.append(w.id);
-        else if (!show && !w.minimized && !m_stageHidden.contains(w.id))
-            plan.minimize.append(w.id);
+        SetWindowPos(handle, nullptr, restore.x, restore.y, 0, 0,
+                     SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
+    }
+#endif
+    auto &groups = stageWorkspace().groups;
+    const auto previousGroups = groups;
+    for (auto &other : groups) {
+        other.remove(id);
+        other.subtract(group);
+    }
+    groups.removeIf([](const auto &other) { return other.isEmpty(); });
+    if (!group.isEmpty())
+        groups.append(std::move(group));
+    groups.append(QSet<quintptr>{id});
+
+    if (wasSelected && selected) {
+        if (activate(selected))
+            return true;
+        groups = previousGroups;
+        return false;
+    }
+    if (selected) {
+        applyStage(selected);
+    } else {
+        stageWorkspace().selections.insert(display, id);
+        stageWorkspace().desktopDisplays.insert(display);
+        applyStagePlan(stagePlanForDisplay(display, 0));
+        emit stageDesktopChanged();
+    }
+    emit changed();
+    return true;
+}
+
+bool WindowModel::removeFromStageGroup(quintptr id) {
+    if (!stageWorkspaceIsCurrent())
+        return false;
+    auto &groups = stageWorkspace().groups;
+    const auto group = std::find_if(groups.begin(), groups.end(), [id](const auto &entry) {
+        return entry.size() > 1 && entry.contains(id);
+    });
+    if (group == groups.end())
+        return false;
+    group->remove(id);
+    groups.append(QSet<quintptr>{id});
+    if (m_stage)
+        reconcileStages();
+    emit changed();
+    return true;
+}
+
+WindowModel::StagePlan WindowModel::stagePlan(quintptr selected) const {
+    const auto *window = windowById(selected);
+    return window ? stagePlanForDisplay(window->display, selected) : StagePlan{};
+}
+
+WindowModel::StagePlan WindowModel::stagePlanForDisplay(const QString &display, quintptr selected) const {
+    StagePlan plan;
+    const auto group = stageGroup(selected);
+    for (const auto &window : m_windows) {
+        if (window.display != display || m_hidden.contains(window.id))
+            continue;
+        const bool show = group.contains(window.id);
+        if (show && m_stageHidden.contains(window.id))
+            plan.restore.append(window.id);
+        else if (!show && !window.minimized && !m_stageHidden.contains(window.id)
+                 && !m_pendingMinimize.contains(window.id))
+            plan.minimize.append(window.id);
     }
     return plan;
 }
-void WindowModel::applyStage(quintptr selected) {
+
+void WindowModel::applyStagePlan(const StagePlan &plan,
+                                const QHash<quintptr, DesktopWindowMotion::StagePreviewSlices> &exitTargets) {
 #ifdef Q_OS_WIN
-    for (const auto id : m_pendingMinimize.values())
-        if (exists(id) && IsIconic(reinterpret_cast<HWND>(id)))
-            m_pendingMinimize.remove(id);
-    const auto plan = stagePlan(selected);
     for (const auto id : plan.restore) {
         restoreManagedWindow(id);
         m_stageHidden.remove(id);
     }
-    for (const auto id : plan.minimize) {
-        if (exists(id) && !IsIconic(reinterpret_cast<HWND>(id))) {
-            if (ShowWindowAsync(reinterpret_cast<HWND>(id), SW_MINIMIZE)) {
-                m_stageHidden.insert(id);
-                m_pendingMinimize.insert(id);
-            }
-        }
-    }
+    for (const auto id : plan.minimize)
+        minimizeStageWindow(id, exitTargets.value(id), true);
+#else
+    Q_UNUSED(plan);
+    Q_UNUSED(exitTargets);
 #endif
 }
+
+void WindowModel::applyStage(quintptr selected,
+                             const QHash<quintptr, DesktopWindowMotion::StagePreviewSlices> &exitTargets) {
+    applyStagePlan(stagePlan(selected), exitTargets);
+}
+
+bool WindowModel::minimizeStageWindow(quintptr id, const DesktopWindowMotion::StagePreviewSlices &target,
+                                      bool allowWithoutPreview) {
+#ifdef Q_OS_WIN
+    const auto window = reinterpret_cast<HWND>(id);
+    DWORD process = 0;
+    const auto *source = windowById(id);
+    if (!source || !GetWindowThreadProcessId(window, &process) || source->process != process || IsIconic(window)
+        || m_stageHidden.contains(id) || m_pendingMinimize.contains(id))
+        return false;
+
+    // The Dock's native hook must see stage ownership before the minimize is dispatched.
+    m_stageHidden.insert(id);
+    m_pendingMinimize.insert(id);
+    if (DesktopWindowMotion::minimizeToStage(id, target)
+        || (allowWithoutPreview && DesktopWindowMotion::setStageWindowMinimized(id, true)))
+        return true;
+    m_stageHidden.remove(id);
+    m_pendingMinimize.remove(id);
+#else
+    Q_UNUSED(id);
+    Q_UNUSED(target);
+    Q_UNUSED(allowWithoutPreview);
+#endif
+    return false;
+}
+
+void WindowModel::reconcileStages() {
+    QSet<QString> displays;
+    for (const auto &window : m_windows)
+        displays.insert(window.display);
+    const auto *incoming = windowById(m_stageIncoming);
+    qint64 nextAdmission = 0;
+    for (const auto &display : displays) {
+        if (incoming && incoming->display == display)
+            continue;
+        const bool desktop = stageDesktopVisible(display);
+        const auto selected = desktop ? 0 : stageSelection(display);
+        if (!desktop && !selected)
+            continue;
+        if (selected)
+            stageWorkspace().selections.insert(display, selected);
+        auto plan = stagePlanForDisplay(display, selected);
+        plan.minimize.removeIf([this, &nextAdmission](quintptr id) {
+            const auto tracked = m_trackedWindows.constFind(id);
+            const auto remaining = tracked == m_trackedWindows.cend() ? 0 : tracked->stageAdmission.remainingTime();
+            if (remaining <= 0)
+                return false;
+            nextAdmission = nextAdmission ? qMin(nextAdmission, remaining) : remaining;
+            return true;
+        });
+        applyStagePlan(plan);
+    }
+    if (nextAdmission)
+        m_stageAdmission.start(int(nextAdmission));
+    else
+        m_stageAdmission.stop();
+}
+
+bool WindowModel::stageDesktopVisible() const {
+    return !stageWorkspace().desktopDisplays.isEmpty();
+}
+
+bool WindowModel::stageDesktopVisible(const QString &display) const {
+    return stageWorkspace().desktopDisplays.contains(display);
+}
+
+void WindowModel::toggleStageDesktop(
+    const QString &display, const QHash<quintptr, DesktopWindowMotion::StagePreviewSlices> &exitTargets) {
+    if (!m_stage || !stageWorkspaceIsCurrent())
+        return;
+    auto &stage = stageWorkspace();
+    if (stage.desktopDisplays.contains(display)) {
+        const auto selected = stageSelection(display);
+        if (selected && activate(selected))
+            return;
+        stage.desktopDisplays.remove(display);
+    } else {
+        if (const auto *incoming = windowById(m_stageIncoming); incoming && incoming->display == display) {
+            m_stageIncoming = 0;
+            DesktopWindowMotion::cancelStageRestores();
+        }
+        if (const auto selected = stageSelection(display))
+            stage.selections.insert(display, selected);
+        stage.desktopDisplays.insert(display);
+        applyStagePlan(stagePlanForDisplay(display, 0), exitTargets);
+    }
+    emit stageDesktopChanged();
+    emit changed();
+}
+
 void WindowModel::setStageEnabled(bool enabled) {
     if (m_stage == enabled)
         return;
     m_stage = enabled;
-    if (enabled)
-        applyStage(m_active);
-    else {
+    m_stageIncoming = 0;
+    DesktopWindowMotion::cancelStageRestores();
+    if (enabled) {
+        reconcileStages();
+    } else {
+        m_stageAdmission.stop();
+        for (auto &tracked : m_trackedWindows)
+            tracked.stageAdmission = {};
 #ifdef Q_OS_WIN
         for (const auto id : std::as_const(m_stageHidden))
             restoreManagedWindow(id);
 #endif
         m_stageHidden.clear();
+        const bool desktopChanged = stageDesktopVisible();
+        for (auto &saved : m_stageWorkspaces)
+            saved.desktopDisplays.clear();
+        if (desktopChanged)
+            emit stageDesktopChanged();
     }
     emit changed();
 }

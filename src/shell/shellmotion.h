@@ -1,20 +1,14 @@
 #pragma once
 
 #include "shellappearance.h"
-#include "shellpreferences.h"
-#include <QApplication>
 #include <QEasingCurve>
 #include <QPointF>
 #include <QtMath>
 
-// All shell transitions share the same immutable theme snapshot and motion switch.
+// All shell transitions share the same immutable theme snapshot.
 // Curves are monotonic cubic splines: control coordinates are validated in [0, 1].
 namespace ShellMotion {
-inline bool enabled() {
-    return ShellPreferences::instance()->motion();
-}
 inline int duration(const char* metric, qreal fraction = 1) {
-    if (!enabled()) return 0;
     const qreal value = ShellAppearance::number(metric);
     return value <= 0 || fraction <= 0 ? 0 : qMax(1, qRound(value * qBound(qreal(0), fraction, qreal(1))));
 }

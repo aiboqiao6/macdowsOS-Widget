@@ -10,6 +10,7 @@
 #include <QApplication>
 #include <QStyleHints>
 #include "shell/shellappearance.h"
+#include "shell/shellfileoperations.h"
 #include "shell/shellpreferences.h"
 #include "ui/liquidglassmenu.h"
 #include "ui/macdialog.h"
@@ -21,18 +22,6 @@
 #include <QtConcurrent/QtConcurrentRun>
 #include <qt_windows.h>
 #include <shellapi.h>
-#include <optional>
-
-namespace {
-std::optional<qint64> recycleBinCount()
-{
-    SHQUERYRBINFO info{};
-    info.cbSize = sizeof(info);
-    if (FAILED(SHQueryRecycleBinW(nullptr, &info)))
-        return std::nullopt;
-    return info.i64NumItems;
-}
-}
 
 FinderHost::FinderHost(QObject *parent) : QObject(parent),
     m_engine(new QQmlApplicationEngine(this)), m_windows(new WindowManager(m_engine, this)) {
@@ -52,6 +41,13 @@ FinderHost::~FinderHost() {
 }
 bool FinderHost::open(const QString &path, bool reuse) {
     return reuse && path.isEmpty() && m_windows->activateExisting() ? true : m_windows->openWindow(path);
+}
+
+void FinderHost::search(const QString &query, bool inCloud)
+{
+    const QString folder = inCloud ? FileLocations::iCloudDriveFolder() : QString{};
+    if ((inCloud && folder.isEmpty()) || !m_windows->search(query, folder))
+        showOperationError(nullptr, inCloud ? tr("无法搜索 iCloud 云盘。") : tr("无法在访达中搜索。"));
 }
 
 void FinderHost::revealFile(const QString &path)
@@ -74,7 +70,6 @@ double FinderHost::metric(const QString &key) const { return ShellAppearance::nu
 QColor FinderHost::color(const QString &key) const { return ShellAppearance::color(key.toUtf8().constData(), dark()); }
 
 
-bool FinderHost::motion() const { return ShellPreferences::instance()->motion(); }
 QVariantMap FinderHost::palette() const {
     QVariantMap result;
     const auto suffix = dark() ? QStringLiteral(".dark") : QStringLiteral(".light");
@@ -123,14 +118,14 @@ bool FinderHost::preferFolderTabs() const
 
 bool FinderHost::canEmptyTrash() const
 {
-    return !m_emptyTrashPending && recycleBinCount().value_or(0) > 0;
+    return !m_emptyTrashPending && ShellFileOperations::recycleBinCount().value_or(0) > 0;
 }
 
 void FinderHost::emptyTrash(QWindow *owner, bool skipConfirmation)
 {
     if (m_emptyTrashPending || (owner && !owner->isVisible()))
         return;
-    const auto count = recycleBinCount();
+    const auto count = ShellFileOperations::recycleBinCount();
     if (!count) {
         showOperationError(owner, tr("无法读取废纸篓。"));
         return;
@@ -261,5 +256,6 @@ void FinderHost::openMenu(QQuickItem *anchor, const QVariantList &entries, QObje
 
     const auto offset = metric(QStringLiteral("finder.menuAnchorGap"));
     const auto position = anchor->mapToGlobal(QPointF(0, anchor->height() + offset)).toPoint();
-    m_menu->popup(position);
+    const QRect toggleAnchor(anchor->mapToGlobal(QPointF()).toPoint(), anchor->size().toSize());
+    m_menu->popup(position, toggleAnchor);
 }

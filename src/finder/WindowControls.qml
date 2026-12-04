@@ -25,7 +25,7 @@ Row {
             name: parent.symbol
             color: FinderAppearance.palette["finder.trafficGlyphInk"]
             opacity: root.hovered ? 1 : 0
-            Behavior on opacity { NumberAnimation { duration: FinderAppearance.motion ? FinderAppearance.metric("finder.trafficHoverMs") : 0 } }
+            Behavior on opacity { NumberAnimation { duration: FinderAppearance.metric("finder.trafficHoverMs") } }
         }
     }
     TrafficLight {

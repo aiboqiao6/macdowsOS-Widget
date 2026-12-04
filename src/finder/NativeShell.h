@@ -39,13 +39,20 @@ public:
     Q_INVOKABLE bool showContextMenu(const QString &path, QQuickItem *anchor,
                                      qreal x, qreal y, bool background = false);
     Q_INVOKABLE bool showSelectionMenu(const QStringList& paths, QQuickItem* anchor,
-                                        qreal x, qreal y, bool background = false);
+                                        qreal x, qreal y, bool background = false,
+                                        QQuickItem* opener = nullptr);
     Q_INVOKABLE bool queueFileCommand(const QString& command, const QStringList& paths,
                                      bool background = false);
     Q_INVOKABLE QVariantMap backgroundCommands(const QString &folder);
+    Q_INVOKABLE bool canPasteFiles() const;
+    Q_INVOKABLE bool canReadBackgroundMenu() const;
+    static QVariantMap readBackgroundMenu(const QString &folder);
+    static QVariantList readOpenWithMenu(const QString &url);
     Q_INVOKABLE int preferredTransferAction(const QStringList &paths, const QString &destination) const;
     Q_INVOKABLE bool beginFileDrag(const QStringList &paths);
-    Q_INVOKABLE bool transferItems(const QStringList &paths, const QString &destination, int action);
+    Q_INVOKABLE int dropModifiers() const { return int(m_dropModifiers); }
+    Q_INVOKABLE bool queueDropTransfer(const QStringList &paths, const QString &destination, int action);
+    bool transferItems(const QStringList &paths, const QString &destination, int action);
     Q_INVOKABLE bool createFolder(const QString &folder, const QStringList &selection = {});
     Q_INVOKABLE QStringList duplicateItems(const QStringList &paths);
     Q_INVOKABLE QStringList createAliases(const QStringList &paths);
@@ -73,18 +80,20 @@ protected:
     bool eventFilter(QObject *watched, QEvent *event) override;
 private:
     bool transferItems(const QStringList &paths, const QString &destination, int action, QStringList &skippedPaths);
+    QStringList validatedTransferPaths(const QStringList &paths, const QString &destination, int action) const;
     bool queueMixedSelectionCommand(const QString &command, const QStringList &paths);
-    bool showMixedSelectionMenu(const QStringList &paths, QQuickItem *anchor, qreal x, qreal y);
+    bool showMixedSelectionMenu(const QStringList &paths, const QPoint &position, const QRect &toggleAnchor);
     void notifyFilesChanged();
     void applyBackdrop();
     void updateShadow();
     void updateSidebarGlass();
     QPointer<QQuickWindow> m_window;
-    QQuickWindow *m_shadowWindow = nullptr;
+    std::unique_ptr<QWindow> m_shadowWindow;
     WidgetGlass *m_glassWindow = nullptr;
     quintptr m_owner = 0;
     QSize m_cornerSize;
     int m_cornerRadius = -1;
+    Qt::KeyboardModifiers m_dropModifiers = Qt::NoModifier;
     bool m_comInitialized = false;
     bool m_menuOpen = false;
     bool m_commandPending = false;

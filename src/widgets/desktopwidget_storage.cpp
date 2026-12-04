@@ -189,8 +189,8 @@ QList<DesktopWidget*> DesktopWidget::restoreWidgets(bool* validConfiguration)
             if (!targetScreen)
                 targetScreen = QGuiApplication::primaryScreen();
             if (targetScreen) {
-                const int cell = gridCellForScale(widget->m_widgetScale);
                 const QRect targetArea = targetScreen->availableGeometry();
+                const int cell = gridCellForScale(widget->m_widgetScale, false, targetArea);
                 const int gap = gridGapForArea(targetArea, widget->m_widgetScale);
                 const int pitch = cell + gap;
                 restoredPosition = gridOrigin(targetArea, gap)
@@ -203,15 +203,15 @@ QList<DesktopWidget*> DesktopWidget::restoreWidgets(bool* validConfiguration)
             restoredTarget = nearestGridRect(kind, widget->m_cardVariant,
                                              restoredPosition, widget->m_widgetScale, widget);
         } else {
-            const int cell = gridCellForScale(widget->m_widgetScale);
             QScreen* screen = nullptr;
             int bestOverlap = 0;
             // 显示器变更后保存中心可能位于所有屏幕之外，需要重新选择目标屏幕。
             for (QScreen* candidate : QGuiApplication::screens()) {
                 const QRect candidateArea = candidate->availableGeometry();
                 const int candidateGap = gridGapForArea(candidateArea, widget->m_widgetScale);
+                const int candidateCell = gridCellForScale(widget->m_widgetScale, false, candidateArea);
                 const QSize candidateSize = gridWidgetSize(
-                    kind, widget->m_cardVariant, cell, candidateGap);
+                    kind, widget->m_cardVariant, candidateCell, candidateGap);
                 const QRect overlap = candidateArea.intersected(
                     QRect(restoredPosition, candidateSize));
                 const int pixels = overlap.isValid() ? overlap.width() * overlap.height() : 0;
@@ -224,6 +224,7 @@ QList<DesktopWidget*> DesktopWidget::restoreWidgets(bool* validConfiguration)
                 screen = QGuiApplication::primaryScreen();
             const QRect area = screen ? screen->availableGeometry() : QRect();
             const int gap = gridGapForArea(area, widget->m_widgetScale);
+            const int cell = gridCellForScale(widget->m_widgetScale, false, area);
             const QSize size = gridWidgetSize(kind, widget->m_cardVariant, cell, gap);
             if (screen) {
                 restoredPosition.setX(qBound(area.left(), restoredPosition.x(),

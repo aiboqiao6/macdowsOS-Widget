@@ -1,8 +1,8 @@
 #pragma once
 
 #include "rendering/liquidglasswidget.h"
-#include "widgets/customwidget.h"
 #include "rendering/nativewindows.h"
+#include "widgets/customwidget.h"
 #include "platform/powerdevices.h"
 #include "widgets/countdowncard.h"
 
@@ -16,6 +16,7 @@
 #include <QList>
 #include <QFutureWatcher>
 #include <QPointer>
+#include <functional>
 
 class QAction;
 class QIcon;
@@ -55,6 +56,7 @@ public:
     static void showSettingsDialog();
     static void openLibrary() { showWidgetLibrary(); }
     static void openSidebarLibrary(NotificationPanel* panel);
+    static bool sidebarLibraryIsOpen(const NotificationPanel* panel);
     static bool sidebarLibraryContains(const NotificationPanel* panel, const QPoint& point);
     static void closeSidebarLibrary(const NotificationPanel* panel);
     static DesktopWidget* createSidebarWidget(QWidget* owner, CardKind kind, const QString& id,
@@ -62,8 +64,11 @@ public:
     bool isSidebarOnly() const { return m_sidebarOnly; }
     static void initializeDesktopServices();
     static QList<DesktopWidget*> desktopInstances();
+    QSize sidebarSize(int targetWidth) const;
+    void paintSidebar(QPainter& painter, const QRectF& target);
+    void refreshSidebarContent();
     QImage renderSidebar(int width, qreal dpr = 1);
-    static void setShellVisibility(bool visible);
+    static void setShellVisibility(const std::function<bool(const QScreen*)>& visibleOnScreen);
     static void setShellDimmed(bool dimmed);
     void editCountdown();
     static void openCustomWidgetEditor(const QString& definitionId = {},
@@ -106,7 +111,6 @@ protected:
     void resizeEvent(QResizeEvent* event) override;
     bool nativeEvent(const QByteArray& eventType, void* message, qintptr* result) override;
     bool wallpaperOnlyWhenIdle() const override { return !liveBackdropEnabled(); }
-    bool directBackdropDuringDrag() const override { return true; }
 
 private:
     friend class WidgetRegression;
@@ -139,6 +143,9 @@ private:
     static void setupTrayIcon();
     static void toggleWidgetVisibility();
     static void rearrangeWidgets();
+    void syncGroupSettings(qreal scale, bool mouseThrough, bool lowPower,
+                           qreal renderQuality, int fontSmoothing,
+                           bool imageAntialiasing = true);
     void applyScale(qreal scale);
     static void updateTrayVisibilityLabel();
     static void updateRearrangeLabel();
@@ -153,18 +160,16 @@ private:
     void handleDictionaryReply(QNetworkReply* reply);
     static void searchWeatherCity(QWidget* parent = nullptr);
     void updateCardGeometry();
+    qreal cardPaintScale() const;
     void drawAnalogClock(QPainter& painter, const QRectF& rect, QTime time,
                          bool darkPlate, bool transparentDial, bool worldDial = false) const;
     void drawClockFace(QPainter& painter, const QRectF& rect, int style, const QDateTime& now) const;
     void drawDigitalClock(QPainter& painter, const QRectF& rect, const QDateTime& now) const;
     QRectF drawWeatherIcon(QPainter& painter, const QRectF& rect, bool night,
                            int weatherCode = -1) const;
-    static int gridCellForScale(qreal scale, bool previewOnly = false);
+    static int gridCellForScale(qreal scale, bool previewOnly = false, const QRect& area = {});
     static int gridGapForArea(const QRect& area, qreal scale, bool previewOnly = false);
     static void arrangeGroup();
-    void syncGroupSettings(qreal scale, bool mouseThrough, bool lowPower,
-                           bool liveBackdrop, qreal renderQuality, int fontSmoothing,
-                           bool imageAntialiasing = true);
     void moveToGroupPosition();
     static void showWidgetLibrary();
     static WidgetLibraryDialog* widgetLibrary();
@@ -219,7 +224,7 @@ private:
     bool m_restoringPosition = false;
     bool m_hasSavedPosition = false;
     QPoint m_dragOrigin;
-    NativeWindows::HiddenWindows m_dragHiddenWindows;
+    std::shared_ptr<NativeWindows::ExternalWindowHiding> m_dragWindowHiding;
     bool m_clickPending = false;
     qreal m_widgetScale = 1.0;
     int m_devicePollCount = 0;

@@ -14,6 +14,7 @@
 #include <QClipboard>
 #include <QDir>
 #include <QDrag>
+#include <QDropEvent>
 #include <QMap>
 #include <QMimeData>
 #include <QFile>
@@ -86,42 +87,6 @@ struct PidlDeleter {
 struct MenuDeleter { void operator()(HMENU__ *value) const { DestroyMenu(value); } };
 using Pidl = std::unique_ptr<ITEMIDLIST, PidlDeleter>;
 using Menu = std::unique_ptr<HMENU__, MenuDeleter>;
-
-// Region-clipped windows lose DWM shadows. A transparent, input-pass-through
-// companion supplies the Windows shadow without painting a second outline.
-class ShadowWindow final : public QQuickWindow {
-public:
-    ShadowWindow()
-    {
-        setFlags(Qt::Tool | Qt::FramelessWindowHint | Qt::WindowDoesNotAcceptFocus | Qt::WindowTransparentForInput);
-        setColor(Qt::transparent);
-    }
-    void configure()
-    {
-        const HWND hwnd = reinterpret_cast<HWND>(winId());
-        SetWindowLongPtrW(hwnd, GWL_STYLE, GetWindowLongPtrW(hwnd, GWL_STYLE) | WS_THICKFRAME);
-        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & ~WS_EX_LAYERED);
-        const DWMNCRENDERINGPOLICY policy = DWMNCRP_ENABLED;
-        DwmSetWindowAttribute(hwnd, DWMWA_NCRENDERING_POLICY, &policy, sizeof(policy));
-        const COLORREF border = DWMWA_COLOR_NONE;
-        DwmSetWindowAttribute(hwnd, DWMWA_BORDER_COLOR, &border, sizeof(border));
-        const MARGINS margins = {-1, -1, -1, -1};
-        DwmExtendFrameIntoClientArea(hwnd, &margins);
-        const HRGN empty = CreateRectRgn(0, 0, 0, 0);
-        DWM_BLURBEHIND alpha = {};
-        alpha.dwFlags = DWM_BB_ENABLE | DWM_BB_BLURREGION;
-        alpha.fEnable = TRUE;
-        alpha.hRgnBlur = empty;
-        DwmEnableBlurBehindWindow(hwnd, &alpha);
-        DeleteObject(empty);
-    }
-protected:
-    bool nativeEvent(const QByteArray &type, void *message, qintptr *result) override
-    {
-        if (static_cast<MSG *>(message)->message == WM_NCCALCSIZE) { *result = 0; return true; }
-        return QQuickWindow::nativeEvent(type, message, result);
-    }
-};
 
 QImage menuBitmap(HBITMAP bitmap)
 {
@@ -503,8 +468,6 @@ NativeShell::~NativeShell()
     m_menu2 = nullptr;
     m_menu3 = nullptr;
     m_menuSession.reset();
-    if (m_shadowWindow) NativeWindows::unregisterGlassWindow(m_shadowWindow->winId());
-    delete m_shadowWindow;
     delete m_glassWindow;
     QCoreApplication::instance()->removeNativeEventFilter(this);
     if (m_comInitialized) OleUninitialize();
@@ -525,24 +488,15 @@ void NativeShell::attachWindow(QQuickWindow *window)
 
 void NativeShell::updateShadow()
 {
-    if (!m_window) return;
-    const HWND owner = reinterpret_cast<HWND>(m_window->winId());
-    if (!m_window->isVisible() || IsIconic(owner) || IsZoomed(owner)) {
-        if (m_shadowWindow) m_shadowWindow->hide();
+    if (!m_window || !m_window->isVisible()) {
+        if (m_shadowWindow)
+            m_shadowWindow->hide();
         return;
     }
-    if (!m_shadowWindow) {
-        m_shadowWindow = new ShadowWindow;
-        NativeWindows::registerGlassWindow(m_shadowWindow->winId());
-    }
-    m_shadowWindow->setGeometry(m_window->geometry());
-    if (!m_shadowWindow->isVisible()) m_shadowWindow->show();
-    static_cast<ShadowWindow *>(m_shadowWindow)->configure();
-    RECT bounds = {};
-    GetWindowRect(owner, &bounds);
-    SetWindowPos(reinterpret_cast<HWND>(m_shadowWindow->winId()), owner,
-                 bounds.left, bounds.top, bounds.right - bounds.left, bounds.bottom - bounds.top,
-                 SWP_NOACTIVATE | SWP_FRAMECHANGED);
+    if (!m_shadowWindow)
+        m_shadowWindow = NativeWindows::createWindowShadow(QStringLiteral("finderWindowShadow"));
+    if (m_shadowWindow)
+        NativeWindows::synchronizeWindowShadow(*m_shadowWindow, *m_window);
 }
 
 void NativeShell::updateSidebarGlass()
@@ -555,6 +509,13 @@ void NativeShell::updateSidebarGlass()
         m_glassWindow = new WidgetGlass;
         m_glassWindow->setWindowFlags(Qt::Tool | Qt::FramelessWindowHint | Qt::WindowDoesNotAcceptFocus
                                      | Qt::WindowTransparentForInput | Qt::NoDropShadowWindowHint);
+        const auto synchronizeSidebarTint = [this] {
+            if (m_window)
+                m_window->setProperty("frostedSidebar",
+                    m_glassWindow->materialStyle() == LiquidGlassStyle::Style::Ios18Blur);
+        };
+        connect(m_glassWindow, &QtGlassFlowScene::materialStyleChanged, this, synchronizeSidebarTint);
+        synchronizeSidebarTint();
     }
     const auto visibility = m_window->visibility();
     const bool fullScreen = visibility == QWindow::FullScreen;
@@ -627,6 +588,10 @@ void NativeShell::applyBackdrop()
 
 bool NativeShell::eventFilter(QObject *watched, QEvent *event)
 {
+    // Qt Quick 6.11 does not expose the native modifier flags on DragEvent.
+    if (watched == m_window && (event->type() == QEvent::DragEnter
+        || event->type() == QEvent::DragMove || event->type() == QEvent::Drop))
+        m_dropModifiers = static_cast<QDropEvent *>(event)->modifiers();
     if (watched == m_window && m_dragActive && (event->type() == QEvent::Hide || event->type() == QEvent::Close)) QDrag::cancel();
     if (watched == m_window && event->type() == QEvent::PlatformSurface) {
         const auto *surface = static_cast<QPlatformSurfaceEvent *>(event);
@@ -692,7 +657,7 @@ bool NativeShell::showContextMenu(const QString &value, QQuickItem *anchor, qrea
 }
 
 bool NativeShell::showSelectionMenu(const QStringList& values, QQuickItem* anchor,
-                                    qreal x, qreal y, bool background)
+                                    qreal x, qreal y, bool background, QQuickItem* opener)
 {
     if (!m_comInitialized || !anchor || !anchor->window() || m_menuOpen || m_commandPending
         || QApplication::activePopupWidget()) return false;
@@ -709,7 +674,10 @@ bool NativeShell::showSelectionMenu(const QStringList& values, QQuickItem* ancho
         if (!QFileInfo::exists(path) || (background && !QFileInfo(path).isDir())) return false;
         if (!paths.contains(path, Qt::CaseInsensitive)) paths.append(path);
     }
-    if (!background && multipleParents(paths)) return showMixedSelectionMenu(paths, anchor, x, y);
+    const QRect toggleAnchor = opener && opener->window() == anchor->window()
+        ? QRect(opener->mapToGlobal(QPointF()).toPoint(), opener->size().toSize()) : QRect{};
+    if (!background && multipleParents(paths))
+        return showMixedSelectionMenu(paths, anchor->mapToGlobal(QPointF(x, y)).toPoint(), toggleAnchor);
     const QString path = paths.first();
     auto session = std::make_shared<FinderShellMenuSession>();
     if (!session->comInitialized) return false;
@@ -934,7 +902,7 @@ bool NativeShell::showSelectionMenu(const QStringList& values, QQuickItem* ancho
         });
     });
     SetForegroundWindow(session->ownerHandle);
-    popup->popup(m_window->mapToGlobal(point.toPoint()));
+    popup->popup(m_window->mapToGlobal(point.toPoint()), toggleAnchor);
     return true;
 }
 
@@ -1028,7 +996,7 @@ bool NativeShell::queueFileCommand(const QString& command, const QStringList& va
     return true; // Accepted for dispatch, not evidence that a file action completed.
 }
 
-bool NativeShell::showMixedSelectionMenu(const QStringList &paths, QQuickItem *anchor, qreal x, qreal y)
+bool NativeShell::showMixedSelectionMenu(const QStringList &paths, const QPoint &position, const QRect &toggleAnchor)
 {
     auto font = QApplication::font();
     font.setPixelSize(qRound(ShellAppearance::number("finder.menuFont")));
@@ -1060,7 +1028,7 @@ bool NativeShell::showMixedSelectionMenu(const QStringList &paths, QQuickItem *a
             } else queueMixedSelectionCommand(*command, paths);
         });
     });
-    popup->popup(anchor->mapToGlobal(QPointF(x, y)).toPoint());
+    popup->popup(position, toggleAnchor);
     return true;
 }
 
@@ -1111,11 +1079,48 @@ bool NativeShell::queueMixedSelectionCommand(const QString &command, const QStri
     return true;
 }
 
+namespace {
+QVariantMap contextHistoryCommands(IContextMenu *context, HMENU menu)
+{
+    QVariantMap result;
+    for (const auto &verb : {QStringLiteral("undo"), QStringLiteral("redo")}) {
+        const UINT command = shellVerb(context, menu, verb);
+        wchar_t label[1024] = {};
+        if (command && GetMenuStringW(menu, command, label, int(std::size(label)), MF_BYCOMMAND))
+            result.insert(verb, menuText(label).section(QLatin1Char('\t'), 0, 0));
+    }
+    return result;
+}
+}
+
+bool NativeShell::canReadBackgroundMenu() const
+{
+    return m_comInitialized && m_window && m_window->isVisible() && !m_commandPending;
+}
+
+bool NativeShell::canPasteFiles() const
+{
+    return canReadBackgroundMenu() && ShellFileOperations::validDropSources(QApplication::clipboard()->mimeData());
+}
+
+QVariantMap NativeShell::readBackgroundMenu(const QString &value)
+{
+    FinderShellMenuSession session;
+    const QFileInfo folder(localPath(value));
+    if (!session.comInitialized || !folder.isDir())
+        return {};
+    session.context = shellMenu(nullptr, {folder.absoluteFilePath()}, true);
+    session.menu.reset(CreatePopupMenu());
+    if (!session.context || !session.menu || FAILED(session.context->QueryContextMenu(session.menu.get(), 0, 1, 0x7fff, CMF_NORMAL)))
+        return {};
+    return contextHistoryCommands(session.context.Get(), session.menu.get());
+}
+
 QVariantMap NativeShell::backgroundCommands(const QString &value)
 {
     const QPointer<NativeShell> guard(this);
     QVariantMap result;
-    if (!m_comInitialized || !m_window || !m_window->isVisible() || m_commandPending) return result;
+    if (!canReadBackgroundMenu()) return result;
     const QFileInfo info(localPath(value));
     if (!info.exists() || !info.isDir()) return result;
     if (ShellFileOperations::validDropSources(QApplication::clipboard()->mimeData()))
@@ -1129,13 +1134,7 @@ QVariantMap NativeShell::backgroundCommands(const QString &value)
     if (!guard || !session->owner || !session->owner->isVisible() || !session->context || !session->menu) return result;
     if (FAILED(session->context->QueryContextMenu(session->menu.get(), 0, 1, 0x7fff, CMF_NORMAL))) return result;
     if (!guard || !session->owner || !session->owner->isVisible()) return result;
-    for (const auto &verb : {QStringLiteral("undo"), QStringLiteral("redo")}) {
-        const UINT command = shellVerb(session->context.Get(), session->menu.get(), verb);
-        if (!command) continue;
-        wchar_t label[1024] = {};
-        if (GetMenuStringW(session->menu.get(), command, label, int(std::size(label)), MF_BYCOMMAND))
-            result.insert(verb, menuText(label).section('	', 0, 0));
-    }
+    result.insert(contextHistoryCommands(session->context.Get(), session->menu.get()));
     return result;
 }
 
@@ -1235,6 +1234,21 @@ bool NativeShell::showTransferWindow()
     return ShellFileOperations::showFinderTransferWindow();
 }
 
+bool NativeShell::queueDropTransfer(const QStringList &values, const QString &target, int action)
+{
+    if (validatedTransferPaths(values, target, action).isEmpty())
+        return false;
+
+    m_commandPending = true;
+    // A transfer runs a modal event loop. Enter it only after QML's drop
+    // handler has unwound, since refreshing the model can destroy that item.
+    QTimer::singleShot(0, this, [this, values, target, action] {
+        m_commandPending = false;
+        transferItems(values, target, action);
+    });
+    return true;
+}
+
 bool NativeShell::transferItems(const QStringList &values, const QString &target, int action)
 {
     QStringList skippedPaths;
@@ -1243,29 +1257,43 @@ bool NativeShell::transferItems(const QStringList &values, const QString &target
     return completed && (action != Qt::MoveAction || skippedPaths.isEmpty());
 }
 
+QStringList NativeShell::validatedTransferPaths(const QStringList &values, const QString &target, int action) const
+{
+    if (!m_comInitialized || !m_window || !m_window->isVisible() || m_commandPending
+        || (action != Qt::CopyAction && action != Qt::MoveAction) || values.isEmpty() || values.size() > 4096)
+        return {};
+    const QUrl targetUrl(target);
+    const QFileInfo destinationInfo(targetUrl.toLocalFile());
+    if (!targetUrl.isLocalFile() || !destinationInfo.isDir())
+        return {};
+    QStringList paths;
+    for (const auto &value : values) {
+        const QUrl url(value);
+        if (!url.isLocalFile())
+            return {};
+        const QFileInfo info(url.toLocalFile());
+        if (!info.exists() || (action == Qt::MoveAction && info.absolutePath().compare(
+            destinationInfo.absoluteFilePath(), Qt::CaseInsensitive) == 0))
+            return {};
+        const QString path = info.absoluteFilePath();
+        if (!paths.contains(path, Qt::CaseInsensitive))
+            paths.append(path);
+    }
+    return paths;
+}
+
 bool NativeShell::transferItems(const QStringList &values, const QString &target, int action,
                                 QStringList &skippedPaths)
 {
     const QPointer<NativeShell> guard(this);
-    if (!m_comInitialized || !m_window || !m_window->isVisible() || m_commandPending
-        || (action != Qt::CopyAction && action != Qt::MoveAction) || values.isEmpty() || values.size() > 4096) return false;
-    const QUrl targetUrl(target);
-    const QFileInfo destinationInfo(targetUrl.isLocalFile() ? targetUrl.toLocalFile() : QString());
-    if (!targetUrl.isLocalFile() || !destinationInfo.exists() || !destinationInfo.isDir()) return false;
-    QStringList paths;
-    for (const auto &value : values) {
-        const QUrl url(value);
-        if (!url.isLocalFile()) return false;
-        const QFileInfo info(url.toLocalFile());
-        if (!info.exists()) return false;
-        const QString path = info.absoluteFilePath();
-        if (action == Qt::MoveAction && info.absolutePath().compare(destinationInfo.absoluteFilePath(), Qt::CaseInsensitive) == 0) return false;
-        if (!paths.contains(path, Qt::CaseInsensitive)) paths.append(path);
-    }
+    const QStringList paths = validatedTransferPaths(values, target, action);
+    if (paths.isEmpty())
+        return false;
+
     m_commandPending = true;
     FinderTransfer activity;
     activeFinderTransfers.append(&activity);
-    const auto result = ShellFileOperations::transfer(paths, destinationInfo.absoluteFilePath(),
+    const auto result = ShellFileOperations::transfer(paths, QUrl(target).toLocalFile(),
         Qt::DropAction(action), m_window->winId(), ShellFileOperations::Naming::Standard,
         [guard, &activity](const QString &source, const QString &destination, int percent) {
             if (!guard) return true;
@@ -1412,13 +1440,12 @@ QString handlerString(IAssocHandler *handler, HRESULT (STDMETHODCALLTYPE IAssocH
     CoTaskMemFree(value);
     return text;
 }
-}
 
-QVariantList NativeShell::openWithApplications(const QString &value) const
+QVariantList enumerateOpenWithApplications(const QString &value)
 {
     QVariantList applications;
     const auto path = openWithPath(value);
-    auto handlers = m_comInitialized && !path.isEmpty() ? openWithHandlers(path) : nullptr;
+    auto handlers = !path.isEmpty() ? openWithHandlers(path) : nullptr;
     if (!handlers)
         return applications;
 
@@ -1432,6 +1459,18 @@ QVariantList NativeShell::openWithApplications(const QString &value) const
         applications.append(QVariantMap{{"id", id}, {"name", name}});
     }
     return applications;
+}
+}
+
+QVariantList NativeShell::openWithApplications(const QString &value) const
+{
+    return m_comInitialized ? enumerateOpenWithApplications(value) : QVariantList{};
+}
+
+QVariantList NativeShell::readOpenWithMenu(const QString &value)
+{
+    const FinderShellMenuSession session;
+    return session.comInitialized ? enumerateOpenWithApplications(value) : QVariantList{};
 }
 
 void NativeShell::openWithApplication(const QString &value, const QString &id)

@@ -8,6 +8,7 @@
 #include <cmath>
 #include <QWheelEvent>
 #include <QClipboard>
+#include <QLocale>
 #include <QDesktopServices>
 #include <QPicture>
 #include <QUrlQuery>
@@ -49,6 +50,7 @@
 #include "finder/WindowManager.h"
 #include "finder/FileLocations.h"
 #include "finder/NativeShell.h"
+#include "finder/WidgetGlass.h"
 #include "finder/FileFilterModel.h"
 #include <QQuickItem>
 #include <QQuickWindow>
@@ -73,6 +75,12 @@
 #include "shell/applicationcatalog.h"
 #include "shell/windowmodel.h"
 #include "shell/windowmotion.h"
+#ifdef Q_OS_WIN
+namespace DesktopWindowMotion {
+QImage rasterizeGenieForTest(const QImage &source, const QList<GenieRow> &mesh, qreal scale);
+}
+#endif
+
 #include "shell/dockminimizeprotocol.h"
 #include "shell/desktopinput.h"
 #include "desktopnativefixture.h"
@@ -82,13 +90,15 @@
 #include "shell/dockwindow.h"
 #include "shell/menubarwindow.h"
 #include "shell/searchpanel.h"
+#include "shell/searchquery.h"
+#include "platform/visualaccessibility.h"
+#include "shell/spotlightanswer.h"
 #include "shell/controlcenter.h"
 #include "shell/controlgallery.h"
 #include <QDragEnterEvent>
 #include <QDropEvent>
 #include "shell/notificationstore.h"
 #include "shell/notificationpanel.h"
-#include "shell/shellmotion.h"
 #include "shell/desktopcontroller.h"
 #include "shell/shellsettings.h"
 #include "shell/shellicons.h"
@@ -99,6 +109,7 @@
 #include <QStackedWidget>
 
 #include <QApplication>
+#include <QChronoTimer>
 #include <QAbstractItemView>
 #include <QCheckBox>
 #include <QComboBox>
@@ -133,6 +144,7 @@
 #include <QPointer>
 #include <QProcess>
 #include <QScreen>
+#include <QSysInfo>
 #include <QWindow>
 #include <QSettings>
 #include <QSlider>
@@ -142,6 +154,8 @@
 #include <QSharedMemory>
 #include <QScopeGuard>
 #include <shlobj.h>
+#include <propkey.h>
+#include <propvarutil.h>
 #include <QSemaphore>
 #include <QScrollArea>
 #include <QScrollBar>
@@ -149,6 +163,7 @@
 #include <QTemporaryDir>
 #include <QSystemTrayIcon>
 #include <QTimer>
+#include <QToolTip>
 #include <QMenu>
 #include <QtTest>
 #include "controlcenterglassprobe.h"
@@ -264,11 +279,6 @@ public:
 class ToggleLiveGlass : public TestGlass {
 protected:
     bool wallpaperOnlyWhenIdle() const override { return !liveBackdropEnabled(); }
-};
-
-class DesktopDragGlass : public ToggleLiveGlass {
-protected:
-    bool directBackdropDuringDrag() const override { return true; }
 };
 
 class DesktopLayerProbe : public LiquidGlassWidget {
@@ -564,7 +574,7 @@ private slots:
       QCOMPARE(disk().value("foreign"), seed.value("foreign"));
       DesktopWidget restored(nullptr, DesktopWidget::CardKind::Battery, false,
                              "locked-settings-restored", 0, false);
-      QVERIFY(!restored.liveBackdropEnabled());
+      QVERIFY(restored.liveBackdropEnabled());
 #endif
   }
 
@@ -647,7 +657,7 @@ private slots:
       });
       auto windowsFuture = QtConcurrent::run([finish] {
           finish();
-          return QVector<DesktopWindow>{};
+          return WindowModel::WindowSnapshot{};
       });
       apps->m_scan.setFuture(appsFuture);
       windows->m_scan.setFuture(windowsFuture);
@@ -1716,8 +1726,6 @@ private slots:
     }
 
     void macAlertsFadeReverseWithoutBlockingResultsOrLeakingCapture() {
-        qApp->setProperty("windowMotionDisabled", false);
-        auto restore = qScopeGuard([] { qApp->setProperty("windowMotionDisabled", true); });
         const auto ghosts = [] {
             QList<QWidget*> result;
             for (auto *w : QApplication::topLevelWidgets())
@@ -2190,7 +2198,8 @@ private slots:
         refresh();model.applyStage(second.windows[0]);
         QTRY_VERIFY(!minimized(second.windows[0])&&minimized(first.windows[0])&&minimized(first.windows[1]));
         QVERIFY(minimized(second.windows[1]));
-        refresh();model.m_active=first.windows[0];
+        refresh();
+        QVERIFY(model.activate(first.windows[0]));
         prefs->setValue("shell/stage/allWindows",1);
         QTRY_VERIFY(!minimized(first.windows[0]));
         QVERIFY(minimized(first.windows[1]));
@@ -2216,6 +2225,166 @@ private slots:
 #endif
     }
 
+    void desktopStageKeepsNewForegroundWindowsVisibleDuringAdmissionAndRestore() {
+#ifdef Q_OS_WIN
+        auto *prefs = ShellPreferences::instance();
+        QVERIFY(prefs->setValue("shell/stage/allWindows", 1));
+        DesktopNativeFixture fixture;
+        QVERIFY(fixture.start());
+        const auto first = fixture.windows[0];
+        const auto second = fixture.windows[1];
+        const auto third = fixture.windows[2];
+        const auto snapshot = [&](quintptr active, const QSet<quintptr> &included) {
+            auto windows = WindowModel::enumerate();
+            windows.removeIf([&](const auto &window) { return !included.contains(window.id); });
+            for (auto &window : windows)
+                window.active = window.id == active;
+            return windows;
+        };
+        const auto iconic = [](quintptr id) { return IsIconic(reinterpret_cast<HWND>(id)); };
+        WindowModel model(nullptr, false);
+        QObject::disconnect(&model.m_scan, nullptr, &model, nullptr);
+        model.acceptSnapshot(snapshot(first, {first}), false);
+        QVERIFY(model.windowById(first));
+        const auto display = model.windowById(first)->display;
+        model.setStageEnabled(true);
+
+        auto visibleBeforeFocus = snapshot(first, {first, second});
+        QCOMPARE(visibleBeforeFocus.size(), 2);
+        model.acceptSnapshot(visibleBeforeFocus, false);
+        QCOMPARE(model.stageSelection(display), first);
+        QVERIFY(model.m_stageAdmission.isActive());
+        QVERIFY(!model.m_stageHidden.contains(second));
+        QVERIFY(!iconic(second));
+        for (auto &window : visibleBeforeFocus)
+            window.active = window.id == second;
+        model.acceptSnapshot(visibleBeforeFocus, false);
+        QCOMPARE(model.stageSelection(display), second);
+        QVERIFY(!model.m_stageHidden.contains(second));
+        QTRY_VERIFY(iconic(first));
+        QVERIFY(!iconic(second));
+
+        QVERIFY(ShowWindowAsync(reinterpret_cast<HWND>(third), SW_SHOWNOACTIVATE));
+        QTRY_VERIFY(!iconic(third));
+        const auto thirdTakesFocus = snapshot(third, {first, second, third});
+        QCOMPARE(thirdTakesFocus.size(), 3);
+        const DesktopWindowMotion::StagePreviewSlices preview{
+            {QRectF(0, 0, 100, 70), QRectF(20, 140, 100, 70)}
+        };
+        QVERIFY(model.activateFromStage(first, preview, {}));
+        QVERIFY(DesktopWindowMotion::stageRestorePreviewVisible(first));
+        model.acceptSnapshot(thirdTakesFocus, false);
+        QCOMPARE(model.stageSelection(display), third);
+        QVERIFY(!DesktopWindowMotion::stageRestorePreviewVisible(first));
+        QVERIFY(!model.m_stageHidden.contains(third));
+        QTRY_VERIFY(iconic(second));
+        QVERIFY(!iconic(third));
+        model.setStageEnabled(false);
+        QTRY_VERIFY(!iconic(first) && !iconic(second));
+#endif
+    }
+
+    void desktopStageDropSplitsAutomaticGroupsAndPreservesMinimizedWindows_data() {
+        QTest::addColumn<int>("dockPosition");
+        QTest::newRow("left-strip") << 0;
+        QTest::newRow("right-strip") << 1;
+    }
+
+    void desktopStageDropSplitsAutomaticGroupsAndPreservesMinimizedWindows() {
+#ifdef Q_OS_WIN
+        QFETCH(int, dockPosition);
+        auto *prefs = ShellPreferences::instance();
+        QVERIFY(prefs->setValue("shell/dock/enabled", true));
+        QVERIFY(prefs->setValue("shell/dock/position", dockPosition));
+        DesktopNativeFixture fixture;
+        QVERIFY(fixture.start());
+        const quintptr dropped = fixture.windows[0], retained = fixture.windows[1];
+        const quintptr manuallyMinimized = fixture.windows[2];
+        QVERIFY(IsIconic(reinterpret_cast<HWND>(manuallyMinimized)));
+        ShellPreferences::instance()->setValue("shell/stage/allWindows", 0);
+        WindowModel model(nullptr, false);
+        QObject::disconnect(&model.m_scan, nullptr, &model, nullptr);
+        for (const auto &window : WindowModel::enumerate())
+            if (window.process == fixture.process.processId())
+                model.m_windows.append(window);
+        QCOMPARE(model.m_windows.size(), 3);
+        model.m_active = dropped;
+        model.setStageEnabled(true);
+        WindowOverview overview(&model, true, [](const QString &) {});
+        auto *screen = QGuiApplication::primaryScreen();
+        QVERIFY(screen);
+        overview.setStageScreen(screen);
+        overview.open(screen);
+
+        const auto strip = overview.stageBounds(screen);
+        const bool rightStrip = dockPosition == 1;
+        const int movement = rightStrip ? 40 : -40;
+        QCOMPARE(overview.m_stageRight, rightStrip);
+        if (rightStrip)
+            QCOMPARE(strip.right(), screen->availableGeometry().right());
+        else
+            QCOMPARE(strip.left(), screen->availableGeometry().left());
+        const int outside = rightStrip ? strip.left() - 1 : strip.right() + 1;
+        QVERIFY(!overview.acceptStageDrop(dropped, QPoint(outside, strip.center().y()), movement));
+        QVERIFY(!overview.acceptStageDrop(dropped, strip.center(), -movement));
+        QVERIFY(overview.acceptStageDrop(dropped, strip.center(), movement));
+        QCOMPARE(model.stageGroup(dropped), (QSet<quintptr>{dropped}));
+        QCOMPARE(model.stageGroup(retained), (QSet<quintptr>{retained}));
+        QTRY_VERIFY(IsIconic(reinterpret_cast<HWND>(dropped)));
+        QVERIFY(!IsIconic(reinterpret_cast<HWND>(retained)));
+        QVERIFY(IsIconic(reinterpret_cast<HWND>(manuallyMinimized)));
+        model.setStageEnabled(false);
+        QTRY_VERIFY(!IsIconic(reinterpret_cast<HWND>(dropped)));
+#endif
+    }
+
+    void desktopStageTracksFinderTitleBarMoves() {
+#ifdef Q_OS_WIN
+        auto *prefs = ShellPreferences::instance();
+        QVERIFY(prefs->setValue("shell/stage/enabled", true));
+        DesktopInput input([](const QString &) {}, [](const QString &) {});
+        QVERIFY(input.m_moveHook);
+        QWindow finder;
+        finder.setProperty("desktopApplicationWindow", true);
+        finder.setGeometry(360, 210, 500, 420);
+        finder.show();
+        const quintptr id = finder.winId();
+        const auto hwnd = reinterpret_cast<HWND>(id);
+        // WinEvent tracking needs a visible HWND, independent of Qt render exposure.
+        QTRY_VERIFY(IsWindowVisible(hwnd));
+        QWindow panel;
+        panel.setGeometry(920, 210, 300, 220);
+        panel.show();
+        QTRY_VERIFY(IsWindowVisible(reinterpret_cast<HWND>(panel.winId())));
+
+        int dropCount = 0;
+        QRect start;
+        int horizontalMovement = 0;
+        input.setStageDropHandler([&](quintptr moved, QPoint, const QRect &original, int travel) {
+            if (moved == id) {
+                start = original;
+                horizontalMovement = travel;
+                ++dropCount;
+            }
+            return true;
+        });
+        NotifyWinEvent(EVENT_SYSTEM_MOVESIZESTART, hwnd, OBJID_WINDOW, CHILDID_SELF);
+        QTRY_COMPARE(input.m_movingWindow, id);
+        const auto original = input.m_moveStart;
+        NotifyWinEvent(EVENT_SYSTEM_MOVESIZESTART, reinterpret_cast<HWND>(panel.winId()), OBJID_WINDOW, CHILDID_SELF);
+        QCoreApplication::processEvents();
+        QCOMPARE(input.m_movingWindow, id);
+
+        QVERIFY(SetWindowPos(hwnd, nullptr, original.x() - 48, original.y(), 0, 0,
+                             SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE));
+        NotifyWinEvent(EVENT_SYSTEM_MOVESIZEEND, hwnd, OBJID_WINDOW, CHILDID_SELF);
+        QTRY_COMPARE(dropCount, 1);
+        QCOMPARE(start, original);
+        QCOMPARE(horizontalMovement, -48);
+        QCOMPARE(input.m_movingWindow, quintptr(0));
+#endif
+    }
+
     void desktopMenuBarAutoHideModesMatchDisplayFullscreenState() {
         const QRect upper(-1920, -1080, 1920, 1080);
         const QRect lower(-1920, 0, 1920, 1080);
@@ -2238,7 +2407,6 @@ private slots:
     void desktopMenuBarEdgeDwellCancelsAndRechecksRevealTarget() {
         using Dwell = MenuBarWindow::EdgeDwell;
         ShellPreferences::instance()->setValue("shell/bar/enabled", false);
-        ShellPreferences::instance()->setValue("shell/motion", false);
         ApplicationCatalog apps(nullptr, false);
         WindowModel windows(nullptr, false);
         SystemControls system(nullptr, [](auto, const auto &) { return SystemControlSnapshot{}; });
@@ -2293,7 +2461,6 @@ private slots:
         auto *prefs = ShellPreferences::instance();
         prefs->setValue("shell/bar/enabled", false);
         prefs->setValue("shell/bar/background", false);
-        prefs->setValue("shell/motion", true);
         ApplicationCatalog apps(nullptr, false);
         WindowModel windows(nullptr, false);
         SystemControls system(nullptr, [](auto, const auto &) { return SystemControlSnapshot{}; });
@@ -2315,10 +2482,6 @@ private slots:
         bar.m_reveal.setCurrentTime(bar.m_reveal.duration());
         QCOMPARE(bar.m_hiddenProgress, 0.0);
 
-        ShellPreferences::instance()->setValue("shell/motion", false);
-        bar.animateHidden(true);
-        QCOMPARE(bar.m_reveal.state(), QAbstractAnimation::Stopped);
-        QCOMPARE(bar.m_hiddenProgress, 1.0);
     }
 
     void desktopMenuBarReservesTopEdgeForMaximizedWindows() {
@@ -2367,6 +2530,104 @@ private slots:
         bar.showMenu("system", bar.anchorFor("system").bottomLeft());
         QVERIFY(bar.m_menu && bar.m_menu->isVisible());
         QCOMPARE(bar.m_openMenu, QStringLiteral("system"));
+    }
+
+    void desktopMenuBarLogoDoubleClickClosesOnce() {
+#ifdef Q_OS_WIN
+        auto *prefs = ShellPreferences::instance();
+        QVERIFY(prefs->setValue("shell/bar/enabled", true));
+        QVERIFY(prefs->setValue("shell/bar/reserve", false));
+        QVERIFY(prefs->setValue("shell/bar/autoHide", 0));
+        ApplicationCatalog apps(nullptr, false);
+        WindowModel windows(nullptr, false);
+        SystemControls system(nullptr, [](auto, const auto &) { return SystemControlSnapshot{}; });
+        MenuBarWindow bar(&apps, &windows, &system, [](const QString &) {});
+        QVERIFY(QTest::qWaitForWindowExposed(&bar));
+        const QPoint global = bar.anchorFor("system").center();
+        const auto local = bar.mapFromGlobal(global);
+        const HWND hwnd = reinterpret_cast<HWND>(bar.winId());
+        POINT native{qRound(local.x() * bar.devicePixelRatioF()), qRound(local.y() * bar.devicePixelRatioF())};
+        QVERIFY(ClientToScreen(hwnd, &native));
+        QCOMPARE(GetAncestor(WindowFromPoint(native), GA_ROOT), hwnd);
+        POINT oldPointer{};
+        QVERIFY(GetCursorPos(&oldPointer));
+        const auto restorePointer = qScopeGuard([oldPointer] { SetCursorPos(oldPointer.x, oldPointer.y); });
+        QVERIFY(SetCursorPos(native.x, native.y));
+
+        bar.showMenu("system", global);
+        auto *menu = bar.m_menu;
+        QVERIFY(menu && menu->isVisible());
+        menu->dismissFromAnchor();
+        QSignalSpy opened(menu, &QMenu::aboutToShow);
+        QSignalSpy closed(menu, &QMenu::aboutToHide);
+        INPUT clicks[4]{};
+        for (int i = 0; i < 4; ++i) {
+            clicks[i].type = INPUT_MOUSE;
+            clicks[i].mi.dwFlags = i % 2 ? MOUSEEVENTF_LEFTUP : MOUSEEVENTF_LEFTDOWN;
+        }
+        QCOMPARE(SendInput(4, clicks, sizeof(INPUT)), UINT(4));
+        QTRY_COMPARE(closed.count(), 1);
+        QTRY_VERIFY(!bar.m_popupTitlePress);
+        QCOMPARE(opened.count(), 1);
+        QVERIFY(!menu->isVisible());
+        QCOMPARE(bar.m_openMenu, QString());
+
+        // A later intentional click opens the existing menu exactly once.
+        QTest::qWait(GetDoubleClickTime());
+        QCOMPARE(SendInput(2, clicks, sizeof(INPUT)), UINT(2));
+        QTRY_COMPARE(opened.count(), 2);
+        QVERIFY(menu->isVisible());
+        QCOMPARE(closed.count(), 1);
+        menu->dismissFromAnchor();
+#endif
+    }
+
+    void desktopAnchoredGlassMenusDismissTheirPopupChain() {
+        QWidget host;
+        host.resize(420, 320);
+        QPushButton button(QStringLiteral("Options"), &host);
+        button.setGeometry(20, 20, 130, 32);
+        host.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&host));
+        LiquidGlassMenu menu(host.font(), &host);
+        auto *child = new LiquidGlassMenu(host.font(), &menu);
+        child->setTitle(QStringLiteral("Submenu"));
+        child->addAction(QStringLiteral("Entry"));
+        menu.addMenu(child);
+        QSignalSpy clicked(&button, &QPushButton::clicked);
+        QSignalSpy closed(&menu, &QMenu::aboutToHide);
+        const QRect anchor(button.mapToGlobal(QPoint()), button.size());
+        menu.popupForControl(anchor);
+        QTRY_VERIFY(menu.isVisible());
+        menu.setActiveAction(child->menuAction());
+        child->popup(menu.geometry().topRight() + QPoint(18, 0));
+        QTRY_COMPARE(QApplication::activePopupWidget(), static_cast<QWidget *>(child));
+        auto *surface = child->findChild<QtGlassFlowScene*>();
+        QVERIFY(surface);
+        QTRY_VERIFY(surface->glassPresentationOpacity() > .99);
+        const auto hasClosingFrame = [] {
+            const auto windows = QApplication::topLevelWidgets();
+            return std::any_of(windows.cbegin(), windows.cend(), [](QWidget *window) {
+                return window->objectName() == QStringLiteral("glassMenuClosingFrame");
+            });
+        };
+        QTRY_VERIFY(!hasClosingFrame());
+        const QPoint point = anchor.center();
+        QMouseEvent press(QEvent::MouseButtonDblClick, child->mapFromGlobal(point), point,
+                          Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+        QCoreApplication::sendEvent(child, &press);
+        QVERIFY(!child->isVisible());
+        QVERIFY(!menu.isVisible());
+        QCOMPARE(closed.count(), 1);
+        QCOMPARE(clicked.count(), 0);
+        QVERIFY(child->testAttribute(Qt::WA_NoMouseReplay));
+        QVERIFY(menu.testAttribute(Qt::WA_NoMouseReplay));
+        QVERIFY(!hasClosingFrame());
+
+        menu.popupForControl(anchor);
+        QTRY_VERIFY(menu.isVisible());
+        menu.dismissFromAnchor();
+        QCOMPARE(closed.count(), 2);
     }
 
     void desktopMenuBarCentersBatteryAndClockInk() {
@@ -2427,8 +2688,32 @@ private slots:
         // A non-activating menu bar cannot establish the foreground rights needed by this test.
         QWidget activationOwner;
         activationOwner.setWindowTitle(QStringLiteral("Native menu activation test"));
+        activationOwner.setWindowFlag(Qt::WindowStaysOnTopHint);
+        activationOwner.resize(260, 120);
         activationOwner.show();
-        QVERIFY(QTest::qWaitForWindowActive(&activationOwner));
+        QVERIFY(QTest::qWaitForWindowExposed(&activationOwner));
+        activationOwner.raise();
+        activationOwner.activateWindow();
+        if (!QTest::qWaitForWindowActive(&activationOwner, 1000)) {
+            const auto window = reinterpret_cast<HWND>(activationOwner.winId());
+            RECT client{};
+            QVERIFY(GetClientRect(window, &client));
+            POINT point{client.right / 2, client.bottom / 2};
+            QVERIFY(ClientToScreen(window, &point));
+            QCOMPARE(GetAncestor(WindowFromPoint(point), GA_ROOT), window);
+            POINT pointer{};
+            GetCursorPos(&pointer);
+            const auto restorePointer = qScopeGuard([pointer] { SetCursorPos(pointer.x, pointer.y); });
+            QVERIFY(SetCursorPos(point.x, point.y));
+            INPUT click[2]{};
+            click[0].type = click[1].type = INPUT_MOUSE;
+            click[0].mi.dwFlags = MOUSEEVENTF_LEFTDOWN;
+            click[1].mi.dwFlags = MOUSEEVENTF_LEFTUP;
+            QCOMPARE(SendInput(2, click, sizeof(INPUT)), UINT(2));
+            QVERIFY(QTest::qWaitForWindowActive(&activationOwner));
+        }
+        activationOwner.setWindowFlag(Qt::WindowStaysOnTopHint, false);
+        activationOwner.show();
 
         DesktopNativeFixture fixture;
         QVERIFY(fixture.start(QCoreApplication::applicationFilePath(), true));
@@ -2503,7 +2788,6 @@ private slots:
         auto *prefs = ShellPreferences::instance();
         QVERIFY(prefs->setValue("shell/bar/enabled", true));
         QVERIFY(prefs->setValue("shell/bar/reserve", true));
-        QVERIFY(prefs->setValue("shell/motion", true));
         ApplicationCatalog apps(nullptr, false);
         WindowModel windows(nullptr, false);
         SystemControls system(nullptr, [](auto, const auto &) { return SystemControlSnapshot{}; });
@@ -2529,14 +2813,12 @@ private slots:
         QVERIFY(actions.size() > 2);
         const auto firstRow = bar.m_menu->actionGeometry(actions[0]);
         const auto secondRow = bar.m_menu->actionGeometry(actions[1]);
-        LiquidGlassMenu ordinary(bar.m_menu->font());
-        auto* ordinaryAction = ordinary.addAction(actions.constFirst()->text());
-        ordinary.resize(ordinary.sizeHint());
-        QCOMPARE(firstRow.height(), ordinary.actionGeometry(ordinaryAction).height());
+        QVERIFY(qAbs(firstRow.height() - 24) <= 1);
         QCOMPARE(secondRow.top() - firstRow.top(), firstRow.height());
         const int surfaceInset = qRound(ShellAppearance::number("menu.panelInset"));
-        QCOMPARE(bar.m_menu->geometry().left() + surfaceInset, bar.anchorFor("file").left());
-        QCOMPARE(bar.m_menu->geometry().top() + surfaceInset, bar.anchorFor("file").bottom() + 1);
+        QVERIFY(bar.m_menu->width() - 2 * surfaceInset >= 244);
+        QCOMPARE(bar.m_menu->geometry().left() + surfaceInset, bar.anchorFor("file").left() - 5);
+        QCOMPARE(bar.m_menu->geometry().top() + surfaceInset, bar.frameGeometry().bottom() + 2);
         QVERIFY(std::any_of(actions.cbegin(), actions.cend(), [](QAction *action) {
             return action->text().startsWith(QStringLiteral("全部关闭"));
         }));
@@ -2566,6 +2848,20 @@ private slots:
         QVERIFY(bar.m_menu->activeAction());
         QVERIFY(bar.m_menu->activeAction()->isEnabled());
         QVERIFY(!bar.m_menu->activeAction()->isSeparator());
+        const auto statusAction = [&bar]() -> QAction * {
+            for (auto *action : bar.m_menu->actions())
+                if (action->data().toString() == QStringLiteral("status"))
+                    return action;
+            return nullptr;
+        };
+        QVERIFY(statusAction());
+        const auto statusLabel = statusAction()->text();
+        const bool statusWasVisible = finder->property("statusBarVisible").toBool();
+        QVERIFY(finder->setProperty("statusBarVisible", !statusWasVisible));
+        QTRY_VERIFY(statusAction() && statusAction()->text() != statusLabel);
+        QCOMPARE(closed.count(), 0);
+        QVERIFY(finder->setProperty("statusBarVisible", statusWasVisible));
+        QTRY_VERIFY(statusAction() && statusAction()->text() == statusLabel);
 
         auto *sharedMenu = bar.m_menu;
         auto *surface = sharedMenu->findChild<QtGlassFlowScene*>();
@@ -2590,6 +2886,17 @@ private slots:
         if (!qEnvironmentVariableIsSet("MACDOWS_RECORD_FINDER_MOTION")) {
             QTest::mouseClick(&bar, Qt::LeftButton, {}, filePoint);
             QVERIFY(bar.m_menu->isVisible());
+            const QPoint global = bar.anchorFor("file").center();
+            QMouseEvent secondPress(QEvent::MouseButtonDblClick, bar.m_menu->mapFromGlobal(global), global,
+                                    Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+            QCoreApplication::sendEvent(bar.m_menu, &secondPress);
+            QMouseEvent release(QEvent::MouseButtonRelease, filePoint, global,
+                                Qt::LeftButton, Qt::NoButton, Qt::NoModifier);
+            QCoreApplication::sendEvent(&bar, &release);
+            QVERIFY(!bar.m_menu->isVisible());
+            QVERIFY(!bar.m_popupTitlePress);
+            QTest::mouseClick(&bar, Qt::LeftButton, {}, filePoint);
+            QVERIFY(bar.m_menu->isVisible());
             finder->hide();
             QTRY_VERIFY(bar.m_openMenu.isEmpty());
         }
@@ -2609,17 +2916,60 @@ private slots:
         QSize expected(280, 503);
         if (expected.width() > workArea.width() || expected.height() > workArea.height())
             expected.scale(workArea.size(), Qt::KeepAspectRatio);
-        QCOMPARE(panel->size(), expected);
+        QTRY_COMPARE(panel->size(), expected);
+        QTRY_VERIFY(panel->frameRevision() > 0);
+#ifdef Q_OS_WIN
+        QWindow *shadow = nullptr;
+        for (auto *window : QGuiApplication::allWindows()) {
+            if (window->objectName() == QStringLiteral("desktopComputerInfoShadow"))
+                shadow = window;
+        }
+        QVERIFY(shadow);
+        QVERIFY(shadow->isVisible());
+        QVERIFY(shadow->flags().testFlag(Qt::WindowTransparentForInput));
+        QVERIFY(NativeWindows::isGlassWindow(shadow->winId()));
+        auto compareShadowGeometry = [panel, shadow] {
+            RECT panelBounds{}, shadowBounds{};
+            return GetWindowRect(reinterpret_cast<HWND>(panel->winId()), &panelBounds)
+                && GetWindowRect(reinterpret_cast<HWND>(shadow->winId()), &shadowBounds)
+                && EqualRect(&panelBounds, &shadowBounds);
+        };
+        QTRY_VERIFY(compareShadowGeometry());
+        panel->move(panel->pos() + QPoint(16, 8));
+        QTRY_VERIFY(compareShadowGeometry());
+#endif
         const QImage device(QStringLiteral(":/desktop/about-computer.png"));
         QVERIFY(!device.isNull());
-        QVERIFY(device.width() > ShellAppearance::number("about.deviceWidth"));
+        QCOMPARE(device.size(), QSize(512, 512));
+        QCOMPARE(ShellAppearance::number("about.deviceSize"), 192.);
         QTRY_VERIFY(!panel->m_hits.isEmpty());
+        const auto systemBuild = std::find_if(panel->m_hits.cbegin(), panel->m_hits.cend(), [](const auto &hit) {
+            return hit.id == QStringLiteral("showSystemBuild");
+        });
+        QVERIFY(systemBuild != panel->m_hits.cend());
+        QTest::mouseClick(panel, Qt::LeftButton, {}, systemBuild->rect.center().toPoint());
+        QCOMPARE(panel->accessibleDescription(),
+                 QSysInfo::prettyProductName() + QStringLiteral(" (%1)").arg(QSysInfo::kernelVersion()));
         const auto close = std::find_if(panel->m_hits.cbegin(), panel->m_hits.cend(), [](const auto &hit) {
             return hit.id == QStringLiteral("closeInfo");
         });
         QVERIFY(close != panel->m_hits.cend());
+        const qreal scale = qMin(expected.width() / 280., expected.height() / 503.);
+        const QPointF origin((expected.width() - 280 * scale) / 2, (expected.height() - 503 * scale) / 2);
+        QCOMPARE(close->rect, QRectF(origin + QPointF(9, 9) * scale, QSizeF(14, 14) * scale));
+        for (const QString &id : {QStringLiteral("moreInfo"), QStringLiteral("systemReport")}) {
+            QVERIFY(std::any_of(panel->m_hits.cbegin(), panel->m_hits.cend(),
+                                [&id](const auto &hit) { return hit.id == id && hit.enabled; }));
+        }
         QTest::mouseClick(panel, Qt::LeftButton, {}, close->rect.center().toPoint());
-        QTRY_VERIFY(!panel->isVisible());
+        QVERIFY(!panel->isVisible());
+#ifdef Q_OS_WIN
+        QVERIFY(!shadow->isVisible());
+#endif
+        controller.dispatch(QStringLiteral("aboutComputer"));
+        QTRY_VERIFY(panel->isVisible());
+        QTest::keyClick(panel, Qt::Key_W, Qt::ControlModifier);
+        QVERIFY(!panel->isVisible());
     }
 
     void desktopMenuBarForwardsRegisteredNotificationIconEvents() {
@@ -3410,6 +3760,7 @@ private slots:
         QTRY_COMPARE(center.transitionProgress(), 1.);
         QTRY_COMPARE(center.m_heightAnimation.state(), QAbstractAnimation::Stopped);
         system.setDetailsVisible(false);
+        QTRY_VERIFY_WITH_TIMEOUT(center.frameRevision() > 0, 3000);
         const int objectCount = center.m_objects.size();
         center.grabFramebuffer();
         bool batteryVisible = false;
@@ -3454,7 +3805,6 @@ private slots:
 
     void desktopControlAsyncListGrowthKeepsAllRowsReachable() {
         QFETCH(QString, control);
-        ShellPreferences::instance()->setValue("shell/motion", false);
         auto count = std::make_shared<std::atomic<int>>(0);
         SystemControls system(nullptr, [count](auto, const auto&) {
             SystemControlSnapshot state;
@@ -3465,16 +3815,20 @@ private slots:
             }
             return state;
         });
+        system.request();
+        QTRY_VERIFY(system.snapshot().initialized);
         ControlCenter center(&system, [](const QString&) {});
         center.setDismissOnOutside(false);
         center.open(control, {}, QGuiApplication::primaryScreen());
         QVERIFY(QTest::qWaitForWindowExposed(&center));
+        QTRY_VERIFY_WITH_TIMEOUT(center.frameRevision() > 0, 3000);
         QTRY_COMPARE(center.transitionProgress(), 1.);
         system.setDetailsVisible(false);
+        QTRY_COMPARE(center.m_heightAnimation.state(), QAbstractAnimation::Stopped);
         const qreal compact = center.m_destination.height();
         *count = 35; system.request();
         QTRY_COMPARE(system.snapshot().devices.size(), 35);
-        QCOMPARE(center.m_heightAnimation.state(), QAbstractAnimation::Stopped);
+        QTRY_COMPARE(center.m_heightAnimation.state(), QAbstractAnimation::Stopped);
         QCOMPARE(center.m_destination.height(), center.detailHeight(control));
         QVERIFY(center.m_destination.height() > compact);
         center.grabFramebuffer();
@@ -3494,75 +3848,13 @@ private slots:
         QVERIFY(visible);
         *count = 0; system.request();
         QTRY_COMPARE(system.snapshot().devices.size(), 0);
-        QCOMPARE(center.m_destination.height(), compact);
+        QTRY_COMPARE(center.m_destination.height(), compact);
         center.grabFramebuffer();
         QCOMPARE(center.m_detailScrollMaximum, 0);
         QCOMPARE(center.m_detailScroll, 0);
         QCOMPARE(center.m_current, center.m_destination);
         center.hide();
-        QCOMPARE(center.m_heightAnimation.state(), QAbstractAnimation::Stopped);
-    }
-
-    void desktopControlMotionSettingFinalizesZeroAndRunningTransitions() {
-        auto count = std::make_shared<std::atomic<int>>(1);
-        SystemControls system(nullptr, [count](auto, const auto&) {
-            SystemControlSnapshot state;
-            state.wifiAvailable = state.wifiOn = true;
-            state.bluetoothAvailable = state.bluetoothOn = true;
-            state.audioAvailable = state.brightnessAvailable = true;
-            for (int i = 0; i < *count; ++i) state.devices.append({QString::number(i+1), QString::number(i), true});
-            return state;
-        });
-        ControlCenter center(&system, [](const QString&) {});
-        center.setDismissOnOutside(false);
-        auto* prefs = ShellPreferences::instance();
-        prefs->setValue("shell/motion", false);
-        center.open("control", {}, QGuiApplication::primaryScreen());
-        QVERIFY(QTest::qWaitForWindowExposed(&center));
-        for (const auto& control : QStringList{"bluetooth", "wifi", "sound", "display"}) {
-            center.openDetail(control);
-            QCOMPARE(center.detail(), control);
-            QCOMPARE(center.transitionProgress(), 1.);
-            QCOMPARE(center.m_animation.state(), QAbstractAnimation::Stopped);
-            QVERIFY(center.desktopCaptureEnabled());
-            QCOMPARE(center.m_current, center.m_destination);
-            center.grabFramebuffer();
-            bool back = false;
-            for (const auto& hit : center.m_hits) back |= hit.id == "controlBack";
-            QVERIFY(!back);
-            center.back();
-            QVERIFY(center.detail().isEmpty());
-            QCOMPARE(center.transitionProgress(), 0.);
-            QCOMPARE(center.m_animation.state(), QAbstractAnimation::Stopped);
-            QVERIFY(center.desktopCaptureEnabled());
-        }
-        prefs->setValue("shell/motion", true);
-        center.openDetail("bluetooth");
-        center.m_animation.pause();
-        center.m_animation.setCurrentTime(90);
-        QVERIFY(center.transitionProgress() > 0 && center.transitionProgress() < 1);
-        prefs->setValue("shell/motion", false);
-        QCOMPARE(center.transitionProgress(), 1.);
-        QCOMPARE(center.detail(), QString("bluetooth"));
-        QVERIFY(center.desktopCaptureEnabled());
-        system.setDetailsVisible(false);
-        prefs->setValue("shell/motion", true);
-        *count = 5; system.request();
-        QTRY_COMPARE(center.m_heightAnimation.state(), QAbstractAnimation::Running);
-        center.m_heightAnimation.pause();
-        center.m_heightAnimation.setCurrentTime(50);
-        prefs->setValue("shell/motion", false);
-        QCOMPARE(center.m_destination.height(), center.detailHeight("bluetooth"));
-        QCOMPARE(center.m_heightAnimation.state(), QAbstractAnimation::Stopped);
-        prefs->setValue("shell/motion", true);
-        center.back();
-        center.m_animation.pause();
-        center.m_animation.setCurrentTime(80);
-        prefs->setValue("shell/motion", false);
-        QVERIFY(center.detail().isEmpty());
-        QCOMPARE(center.transitionProgress(), 0.);
-        QVERIFY(center.desktopCaptureEnabled());
-        center.hide();
+        QTRY_COMPARE(center.m_heightAnimation.state(), QAbstractAnimation::Stopped);
     }
 
     void desktopWifiPermissionErrorsDoNotPretendToBeDisconnected() {
@@ -3652,6 +3944,7 @@ private slots:
         DockWindow dock(&catalog,&windows,[](const QString&){});MenuBarWindow bar(&catalog,&windows,&system,[](const QString&){});QVERIFY(!dock.isVisible());QVERIFY(!bar.isVisible());
         dock.pin("builtin:settings",0);QCOMPARE(dock.pinned().first(),QStringLiteral("builtin:settings"));dock.unpin("builtin:launchpad");QVERIFY(!dock.pinned().contains("builtin:launchpad"));dock.pin("builtin:launchpad",1);
         prefs->setValue("shell/dock/enabled",true);QVERIFY(QTest::qWaitForWindowExposed(&dock));QVERIFY(!bar.isVisible());
+        QTRY_VERIFY_WITH_TIMEOUT(dock.frameRevision() > 0, 3000);
         // This test injects hover events; the unrelated physical cursor must not cancel them.
         dock.m_edgePoll.stop();
         const qreal before=dock.itemRect(1).width();QMouseEvent hover(QEvent::MouseMove,dock.itemRect(1).center(),dock.mapToGlobal(dock.itemRect(1).center().toPoint()),Qt::NoButton,Qt::NoButton,Qt::NoModifier);QCoreApplication::sendEvent(&dock,&hover);QTest::qWait(240);QVERIFY2(dock.itemRect(1).width()>before*1.10,qPrintable(QString("before=%1 after=%2 pointer=%3,%4 base=%5").arg(before).arg(dock.itemRect(1).width()).arg(dock.m_pointer.x()).arg(dock.m_pointer.y()).arg(dock.m_base)));
@@ -3663,7 +3956,6 @@ private slots:
         auto *prefs = ShellPreferences::instance();
         QVERIFY(prefs->setValue("shell/dock/enabled", true));
         QVERIFY(prefs->setValue("shell/dock/autoHide", false));
-        QVERIFY(prefs->setValue("shell/motion", false));
         QVERIFY(prefs->setValue("shell/dock/pins", QStringList{"builtin:finder"}));
         ApplicationCatalog catalog(nullptr, false);
         WindowModel windows(nullptr, false);
@@ -3680,6 +3972,50 @@ private slots:
                 QCOMPARE(dock.m_base, qreal(entry.size));
                 QCOMPARE(dock.m_objects[0].cornerRadius, entry.radius);
             }
+        }
+    }
+
+    void desktopDockResizesFromSeparatorOnEveryEdge() {
+        auto *prefs = ShellPreferences::instance();
+        QVERIFY(prefs->setValue("shell/dock/enabled", true));
+        QVERIFY(prefs->setValue("shell/dock/autoHide", false));
+        QVERIFY(prefs->setValue("shell/dock/pins", QStringList{"builtin:finder"}));
+        ApplicationCatalog catalog(nullptr, false);
+        WindowModel windows(nullptr, false);
+        DockWindow dock(&catalog, &windows, [](const QString &) {});
+        QVERIFY(QTest::qWaitForWindowExposed(&dock));
+        dock.m_edgePoll.stop();
+
+        const QPoint offsets[] = {QPoint(0, -10), QPoint(10, 0), QPoint(-10, 0)};
+        for (int edge : {0, 1, 2}) {
+            QVERIFY(prefs->setValue("shell/dock/position", edge));
+            QVERIFY(prefs->setValue("shell/dock/size", 48));
+            QVERIFY(!dock.m_separators.isEmpty());
+            const QPoint origin = dock.m_separators.first().center().toPoint();
+            QVERIFY(dock.isSizeHandle(origin));
+            QTest::mousePress(&dock, Qt::LeftButton, {}, origin);
+            QCOMPARE(dock.m_resizeInitialSize, 48);
+            const QPoint global = dock.m_resizePress + offsets[edge];
+            QMouseEvent move(QEvent::MouseMove, dock.mapFromGlobal(global), global,
+                             Qt::NoButton, Qt::LeftButton, Qt::NoModifier);
+            QCoreApplication::sendEvent(&dock, &move);
+            QCOMPARE(prefs->value("shell/dock/size").toInt(), 58);
+            QMouseEvent stepped(QEvent::MouseMove, dock.mapFromGlobal(global), global,
+                                Qt::NoButton, Qt::LeftButton, Qt::AltModifier);
+            QCoreApplication::sendEvent(&dock, &stepped);
+            QCOMPARE(prefs->value("shell/dock/size").toInt(), 48);
+            const QPoint expandedPointer = dock.m_resizePress + offsets[edge] * 20;
+            QMouseEvent maximum(QEvent::MouseMove, dock.mapFromGlobal(expandedPointer), expandedPointer,
+                                Qt::NoButton, Qt::LeftButton, Qt::NoModifier);
+            QCoreApplication::sendEvent(&dock, &maximum);
+            QCOMPARE(prefs->value("shell/dock/size").toInt(), 128);
+            const QPoint contractedPointer = dock.m_resizePress - offsets[edge] * 20;
+            QMouseEvent minimum(QEvent::MouseMove, dock.mapFromGlobal(contractedPointer), contractedPointer,
+                                Qt::NoButton, Qt::LeftButton, Qt::NoModifier);
+            QCoreApplication::sendEvent(&dock, &minimum);
+            QCOMPARE(prefs->value("shell/dock/size").toInt(), 16);
+            QTest::mouseRelease(&dock, Qt::LeftButton, {}, dock.mapFromGlobal(contractedPointer));
+            QCOMPARE(dock.m_resizeInitialSize, 0);
         }
     }
 
@@ -3720,7 +4056,6 @@ private slots:
         auto *prefs = ShellPreferences::instance();
         prefs->setValue("shell/dock/enabled", false);
         prefs->setValue("shell/bar/wifi", 1);
-        prefs->setValue("shell/motion", false);
         DesktopController desktop(nullptr, false);
         auto *bar = desktop.menuBar();
         QVERIFY(QTest::qWaitForWindowExposed(bar));
@@ -3741,7 +4076,7 @@ private slots:
                 break;
         QVERIFY(center);
         QVERIFY(center->isVisible());
-        QVERIFY(center->detail().isEmpty());
+        QTRY_VERIFY(center->detail().isEmpty());
         QCOMPARE(center->geometry().top(), controlButton.bottom() + 1
                  + qRound(ShellAppearance::number("control.anchorGap")));
         QCOMPARE(center->geometry().right(), bar->targetScreen()->availableGeometry().right()
@@ -3752,20 +4087,19 @@ private slots:
         QVERIFY(wifiButton != controlButton);
         clickBar(wifiButton);
         QCOMPARE(center->detail(), QStringLiteral("wifi"));
-        QCOMPARE(center->transitionProgress(), 1.);
+        QTRY_COMPARE(center->transitionProgress(), 1.);
         const QPoint wifiAnchor = center->geometry().topRight();
         QCOMPARE(wifiAnchor.y(), wifiButton.bottom() + 1 + qRound(ShellAppearance::number("control.anchorGap")));
         QVERIFY(wifiAnchor.x() < anchored.x());
         prefs->setValue("shell/controls/hidden", QStringList());
         QCOMPARE(center->geometry().topRight(), wifiAnchor);
         center->back();
+        QTRY_VERIFY(center->detail().isEmpty());
         QCOMPARE(center->geometry().topRight(), anchored);
-        QVERIFY(center->detail().isEmpty());
         QVERIFY(center->grab().save("artifacts/desktop-control-anchored.png"));
 
         bar->move(bar->pos() + QPoint(-10, 12));
         QCOMPARE(center->geometry().topRight(), anchored + QPoint(0, 12));
-        prefs->setValue("shell/motion", true);
         clickBar(bar->anchorFor("control"));
         QVERIFY(center->isDismissing());
         center->m_visibilityAnimation.pause();
@@ -3778,15 +4112,13 @@ private slots:
         QTRY_COMPARE(center->windowOpacity(), 1.);
         QCOMPARE(center->geometry().topRight(), anchored + QPoint(0, 12));
         clickBar(bar->anchorFor("control"));
-        prefs->setValue("shell/motion", false);
-        QVERIFY(!center->isVisible());
+        QTRY_VERIFY(!center->isVisible());
     }
 
     void desktopControlCenterCompletesButtonAndWifiTransitions() {
         auto *prefs = ShellPreferences::instance();
         prefs->setValue("shell/bar/enabled", true);
         prefs->setValue("shell/dock/enabled", false);
-        prefs->setValue("shell/motion", true);
         SystemControls system(nullptr, [](auto, const auto &) {
             SystemControlSnapshot state;
             state.wifiAvailable = true;
@@ -3859,7 +4191,6 @@ private slots:
         QFETCH(QString, control);
         QFETCH(QString, sliderName);
         QFETCH(SystemControls::Command, writeCommand);
-        ShellPreferences::instance()->setValue("shell/motion", false);
         struct SliderState {
             std::atomic_bool available{true};
             std::atomic_int value{50};
@@ -3893,7 +4224,7 @@ private slots:
             fixture->value.store(50);
             system.request();
             QTRY_COMPARE(slider->value(), 50);
-            QVERIFY(slider->isVisible());
+            QTRY_VERIFY(slider->isVisible());
             QVERIFY(thumbPixel() != QColor(Qt::white));
 
             QStyleOptionSlider option;
@@ -3970,7 +4301,7 @@ private slots:
             fixture->available.store(false);
             system.request();
             QTRY_VERIFY(!slider->isEnabled());
-            QVERIFY(slider->isVisible());
+            QTRY_VERIFY(slider->isVisible());
             QTest::mouseClick(slider, Qt::LeftButton, Qt::NoModifier, maximum);
             QCOMPARE(slider->value(), 0);
             QCOMPARE(fixture->value.load(), 0);
@@ -3980,12 +4311,39 @@ private slots:
         }
 
         center.back();
-        QVERIFY(slider->isVisible());
+        QTRY_VERIFY(slider->isVisible());
+    }
+
+    void desktopControlCenterKeepsSecondTileInputDuringExpansion() {
+        SystemControls system(nullptr, [](auto, const auto &) {
+            SystemControlSnapshot state;
+            state.wifiAvailable = state.bluetoothAvailable = true;
+            return state;
+        });
+        system.request();
+        QTRY_VERIFY(system.snapshot().bluetoothAvailable);
+        ControlCenter center(&system, [](const QString &) {});
+        center.open("control", {}, QGuiApplication::primaryScreen());
+        QVERIFY(QTest::qWaitForWindowExposed(&center));
+        center.grabFramebuffer();
+        const auto candidate = std::find_if(center.m_hits.cbegin(), center.m_hits.cend(),
+            [](const auto &hit) { return hit.id == "detail:bluetooth"; });
+        QVERIFY(candidate != center.m_hits.cend());
+        const QPoint target = candidate->rect.center().toPoint();
+        center.openDetail("wifi");
+        center.m_animation.pause();
+        center.m_animation.setCurrentTime(16);
+        QVERIFY(!center.m_current.contains(QPointF(target) / center.m_scale));
+        QVERIFY(center.containsPopupPress(center.mapToGlobal(target)));
+        QVERIFY(center.windowHandle()->mask().contains(target));
+        QTest::mouseClick(&center, Qt::LeftButton, Qt::NoModifier, target);
+        QVERIFY(center.m_pendingTransitionAction);
+        center.m_animation.resume();
+        center.m_animation.setCurrentTime(center.m_animation.duration());
+        QCOMPARE(center.detail(), QStringLiteral("bluetooth"));
     }
 
     void desktopControlCenterSharesShapeAndReversesMidflight() {
-        auto *prefs = ShellPreferences::instance();
-        prefs->setValue("shell/motion", true);
         SystemControls system(nullptr, [](auto, const auto &) {
             SystemControlSnapshot state;
             state.audioAvailable = true;
@@ -4359,6 +4717,67 @@ private slots:
         QElapsedTimer elapsed;elapsed.start();system.request(SystemControls::Command::Volume,10);for(int i=11;i<=90;++i)system.request(SystemControls::Command::Volume,i);QVERIFY(elapsed.elapsed()<25);QTRY_COMPARE_WITH_TIMEOUT(system.snapshot().volume,90,1500);QVERIFY(commands<=3);QCOMPARE(finalVolume.load(),90);
     }
 
+    void notificationActivatesMatchingExistingWindow() {
+#ifdef Q_OS_WIN
+        QWidget source;
+        QWidget previous;
+        source.resize(160, 100);
+        previous.resize(160, 100);
+        source.show();
+        previous.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&source));
+        QVERIFY(QTest::qWaitForWindowActive(&previous));
+
+        const auto handle = reinterpret_cast<HWND>(source.winId());
+        IPropertyStore *properties = nullptr;
+        QVERIFY(SUCCEEDED(SHGetPropertyStoreForWindow(handle, IID_PPV_ARGS(&properties))));
+        const auto release = qScopeGuard([properties] { properties->Release(); });
+        const auto appId = QStringLiteral("macdowsOS.Test.NotificationSource");
+        PROPVARIANT id{};
+        QVERIFY(SUCCEEDED(InitPropVariantFromString(reinterpret_cast<PCWSTR>(appId.utf16()), &id)));
+        const auto clear = qScopeGuard([&id] { PropVariantClear(&id); });
+        QVERIFY(SUCCEEDED(properties->SetValue(PKEY_AppUserModel_ID, id)));
+
+        DesktopNotification notice;
+        notice.system = true;
+        notice.appId = appId;
+        QVERIFY(NotificationStore::openSource(notice));
+        QTRY_COMPARE(GetForegroundWindow(), handle);
+#endif
+    }
+
+    void notificationDoesNotStartExecutableFromLegacyIdentity() {
+#ifdef Q_OS_WIN
+        DesktopNotification notice;
+        notice.system = true;
+        // A known-folder executable identity without a matching window cannot be activated.
+        notice.appId = QStringLiteral("{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}/where.exe");
+        QVERIFY(!NotificationStore::openSource(notice));
+        notice.appId = QStringLiteral("{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}/../explorer.exe");
+        QVERIFY(!NotificationStore::openSource(notice));
+#endif
+    }
+
+    void notificationClickKeepsCardWhenSourceIsUnavailable() {
+        NotificationStore store;
+        store.m_readBackend = [](const QStringList &) { return NotificationStore::Read{}; };
+        QStringList actions;
+        NotificationPanel panel(&store, [&](const QString &action) { actions.append(action); });
+        panel.open(QGuiApplication::primaryScreen());
+        QVERIFY(QTest::qWaitForWindowExposed(&panel));
+        DesktopNotification notice;
+        notice.system = true;
+        panel.openNoticeSource(notice);
+        QVERIFY(panel.isVisible());
+        QVERIFY(!panel.isClosing());
+        QVERIFY(actions.isEmpty());
+        QToolTip::hideText();
+
+        notice.system = false;
+        panel.openNoticeSource(notice);
+        QCOMPARE(actions, QStringList{QStringLiteral("settings:Notifications")});
+    }
+
     void desktopNotificationsHonorFocusAndClearGroupsWithoutPermissions() {
         auto *prefs = ShellPreferences::instance();
         prefs->setValue("shell/focus", false);
@@ -4385,6 +4804,74 @@ private slots:
         QCOMPARE(notices.notifications().size(), 1);
         notices.clearGroup("macdowsOS.Desktop");
         QVERIFY(notices.notifications().isEmpty());
+    }
+
+    void liveSceneUsesDisplayCadenceAtConfiguredQuality() {
+        QtGlassFlowScene scene;
+        scene.setProperty("windowTransitionsExcluded", true);
+        scene.setWindowFlags(Qt::Tool | Qt::FramelessWindowHint);
+        scene.setAttribute(Qt::WA_TranslucentBackground);
+        scene.move(scene.screen()->availableGeometry().center());
+        scene.setRenderScale(.6f);
+        scene.setAnimationEnabled(true);
+        scene.resize(180, 120);
+        scene.show();
+        QTRY_VERIFY(scene.frameRevision() > 0);
+        QVERIFY(scene.m_timer && scene.m_timer->isActive());
+        const qreal rate = scene.screen()->refreshRate();
+        if (rate > 1)
+            QCOMPARE(scene.m_timer->interval().count(), qRound64(1.e9 / rate));
+        QCOMPARE(scene.renderScale(), .6f);
+        const auto initial = scene.frameRevision();
+        QTRY_VERIFY(scene.frameRevision() > initial + 1);
+        scene.hide();
+        QVERIFY(!scene.m_timer->isActive());
+    }
+
+    void notificationWidgetsUseDesktopCardShaderAtNativeResolution() {
+        QtGlassFlowScene desktop;
+        QtGlassFlowScene notification;
+        desktop.setLiquidGlassSurface(LiquidGlassStyle::Surface::DesktopCard);
+        notification.setLiquidGlassSurface(LiquidGlassStyle::Surface::ContextMenu);
+        notification.setNotificationCompositionEnabled(true);
+        desktop.setLightSurface(true);
+        desktop.setUserTint(QColor("#af52de"), .68f);
+        const QRect cardRect(16, 16, 132, 132);
+        for (auto* scene : {&desktop, &notification}) {
+            scene->resize(164, 164);
+            scene->setWindowFlags(Qt::Tool | Qt::FramelessWindowHint);
+            scene->setAttribute(Qt::WA_TranslucentBackground);
+            const int card = scene->addGlassObject(cardRect.topLeft(), cardRect.size());
+            scene->setGlassObjectCornerRadius(card, 24);
+            if (scene == &notification)
+                scene->setGlassObjectDesktopCardMaterial(card, &desktop);
+            scene->show();
+            QVERIFY(QTest::qWaitForWindowExposed(scene));
+            QImage background((QSizeF(scene->size()) * scene->devicePixelRatioF()).toSize(), QImage::Format_RGB32);
+            background.fill(QColor(84, 140, 190));
+            scene->setBackgroundImage(background, scene->rect());
+            QTRY_VERIFY(scene->hasCompleteFrame());
+        }
+        const auto compareMaterial = [&] {
+            const QImage standalone = desktop.grabFramebuffer();
+            const QImage embedded = notification.grabFramebuffer();
+            QCOMPARE(standalone.size(), (QSizeF(desktop.size()) * desktop.devicePixelRatioF()).toSize());
+            QCOMPARE(embedded.size(), standalone.size());
+            for (const QPoint sample : {cardRect.center(), cardRect.topLeft() + QPoint(12, 10)}) {
+                const QPoint pixel = (QPointF(sample) * desktop.devicePixelRatioF()).toPoint();
+                const QColor a = standalone.pixelColor(pixel);
+                const QColor b = embedded.pixelColor(pixel);
+                QVERIFY(a.alpha() > 0);
+                QVERIFY(qAbs(a.red() - b.red()) <= 2);
+                QVERIFY(qAbs(a.green() - b.green()) <= 2);
+                QVERIFY(qAbs(a.blue() - b.blue()) <= 2);
+                QVERIFY(qAbs(a.alpha() - b.alpha()) <= 2);
+            }
+        };
+        compareMaterial();
+        desktop.setDarkModeEnabled(true);
+        desktop.setLiquidGlassTransparency(.2f);
+        compareMaterial();
     }
 
     void desktopNotificationGlassTracksCurrentRowsAndClipsOnScroll() {
@@ -4432,8 +4919,9 @@ private slots:
                     return hit.rect;
             return QRectF{};
         };
+        QTRY_COMPARE(panel.m_panelMotion.state(), QAbstractAnimation::Stopped);
+        QTRY_VERIFY(!topNotice().isEmpty());
         const QRectF collapsed = topNotice();
-        QVERIFY(!collapsed.isEmpty());
         const auto clickAt = [&](QPointF point) {
             QTest::mouseClick(&panel, Qt::LeftButton, Qt::NoModifier, point.toPoint());
         };
@@ -4468,16 +4956,26 @@ private slots:
         NotificationPanel panel(&store, {});
         panel.open(QGuiApplication::primaryScreen());
         QVERIFY(QTest::qWaitForWindowExposed(&panel));
+        panel.setDesktopCaptureEnabled(false);
+        QTRY_COMPARE(panel.m_presentation, 1.);
 
         const auto edit = std::find_if(panel.m_hits.cbegin(), panel.m_hits.cend(), [](const auto &hit) {
             return hit.id == QStringLiteral("editSidebar");
         });
         QVERIFY(edit != panel.m_hits.cend());
-        edit->activate();
+        const QPoint editPoint = edit->rect.center().toPoint();
+        QTest::mouseClick(&panel, Qt::LeftButton, Qt::NoModifier, editPoint);
         auto *gallery = DesktopWidget::m_library;
         QVERIFY(gallery);
         QCOMPARE(gallery->sidebarTarget(), static_cast<QWidget *>(&panel));
         QVERIFY(QTest::qWaitForWindowExposed(gallery));
+        QEvent deactivate(QEvent::WindowDeactivate);
+        QCoreApplication::sendEvent(&panel, &deactivate);
+        QCoreApplication::processEvents();
+        QVERIFY(panel.isVisible());
+        QVERIFY(!panel.isClosing());
+        QTRY_VERIFY(panel.windowHandle()->mask().contains(editPoint));
+        QVERIFY(!panel.windowHandle()->mask().contains(QPoint(panel.width() / 2, panel.height() - 20)));
         const int clock = int(DesktopWidget::CardKind::Clock) * 100 + 2;
         QVERIFY(gallery->addToSidebar(clock, {}));
         QCOMPARE(panel.m_cards.size(), 2);
@@ -4516,6 +5014,8 @@ private slots:
         panel.setDismissOnOutside(false);
         panel.open(QGuiApplication::primaryScreen());
         QVERIFY(QTest::qWaitForWindowExposed(&panel));
+        panel.setDesktopCaptureEnabled(false);
+        QTRY_COMPARE(panel.m_presentation, 1.);
         QCOMPARE(panel.m_rows.size(), 4);
         const auto a = panel.m_rows[0].rect;
         const auto b = panel.m_rows[1].rect;
@@ -4563,6 +5063,7 @@ private slots:
         QVERIFY(!panel.isClosing());
         QVERIFY(!panel.m_draggingWidget);
         QVERIFY(panel.m_widgetGridTo.isEmpty());
+        panel.m_widgetGridMotion.setCurrentTime(panel.m_widgetGridMotion.duration());
         QVERIFY(hasGlassAt(a));
         QVERIFY(!hasGlassAt(a.translated(distance, 0)));
         QTest::mouseRelease(&panel, Qt::LeftButton, {}, b.center().toPoint());
@@ -4575,6 +5076,7 @@ private slots:
                                Qt::NoButton, Qt::LeftButton, {});
             QApplication::sendEvent(&panel, &motion);
             QTest::mouseRelease(&panel, Qt::LeftButton, {}, to.toPoint());
+            panel.m_widgetGridMotion.setCurrentTime(panel.m_widgetGridMotion.duration());
         };
         const auto savedOrder = [] {
             return ShellPreferences::instance()->value("shell/sidebar/widgets").toStringList();
@@ -4596,15 +5098,7 @@ private slots:
     }
 
     void desktopNotificationWidgetDragAnimatesGridAndReturnsOnCancel() {
-        const QVariant oldMotionSetting = qApp->property("windowMotionDisabled");
-        qApp->setProperty("windowMotionDisabled", false);
-        const auto restore = qScopeGuard([oldMotionSetting] {
-            qApp->setProperty("windowMotionDisabled", oldMotionSetting);
-        });
         auto *prefs = ShellPreferences::instance();
-        prefs->setValue("shell/motion", true);
-        if (!ShellMotion::enabled())
-            QSKIP("Shell motion is disabled on this desktop");
 
         NotificationStore store;
         store.m_readBackend = [](const QStringList &) { return NotificationStore::Read{}; };
@@ -4690,14 +5184,6 @@ private slots:
     }
 
     void desktopNotificationSwipeTracksCardsAndCancelsReversals() {
-        const auto previousMotion = qApp->property("windowMotionDisabled");
-        const auto restore = qScopeGuard([&] {
-            qApp->setProperty("windowMotionDisabled", previousMotion);
-        });
-        qApp->setProperty("windowMotionDisabled", false);
-        ShellPreferences::instance()->setValue("shell/motion", true);
-        if (!ShellMotion::enabled())
-            QSKIP("Shell motion is disabled on this desktop");
 
         NotificationStore store;
         store.m_readBackend = [](const QStringList &) { return NotificationStore::Read{}; };
@@ -4792,12 +5278,6 @@ private slots:
     }
 
     void desktopNotificationMotionReversesAndClearsIntoWidgetLayout() {
-        qApp->setProperty("windowMotionDisabled", false);
-        const auto restore = qScopeGuard([] { qApp->setProperty("windowMotionDisabled", true); });
-        auto *prefs = ShellPreferences::instance();
-        prefs->setValue("shell/motion", true);
-        if (!ShellMotion::enabled())
-            QSKIP("Shell motion is disabled on this desktop");
         NotificationStore store;
         store.m_readBackend = [](const QStringList &) { return NotificationStore::Read{}; };
         store.clearAll();
@@ -5020,14 +5500,6 @@ private slots:
     }
 
     void desktopNotificationInsertionPreservesInFlightCards() {
-        const auto previousWindowMotion = qApp->property("windowMotionDisabled");
-        const auto restore = qScopeGuard([=] {
-            qApp->setProperty("windowMotionDisabled", previousWindowMotion);
-        });
-        qApp->setProperty("windowMotionDisabled", false);
-        ShellPreferences::instance()->setValue("shell/motion", true);
-        if (!ShellMotion::enabled())
-            QSKIP("Shell motion is disabled on this desktop");
 
         NotificationStore store;
         store.m_readBackend = [](const QStringList &) { return NotificationStore::Read{}; };
@@ -5108,6 +5580,8 @@ private slots:
         NotificationPanel panel(&store, [](const QString &) {});
         panel.setDismissOnOutside(false);
         panel.open(QGuiApplication::primaryScreen());
+        panel.setDesktopCaptureEnabled(false);
+        QTRY_COMPARE(panel.m_presentation, 1.);
         const QString hitId = "noticeDetails:" + store.notifications().constFirst().id;
         const auto findDetails = [&] {
             return std::find_if(panel.m_hits.cbegin(), panel.m_hits.cend(),
@@ -5134,6 +5608,8 @@ private slots:
         NotificationPanel panel(&store, [](const QString &) {});
         panel.setDismissOnOutside(false);
         panel.open(QGuiApplication::primaryScreen());
+        panel.setDesktopCaptureEnabled(false);
+        QTRY_COMPARE(panel.m_presentation, 1.);
         const auto scroll = [&](QPointF p, int delta, Qt::ScrollPhase phase, ulong timestamp) {
             QWheelEvent event(p, panel.mapToGlobal(p), QPoint(delta, 0), {}, Qt::NoButton,
                               Qt::NoModifier, phase, false);
@@ -5151,7 +5627,7 @@ private slots:
         const QPointF edge(panel.width() - 2, panel.height() / 2);
         scroll(edge, 240, Qt::ScrollUpdate, 160);
         scroll(edge, 0, Qt::ScrollEnd, 180);
-        QVERIFY(!panel.isVisible());
+        QTRY_VERIFY(!panel.isVisible());
     }
 
     void desktopNotificationPanelRevealsOlderGroups() {
@@ -5164,8 +5640,11 @@ private slots:
             store.post(QStringLiteral("Test title"), QStringLiteral("Test message"), QString::number(i));
 
         NotificationPanel panel(&store, [](const QString &) {});
+        panel.setDismissOnOutside(false);
         panel.open(QGuiApplication::primaryScreen());
         QVERIFY(QTest::qWaitForWindowExposed(&panel));
+        panel.setDesktopCaptureEnabled(false);
+        QTRY_COMPARE(panel.m_presentation, 1.);
         const auto overflow = [&] {
             for (const auto &hit : panel.m_hits)
                 if (hit.id == QStringLiteral("olderNotifications"))
@@ -5192,7 +5671,6 @@ private slots:
 
     void desktopNotificationGroupSpringSharesLayoutAndReverses() {
         auto *prefs = ShellPreferences::instance();
-        QVERIFY(prefs->setValue("shell/motion", true));
         QVERIFY(prefs->setValue("shell/focus", false));
         QVERIFY(prefs->setValue("shell/notifications/enabled", true));
         NotificationStore store;
@@ -5207,6 +5685,7 @@ private slots:
         panel.open(QGuiApplication::primaryScreen());
         QVERIFY(QTest::qWaitForWindowExposed(&panel));
         panel.setDesktopCaptureEnabled(false);
+        QTRY_COMPARE(panel.m_presentation, 1.);
         auto hitRect = [&](const QString &id) {
             for (const auto &hit : std::as_const(panel.m_hits))
                 if (hit.id == id)
@@ -5251,11 +5730,10 @@ private slots:
 
         click(collapsing);
         QCOMPARE(hitRect(frontHit), collapsing);
-        QVERIFY(prefs->setValue("shell/motion", false));
-        QCOMPARE(panel.m_groupAnimation.state(), QAbstractAnimation::Stopped);
+        QTRY_COMPARE(panel.m_groupAnimation.state(), QAbstractAnimation::Stopped);
         QCOMPARE(hitRect(frontHit).top(), collapsed.top() + 34);
         click(hitRect(collapseHit));
-        QCOMPARE(hitRect(frontHit), collapsed);
+        QTRY_COMPARE(hitRect(frontHit), collapsed);
         QVERIFY(hitRect(collapseHit).isEmpty());
     }
 
@@ -5433,7 +5911,6 @@ private slots:
         QVERIFY(prefs->setValue("shell/dock/magnificationEnabled", false));
         QVERIFY(prefs->setValue("shell/dock/autoHide", false));
         QVERIFY(prefs->setValue("shell/dock/pins", QStringList{a, b, c}));
-        QVERIFY(prefs->setValue("shell/motion", true));
         ApplicationCatalog apps(nullptr, false);
         WindowModel windows(nullptr, false);
         DockWindow dock(&apps, &windows, [](const QString&) {});
@@ -5490,7 +5967,6 @@ private slots:
         QVERIFY(prefs->setValue("shell/dock/magnificationEnabled", true));
         QVERIFY(prefs->setValue("shell/dock/autoHide", false));
         QVERIFY(prefs->setValue("shell/dock/pins", QStringList{a, b}));
-        QVERIFY(prefs->setValue("shell/motion", true));
         ApplicationCatalog apps(nullptr, false);
         WindowModel windows(nullptr, false);
         DockWindow dock(&apps, &windows, [](const QString &) {});
@@ -5695,7 +6171,6 @@ private slots:
         QVERIFY(prefs->setValue("shell/dock/enabled", true));
         QVERIFY(prefs->setValue("shell/dock/autoHide", false));
         QVERIFY(prefs->setValue("shell/dock/minimizeAnimation", 2));
-        QVERIFY(prefs->setValue("shell/motion", false));
         ApplicationCatalog apps(nullptr, false);
         WindowModel windows(nullptr, false);
         DockWindow dock(&apps, &windows, [](const QString &) {});
@@ -5772,7 +6247,6 @@ private slots:
         QVERIFY(prefs->setValue("shell/dock/recents", false));
         QVERIFY(prefs->setValue("shell/dock/pins",
             QStringList{"builtin:finder", "builtin:launchpad", "builtin:settings"}));
-        QVERIFY(prefs->setValue("shell/motion", false));
         ApplicationCatalog apps(nullptr, false);
         WindowModel windows(nullptr, false);
         DockWindow dock(&apps, &windows, [](const QString &) {});
@@ -5846,20 +6320,81 @@ private slots:
         QVERIFY(firstFrame.save(QStringLiteral("artifacts/dock-hover-complete-%1.png").arg(position)));
     }
 
+    void desktopNotificationAndLaunchpadUseDockIconArtwork() {
+        ApplicationCatalog apps(nullptr, false);
+        QImage packagedArtwork(64, 64, QImage::Format_ARGB32);
+        packagedArtwork.fill(QColor(25, 110, 170));
+        const DesktopApplication packaged{QStringLiteral("shell:AppsFolder\\Sample-App!App"),
+            QStringLiteral("Sample App"), QStringLiteral("shell:AppsFolder\\Sample-App!App"),
+            QStringLiteral("工具"), packagedArtwork};
+        apps.m_apps = {packaged};
+        const auto expected = ShellIcons::dockIcon(packaged);
+        DesktopNotification notice;
+        notice.app = packaged.name;
+        notice.appId = QStringLiteral("sample-app!app");
+        notice.icon = QImage(16, 16, QImage::Format_ARGB32);
+        notice.icon.fill(Qt::red);
+        notice.system = true;
+        QCOMPARE(ShellIcons::notificationIcon(notice, &apps), expected);
+
+        SearchPanel panel(&apps, [](const QString &) {});
+        panel.setDesktopCaptureEnabled(false);
+        panel.open(true, QGuiApplication::primaryScreen());
+        const auto result = std::find_if(panel.m_results.cbegin(), panel.m_results.cend(),
+            [&packaged](const auto &item) { return item.id == packaged.id; });
+        QVERIFY(result != panel.m_results.cend());
+        QCOMPARE(result->icon, expected);
+
+        apps.m_apps[0].icon = ApplicationCatalog::applicationPlaceholder();
+        const auto notificationArtwork = ShellIcons::notificationIcon(notice, &apps);
+        QVERIFY(!notificationArtwork.isNull());
+        QCOMPARE(notificationArtwork.pixelColor(notificationArtwork.width() / 2,
+                                                  notificationArtwork.height() / 2), QColor(Qt::red));
+    }
+
     void dockUsesCatalogIconsAndMasksUnmatchedArtwork() {
+        auto *prefs = ShellPreferences::instance();
+        const auto previousStyle = prefs->value("shell/iconStyle");
+        const auto restoreStyle = qScopeGuard([&] { prefs->setValue("shell/iconStyle", previousStyle); });
+        QVERIFY(prefs->setValue("shell/iconStyle", 0));
+
         ApplicationCatalog apps(nullptr, false);
         const auto finder = ShellIcons::dockIcon(apps.application("builtin:finder"));
-        QCOMPARE(finder.size(), QSize(256, 256));
-        const QImage finderSource(":/dock/finder.png");
-        QVERIFY(finder != finderSource);
-        QRect face;
-        for (int y = 0; y < finder.height(); ++y)
-            for (int x = 0; x < finder.width(); ++x)
-                if (finder.pixelColor(x, y).alpha() > 32)
-                    face |= QRect(x, y, 1, 1);
-        QVERIFY2(face.width() >= 248 && face.height() >= 248,
-                 "Finder artwork retains the menu icon's inset inside its Dock tile");
-        QCOMPARE(ShellIcons::dockIcon(apps.application("builtin:finder")).cacheKey(), finder.cacheKey());
+        const QList<QPair<QString, QString>> nativeIcons{
+            {"builtin:finder", ":/dock/finder.png"},
+            {"builtin:launchpad", ":/dock/launchpad.png"},
+            {"builtin:settings", ":/dock/settings.png"},
+            {"builtin:trash", ":/dock/trash.png"},
+        };
+        for (const auto &[id, resource] : nativeIcons) {
+            const auto image = ShellIcons::dockIcon(apps.application(id));
+            const int pixels = id == QStringLiteral("builtin:trash") ? 256 : 432;
+            QCOMPARE(image.size(), QSize(pixels, pixels));
+            QCOMPARE(image, QImage(resource));
+            QCOMPARE(ShellIcons::dockIcon(apps.application(id)).cacheKey(), image.cacheKey());
+        }
+        QCOMPARE(finder.pixelColor(0, 0).alpha(), 0);
+
+        QVERIFY(prefs->setValue("shell/dock/enabled", false));
+        WindowModel windows(nullptr, false);
+        DockWindow dock(&apps, &windows, [](const QString &) {});
+        const auto trashIcon = [&dock] {
+            for (const auto &item : dock.m_items)
+                if (item.app.id == QStringLiteral("builtin:trash"))
+                    return item.dockIcon;
+            return QImage{};
+        };
+        const QImage emptyTrash(":/dock/trash.png");
+        const QImage fullTrash(":/dock/trash-full.png");
+        QCOMPARE(fullTrash.size(), QSize(256, 256));
+        QVERIFY(emptyTrash != fullTrash);
+        QCOMPARE(trashIcon(), emptyTrash);
+        dock.setTrashFull(true);
+        QCOMPARE(trashIcon(), fullTrash);
+        dock.refreshItems();
+        QCOMPARE(trashIcon(), fullTrash);
+        dock.setTrashFull(false);
+        QCOMPARE(trashIcon(), emptyTrash);
 
         DesktopApplication app;
         app.id = "C:/fixture/code.exe";
@@ -5879,10 +6414,84 @@ private slots:
         QCOMPARE(ShellIcons::dockIcon(app).cacheKey(), fallback.cacheKey());
     }
 
+    void dockClickCancelsNativeHoldMenuTimer() {
+        auto *prefs = ShellPreferences::instance();
+        QVERIFY(prefs->setValue("shell/dock/enabled", true));
+        QVERIFY(prefs->setValue("shell/dock/autoHide", false));
+        QVERIFY(prefs->setValue("shell/dock/position", 0));
+        QVERIFY(prefs->setValue("shell/dock/pins", QStringList{QStringLiteral("builtin:launchpad")}));
+        ApplicationCatalog apps(nullptr, false);
+        WindowModel windows(nullptr, false);
+        QStringList actions;
+        DockWindow dock(&apps, &windows, [&actions](const QString &action) { actions.append(action); });
+        QVERIFY(QTest::qWaitForWindowExposed(&dock));
+        const QPoint tile = dock.itemRect(0).center().toPoint();
+        QVERIFY(dock.itemRect(0).isValid());
+        QTest::mousePress(&dock, Qt::LeftButton, Qt::NoModifier, tile);
+        QVERIFY(dock.m_holdMenu.isActive());
+        QCOMPARE(dock.m_holdMenu.interval(), 500);
+        QTest::mouseRelease(&dock, Qt::LeftButton, Qt::NoModifier, tile);
+        QVERIFY(!dock.m_holdMenu.isActive());
+        QCOMPARE(actions, QStringList{QStringLiteral("launchpad")});
+        dock.hide();
+    }
+
+    void dockTouchPressUsesNativeScaleAndSuppressesFisheye() {
+        auto *preferences = ShellPreferences::instance();
+        preferences->restoreGroup("shell/dock/");
+        preferences->setValue("shell/dock/autoHide", false);
+        preferences->setValue("shell/dock/pins", QStringList{QStringLiteral("builtin:launchpad")});
+
+        ApplicationCatalog apps(nullptr, false);
+        WindowModel windows(nullptr, false);
+        QStringList activations;
+        DockWindow dock(&apps, &windows, [&activations](const QString &action) {
+            activations.append(action);
+        });
+        QVERIFY(QTest::qWaitForWindowExposed(&dock));
+        QVERIFY(dock.wantsMagnification(Qt::NoModifier));
+        const auto &tile = dock.m_items.first();
+        const QPointF point = tile.rect.center();
+        const QPointF global = dock.mapToGlobal(point);
+
+        const QPointingDevice touchscreen(QStringLiteral("Dock regression touch"), 1,
+            QInputDevice::DeviceType::TouchScreen, QPointingDevice::PointerType::Finger,
+            QInputDevice::Capability::Position, 1, 0);
+        const auto touchDown = [&] {
+            QMouseEvent press(QEvent::MouseButtonPress, point, global, Qt::LeftButton,
+                              Qt::LeftButton, Qt::NoModifier, &touchscreen);
+            QCoreApplication::sendEvent(&dock, &press);
+        };
+
+        touchDown();
+        QVERIFY(dock.m_touchInteraction);
+        QVERIFY(!dock.wantsMagnification(Qt::NoModifier));
+        QCOMPARE(dock.paintedTileRect(tile).center(), point);
+        dock.m_touchPressAnimation.setCurrentTime(dock.m_touchPressAnimation.duration());
+        QVERIFY(qAbs(dock.paintedTileRect(tile).width() - tile.rect.width() * 1.2) < 0.01);
+
+        QMouseEvent release(QEvent::MouseButtonRelease, point, global, Qt::LeftButton,
+                            Qt::NoButton, Qt::NoModifier, &touchscreen);
+        QCoreApplication::sendEvent(&dock, &release);
+        QCOMPARE(activations, QStringList{QStringLiteral("launchpad")});
+        QVERIFY(!dock.m_touchInteraction);
+        dock.m_touchPressAnimation.setCurrentTime(dock.m_touchPressAnimation.duration());
+        QCOMPARE(dock.paintedTileRect(tile), tile.rect);
+        QVERIFY(dock.wantsMagnification(Qt::NoModifier));
+
+        touchDown();
+        QTouchEvent cancel(QEvent::TouchCancel, &touchscreen);
+        QCoreApplication::sendEvent(&dock, &cancel);
+        QVERIFY(!dock.m_touchInteraction);
+        QVERIFY(!dock.m_holdMenu.isActive());
+        dock.m_touchPressAnimation.setCurrentTime(dock.m_touchPressAnimation.duration());
+        QCOMPARE(dock.paintedTileRect(tile), tile.rect);
+        QCOMPARE(activations.size(), 1);
+    }
+
     void dockReferenceScaleGroupsAndSharedTooltipLifecycle() {
         auto* prefs = ShellPreferences::instance();
         prefs->restoreGroup("shell/dock/");
-        prefs->setValue("shell/motion", false);
         prefs->setValue("shell/dock/pins", QStringList{"builtin:finder", "builtin:launchpad"});
         prefs->setValue("shell/recent", QStringList{"builtin:settings"});
         QCOMPARE(prefs->value("shell/dock/size").toInt(), 32);
@@ -5905,6 +6514,8 @@ private slots:
         const QPointF first = dock.m_items.first().rect.center();
         const QPointF last = dock.m_items.last().rect.center();
         dock.m_pointer = last;
+        dock.tick();
+        QTest::qSleep(qCeil(dock.m_zoomDurationMs));
         dock.tick();
         QVERIFY(dock.m_items.last().size > dock.m_base);
         QCOMPARE(dock.geometry(), dockBounds);
@@ -5960,11 +6571,32 @@ private slots:
         QCOMPARE(tip->materialStyle(), dock.materialStyle());
         QCOMPARE(tip->materialParameters().refraction, dock.materialParameters().refraction);
         QCOMPARE(tip->materialParameters().noise, dock.materialParameters().noise);
+        const auto shortTitle = dock.m_items.first().app.name;
+        const auto longTitle = QStringLiteral("Dock label with full application name ").repeated(3);
+        dock.m_items.first().app.name = longTitle;
+        dock.updateTooltip();
+        QCOMPARE(tip->accessibleName(), longTitle);
+        QVERIFY(tip->m_surfaceRect.width() > 240);
+        const auto singleLineHeight = tip->m_surfaceRect.height();
+        const auto wrappedTitle = QString(512, QLatin1Char('W'));
+        dock.m_items.first().app.name = wrappedTitle;
+        dock.updateTooltip();
+        QCOMPARE(tip->accessibleName(), wrappedTitle);
+        QVERIFY(tip->m_surfaceRect.height() > singleLineHeight);
+        dock.m_items.first().app.name = shortTitle;
+        dock.updateTooltip();
+        if (tip->materialStyle() == LiquidGlassStyle::Style::LiquidGlass) {
+            const int margin = LiquidGlassStyle::kDockLabelShadowMargin;
+            QCOMPARE(tip->m_surfaceRect.topLeft(), QPointF(margin, margin));
+            QCOMPARE(tip->height() - qRound(tip->m_surfaceRect.height()),
+                     2 * margin + LiquidGlassStyle::kDockLabelCartoucheReserve);
+            QCOMPARE(tip->m_dockGlassKind, LiquidGlassStyle::DockGlassKind::CartoucheLabel);
+            QCOMPARE(tip->dockGlassOptics().innerHeight, 5.f);
+        }
         QEvent leave(QEvent::Leave);
         QApplication::sendEvent(&dock, &leave);
-        QVERIFY(!tip->isVisible());
-        dock.tick();
-        QCOMPARE(dock.m_shelf, restShelf);
+        QTRY_VERIFY(!tip->isVisible());
+        QTRY_COMPARE(dock.m_shelf, restShelf);
         QVERIFY(prefs->setValue("shell/dock/size", 48));
         QCOMPARE(dock.m_base, qreal(48));
         QCOMPARE(dock.m_shelf.height(), restShelf.height() * 1.5);
@@ -5975,6 +6607,8 @@ private slots:
             const QRect bounds = dock.geometry();
             const qreal shelfCenter = dock.m_shelf.center().y();
             dock.m_pointer = dock.m_items.last().rect.center();
+            dock.tick();
+            QTest::qSleep(qCeil(dock.m_zoomDurationMs));
             dock.tick();
             QCOMPARE(dock.geometry(), bounds);
             QVERIFY(dock.m_shelf.center().y() < shelfCenter);
@@ -5988,7 +6622,6 @@ private slots:
 
     void dockFolderStackAnimatesOpenAndEscape() {
         auto* prefs = ShellPreferences::instance();
-        prefs->setValue("shell/motion", true);
         QTemporaryDir directory;
         QVERIFY(directory.isValid());
         QDir folder(directory.path());
@@ -6018,6 +6651,8 @@ private slots:
             QTRY_VERIFY(!stack.m_loading);
             QCOMPARE(stack.m_view, view);
             QCOMPARE(stack.m_entries.size(), 9);
+            QVERIFY(stack.showsExpandedTile(directory.path()));
+            QVERIFY(!stack.showsExpandedTile(directory.filePath("Folder 1")));
             const QRect geometry = stack.geometry();
             QTRY_COMPARE(stack.m_expansion, qreal(1));
             QVERIFY(!running.isEmpty());
@@ -6028,13 +6663,15 @@ private slots:
                 QTest::qWait(500);
             QTest::keyClick(&stack, Qt::Key_Escape);
             QVERIFY(!stack.isOpen());
+            QVERIFY(!stack.showsExpandedTile(directory.path()));
             QCOMPARE(stack.m_presentation.state(), QAbstractAnimation::Running);
             if (!recording) {
                 stack.m_presentation.setCurrentTime(stack.m_presentation.duration() / 2);
                 QVERIFY(stack.m_expansion > 0 && stack.m_expansion < 1);
                 if (view == DockFolderStack::View::Grid) {
                     const qreal expectedOpacity = .2 + .8 * stack.m_expansion;
-                    QVERIFY(qAbs(stack.windowOpacity() - expectedOpacity) <= 1. / 255.);
+                    QCOMPARE(stack.windowOpacity(), 1.);
+                    QVERIFY(qAbs(stack.glassPresentationOpacity() - expectedOpacity) < .0001);
                     const qreal expectedScale = .00001 + .99999 * stack.m_expansion;
                     const auto transform = stack.gridPresentation();
                     QVERIFY(qAbs(transform.m11() - expectedScale) < .000001);
@@ -6043,6 +6680,16 @@ private slots:
                     QVERIFY(QLineF(transform.map(stack.m_panel.center()), expectedCenter).length() < .001);
                     QVERIFY(stack.rect().contains(tile.toPoint()));
                     QVERIFY(!stack.containsPopupPress(anchor.center()));
+                    const auto visibleCell = transform.map(stack.cellRect(0).center());
+                    QCOMPARE(stack.entryAt(visibleCell), 0);
+                    QVERIFY(stack.containsPopupPress(stack.mapToGlobal(visibleCell.toPoint())));
+#ifdef Q_OS_WIN
+                    const auto handle = reinterpret_cast<HWND>(stack.winId());
+                    POINT physical{qRound(visibleCell.x() * stack.devicePixelRatioF()),
+                                   qRound(visibleCell.y() * stack.devicePixelRatioF())};
+                    QVERIFY(ClientToScreen(handle, &physical));
+                    QCOMPARE(SendMessageW(handle, WM_NCHITTEST, 0, MAKELPARAM(physical.x, physical.y)), LRESULT(HTCLIENT));
+#endif
                 }
             }
             QCOMPARE(stack.geometry(), geometry);
@@ -6160,9 +6807,76 @@ private slots:
         }
     }
 
+    void dockFolderGridTouchPansAndReturnsFromOverscroll() {
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        for (int index = 0; index < 120; ++index) {
+            const QString name = QStringLiteral("Grid touch item %1.txt").arg(index);
+            QFile item(directory.filePath(name));
+            QVERIFY(item.open(QIODevice::WriteOnly));
+        }
+
+        ApplicationCatalog apps(nullptr, false);
+        DockFolderStack stack(&apps, nullptr);
+        stack.setDesktopCaptureEnabled(false);
+        stack.setDismissOnOutside(false);
+        const QRect area = QGuiApplication::primaryScreen()->availableGeometry();
+        stack.openFolder(directory.path(), QRect(QPoint(area.center().x(), area.bottom() - 32),
+                                                 QSize(32, 32)), 0);
+        QTRY_VERIFY(!stack.m_loading);
+        QCOMPARE(stack.m_view, DockFolderStack::View::Grid);
+        QImage backdrop(stack.size(), QImage::Format_RGB32);
+        backdrop.fill(QColor(58, 71, 90));
+        stack.setBackgroundImage(backdrop);
+        QTRY_COMPARE(stack.m_expansion, qreal(1));
+        QVERIFY(stack.maximumScroll() >= 40.);
+
+        const QPointingDevice touchscreen(QStringLiteral("Grid touch regression"), 2,
+            QInputDevice::DeviceType::TouchScreen, QPointingDevice::PointerType::Finger,
+            QInputDevice::Capability::Position, 1, 0);
+        const int index = stack.m_columns + 1;
+        const QRectF cell = stack.cellRect(index);
+        const QPointF start = cell.center();
+        const auto send = [&stack, &touchscreen](QEvent::Type type, const QPointF &point) {
+            const Qt::MouseButton button = type == QEvent::MouseMove ? Qt::NoButton : Qt::LeftButton;
+            const Qt::MouseButtons held = type == QEvent::MouseButtonRelease ? Qt::NoButton : Qt::LeftButton;
+            QMouseEvent event(type, point, stack.mapToGlobal(point), button, held, Qt::NoModifier, &touchscreen);
+            QCoreApplication::sendEvent(&stack, &event);
+        };
+
+        send(QEvent::MouseButtonPress, start);
+        QCOMPARE(stack.m_gridTouchEntry, index);
+        QVERIFY(stack.m_gridHold.isActive());
+        QCOMPARE(stack.m_gridHold.interval(), 500);
+        send(QEvent::MouseMove, start - QPointF(0, 10));
+        QCOMPARE(stack.m_scrollOffset, 0.);
+        QCOMPARE(stack.m_gridTouchEntry, index);
+
+        const QPointF moved = start - QPointF(0, 38.5);
+        send(QEvent::MouseMove, moved);
+        QCOMPARE(stack.m_scrollOffset, 38.5);
+        QCOMPARE(stack.cellRect(index).top(), cell.top() - 38.5);
+        QCOMPARE(stack.m_gridTouchEntry, -1);
+        QVERIFY(!stack.m_gridHold.isActive());
+        send(QEvent::MouseButtonRelease, moved);
+        QVERIFY(stack.isOpen());
+        QCOMPARE(stack.m_scrollOffset, 38.5);
+
+        stack.setScrollOffset(0);
+        send(QEvent::MouseButtonPress, start);
+        send(QEvent::MouseMove, start + QPointF(0, 30));
+        QCOMPARE(stack.m_scrollOffset, -2.);
+        QTouchEvent cancel(QEvent::TouchCancel, &touchscreen);
+        QCoreApplication::sendEvent(&stack, &cancel);
+        QCOMPARE(stack.m_scrollOffset, 0.);
+        QCOMPARE(stack.m_gridTouch, DockFolderStack::GridTouch::Idle);
+        QVERIFY(!stack.m_gridHold.isActive());
+        QVERIFY(!stack.m_gridMotion.isActive());
+        stack.dismiss();
+    }
+
     void dockMembershipAnimatesFromCurrentGeometry() {
         auto* prefs = ShellPreferences::instance();
-        prefs->setValue("shell/motion", true);
         prefs->setValue("shell/dock/pins", QStringList{"builtin:finder"});
         ApplicationCatalog apps(nullptr, false);
         WindowModel windows(nullptr, false);
@@ -6262,7 +6976,6 @@ private slots:
         QVERIFY(prefs->setValue("shell/dock/autoHide", false));
         QVERIFY(prefs->setValue("shell/dock/pins",
                                 QStringList{"builtin:finder", "builtin:launchpad", "builtin:settings"}));
-        QVERIFY(prefs->setValue("shell/motion", true));
         ApplicationCatalog apps(nullptr, false);
         WindowModel windows(nullptr, false);
         DockWindow dock(&apps, &windows, [](const QString &) {});
@@ -6429,12 +7142,17 @@ private slots:
         actions.at(1)->trigger();
         QVERIFY(!preferences->value("shell/dock/magnificationEnabled").toBool());
         QCOMPARE(dock.m_magnification, 1.);
+        QVERIFY(!dock.wantsMagnification(Qt::NoModifier));
+        QVERIFY(dock.wantsMagnification(Qt::ControlModifier | Qt::ShiftModifier));
         dock.m_menu->hide();
         dock.menu(-1, anchor);
         dock.m_menu->actions().at(1)->trigger();
         QVERIFY(preferences->value("shell/dock/magnificationEnabled").toBool());
         QCOMPARE(preferences->value("shell/dock/magnification").toInt(), 250);
         QVERIFY(dock.m_magnification > 1.);
+        QVERIFY(dock.wantsMagnification(Qt::NoModifier));
+        QVERIFY(!dock.wantsMagnification(Qt::ControlModifier | Qt::ShiftModifier));
+        QVERIFY(dock.wantsMagnification(Qt::ControlModifier | Qt::ShiftModifier | Qt::AltModifier));
         dock.m_menu->hide();
     }
 
@@ -6856,14 +7574,22 @@ private slots:
 
     void desktopDockLaunchBounceFollowsNativeParabolicArcs() {
         QCOMPARE(DockWindow::launchBounceFraction(0), 0.);
-        QCOMPARE(DockWindow::launchBounceFraction(125), .75);
-        QCOMPARE(DockWindow::launchBounceFraction(250), 1.);
-        QCOMPARE(DockWindow::launchBounceFraction(500), 0.);
-        QCOMPARE(DockWindow::launchBounceFraction(663), .5);
-        QCOMPARE(DockWindow::launchBounceFraction(826), 0.);
-        QCOMPARE(DockWindow::launchBounceFraction(932), .25);
-        QCOMPARE(DockWindow::launchBounceFraction(1038), 0.);
-        QCOMPARE(DockWindow::launchBounceFraction(1100), 0.);
+        QCOMPARE(DockWindow::launchBounceFraction(175), .75);
+        QCOMPARE(DockWindow::launchBounceFraction(350), 1.);
+        QCOMPARE(DockWindow::launchBounceFraction(525), .75);
+        QCOMPARE(DockWindow::launchBounceFraction(700), 0.);
+        QCOMPARE(DockWindow::launchBounceFraction(1050), 1.);
+        QCOMPARE(DockWindow::launchBounceFraction(1400), 0.);
+        QCOMPARE(DockWindow::launchBounceHeight(43), 13.);
+        QCOMPARE(DockWindow::attentionBounceFraction(0), 0.);
+        QCOMPARE(DockWindow::attentionBounceFraction(1000), .75);
+        QCOMPARE(DockWindow::attentionBounceFraction(2000), 1.);
+        QCOMPARE(DockWindow::attentionBounceFraction(58000), 1.);
+        QCOMPARE(DockWindow::attentionBounceFraction(60000), 0.);
+        QCOMPARE(DockWindow::attentionBounceFraction(62000), 0.);
+        QCOMPARE(DockWindow::attentionBounceFraction(122000), 1.);
+        QCOMPARE(DockWindow::attentionBounceFraction(123000), 0.);
+        QCOMPARE(DockWindow::attentionBounceFraction(182000), 1.);
 
         ShellPreferences::instance()->setValue("shell/dock/enabled", false);
         ShellPreferences::instance()->setValue("shell/dock/pins", QStringList{"builtin:finder"});
@@ -6871,15 +7597,108 @@ private slots:
         WindowModel windows(nullptr, false);
         DockWindow dock(&apps, &windows, [](const QString &) {});
         QVERIFY(dock.m_items.size() >= 2);
-        dock.m_items[0].launchBounce.start();
+        QCOMPARE(dock.m_items[0].app.id, QStringLiteral("builtin:finder"));
+        DesktopWindow finderWindow;
+        finderWindow.executable = dock.m_items[0].app.target;
+        auto showFinder = [&] {
+            windows.m_windows = {finderWindow};
+            emit windows.changed();
+        };
+
+        dock.show();
+        dock.open(0, false);
+        QVERIFY(dock.m_items[0].launchBounce.isValid());
+        const auto firstBounce = dock.m_items[0].launchBounce;
+        showFinder();
+        QVERIFY(dock.m_items[0].running);
+        QCOMPARE(dock.m_items[0].launchBounce, firstBounce);
+        QCOMPARE(dock.m_items[0].stopLaunchAt, 700);
+        QTRY_VERIFY_WITH_TIMEOUT(!dock.m_items[0].launchBounce.isValid(), 1400);
+        dock.open(0, false);
+        QVERIFY(!dock.m_items[0].launchBounce.isValid());
+
+        windows.m_windows.clear();
+        dock.m_items[0].launchBounce.invalidate();
+        emit windows.changed();
+        connect(&apps, &ApplicationCatalog::finderRequested, &dock, showFinder);
+        dock.open(0, false);
+        QVERIFY(dock.m_items[0].running);
+        QVERIFY(dock.m_items[0].launchBounce.isValid());
+
         dock.m_items[1].launchBounce.start();
         dock.refreshItems();
         QVERIFY(dock.m_items[0].launchBounce.isValid());
         QVERIFY(dock.m_items[1].launchBounce.isValid());
-        ShellPreferences::instance()->setValue("shell/motion", false);
+        DesktopApplication packaged;
+        packaged.target = QStringLiteral("shell:AppsFolder\\Sample-App!App");
+        packaged.userModelId = QStringLiteral("Sample-App!App");
+        DesktopWindow packagedWindow;
+        packagedWindow.id = 27;
+        packagedWindow.executable = QStringLiteral("C:/Windows/System32/ApplicationFrameHost.exe");
+        packagedWindow.userModelId = QStringLiteral("sample-app!app");
+        windows.m_windows.append(packagedWindow);
+        QCOMPARE(dock.windowsForApp(packaged).size(), 1);
+        QCOMPARE(dock.windowsForApp(packaged).first().id, packagedWindow.id);
+        QVERIFY(ShellPreferences::instance()->setValue("shell/dock/bounce", false));
         dock.tick();
         QVERIFY(!dock.m_items[0].launchBounce.isValid());
         QVERIFY(!dock.m_items[1].launchBounce.isValid());
+    }
+
+    void desktopDockReservesWorkAreaAndRestoresTaskbar() {
+#ifdef Q_OS_WIN
+        const HWND tray = FindWindowW(L"Shell_TrayWnd", nullptr);
+        if (!tray)
+            QSKIP("Explorer's taskbar is unavailable.");
+        const auto *screen = QGuiApplication::primaryScreen();
+        QVERIFY(screen);
+        const auto *native = screen->nativeInterface<QNativeInterface::QWindowsScreen>();
+        QVERIFY(native);
+        APPBARDATA appBar{sizeof(appBar)};
+        appBar.hWnd = tray;
+        const auto initialState = SHAppBarMessage(ABM_GETSTATE, &appBar);
+        const bool trayWasVisible = IsWindowVisible(tray);
+        const auto workArea = [&] {
+            MONITORINFO info{sizeof(info)};
+            GetMonitorInfoW(native->handle(), &info);
+            return QRect(info.rcWork.left, info.rcWork.top,
+                         info.rcWork.right - info.rcWork.left, info.rcWork.bottom - info.rcWork.top);
+        };
+
+        auto *prefs = ShellPreferences::instance();
+        QVERIFY(prefs->value("shell/dock/reserve").toBool());
+        QVERIFY(prefs->setValue("shell/dock/enabled", true));
+        QVERIFY(prefs->setValue("shell/dock/autoHide", false));
+        QVERIFY(prefs->setValue("shell/dock/position", 0));
+        QVERIFY(prefs->setValue("shell/display", screen->name()));
+        ApplicationCatalog apps;
+        WindowModel windows(nullptr, false);
+        DockWindow dock(&apps, &windows, [](const QString &) {});
+        dock.setDesktopIntegrationEnabled(true);
+        QTRY_VERIFY(!IsWindowVisible(tray));
+        QTRY_VERIFY(dock.m_appBarWindow && !dock.m_reservedWorkArea.isEmpty());
+        QCOMPARE(dock.geometry().bottom(), dock.m_reservedWorkArea.bottom());
+        const auto bottomReserved = workArea().bottom();
+        QVERIFY(prefs->setValue("shell/dock/autoHide", true));
+        QTRY_VERIFY(!dock.m_appBarWindow && workArea().bottom() > bottomReserved);
+        QVERIFY(!IsWindowVisible(tray));
+
+        QVERIFY(prefs->setValue("shell/dock/position", 1));
+        const auto leftWithoutReservation = workArea().left();
+        QVERIFY(prefs->setValue("shell/dock/autoHide", false));
+        QTRY_VERIFY(dock.m_appBarWindow && workArea().left() > leftWithoutReservation);
+        QCOMPARE(dock.geometry().left(), dock.m_reservedWorkArea.left());
+        QVERIFY(prefs->setValue("shell/dock/reserve", false));
+        QTRY_VERIFY(!dock.m_appBarWindow && workArea().left() == leftWithoutReservation);
+        QVERIFY(prefs->setValue("shell/dock/reserve", true));
+        QTRY_VERIFY(dock.m_appBarWindow && workArea().left() > leftWithoutReservation);
+
+        QVERIFY(prefs->setValue("shell/dock/enabled", false));
+        QTRY_VERIFY(!dock.m_appBarWindow && workArea().left() == leftWithoutReservation);
+        QTRY_COMPARE(SHAppBarMessage(ABM_GETSTATE, &appBar), initialState);
+        if (trayWasVisible && !(initialState & ABS_AUTOHIDE))
+            QTRY_VERIFY(IsWindowVisible(tray));
+#endif
     }
 
     void desktopDockAutoHideReversesFromDisplayedPosition() {
@@ -6902,7 +7721,7 @@ private slots:
         QCOMPARE(dock.m_visibilityStart, .95);
         QVERIFY(dock.m_visibilityDurationMs < fullDuration);
 
-        ShellPreferences::instance()->setValue("shell/motion", false);
+        QTest::qSleep(qCeil(dock.m_visibilityDurationMs));
         dock.tick();
         QCOMPARE(dock.m_visible, 1.);
         QVERIFY(!dock.m_visibilityClock.isValid());
@@ -7073,6 +7892,653 @@ private slots:
         QCOMPARE(panel.m_clipboardItems.size(), 4);
     }
 
+    void spotlightEditorRoutesNativeInputIntoForegroundTexture() {
+        ApplicationCatalog apps(nullptr, false);
+        SearchPanel panel(&apps, {});
+        panel.setDesktopCaptureEnabled(false);
+        panel.open(false, QGuiApplication::primaryScreen());
+        QVERIFY(QTest::qWaitForWindowExposed(&panel));
+        QImage backdrop(panel.size(), QImage::Format_RGB32);
+        backdrop.fill(QColor(95, 115, 135));
+        panel.setBackgroundImage(backdrop);
+        QTRY_VERIFY(!panel.m_searchInk.isNull());
+        QTRY_VERIFY(panel.frameRevision() > 0);
+        const auto placeholder = panel.m_searchInk;
+        auto *editor = panel.m_search;
+        QTest::keyClicks(editor, "spotlight");
+        QCOMPARE(editor->text(), QStringLiteral("spotlight"));
+        QTRY_VERIFY(!panel.m_searchInk.isNull() && panel.m_searchInk != placeholder);
+
+        editor->selectAll();
+        QCOMPARE(editor->selectedText(), QStringLiteral("spotlight"));
+        QInputMethodEvent composing(QStringLiteral("拼音"), {});
+        QApplication::sendEvent(editor, &composing);
+        QInputMethodEvent committed;
+        committed.setCommitString(QStringLiteral("搜索"));
+        QApplication::sendEvent(editor, &committed);
+        QCOMPARE(editor->text(), QStringLiteral("搜索"));
+        QTRY_VERIFY(panel.m_spotlightForegroundFbo);
+
+        panel.open(true, QGuiApplication::primaryScreen());
+        QVERIFY(panel.launchpadMode());
+        QTRY_VERIFY(!panel.m_searchInk.isNull());
+        QTRY_VERIFY(panel.m_searchInkWasPainted && panel.m_spotlightForegroundFbo);
+        panel.hide();
+    }
+
+    void spotlightInvocationWaitsForCompositedEditorInk() {
+        ApplicationCatalog apps(nullptr, false);
+        SearchPanel panel(&apps, {});
+        panel.setDesktopCaptureEnabled(false);
+        panel.open(false, QGuiApplication::primaryScreen());
+        QVERIFY(QTest::qWaitForWindowExposed(&panel));
+        QVERIFY(panel.m_invoking);
+        QVERIFY(!panel.m_searchInkWasPainted);
+        QVERIFY(!panel.m_transition);
+
+        QImage backdrop(panel.size(), QImage::Format_RGB32);
+        backdrop.fill(QColor(95, 115, 135));
+        panel.setBackgroundImage(backdrop);
+        QTRY_VERIFY(panel.m_searchInkWasPainted);
+        QTRY_VERIFY(!panel.m_invoking);
+        QCOMPARE(panel.windowOpacity(), 1.);
+        panel.hide();
+    }
+
+    void spotlightCalculationAndUnitConversion() {
+        const auto locale = QLocale();
+        const auto restoreLocale = qScopeGuard([&] { QLocale::setDefault(locale); });
+        QLocale::setDefault(QLocale::c());
+        const QList<QPair<QString, QString>> examples = {
+            {"956*23.94", "22886.64"}, {"2 + 3 * 4=", "14"},
+            {"-2^2 + 2^3^2", "508"}, {"15% of 85", "12.75"},
+            {QStringLiteral("√144 + ２×３"), "18"},
+            {"32 ft to meters", "9.7536 m"}, {"6 in in cm", "15.24 cm"},
+            {"25 lbs", "11.33980925 kg"}, {"340K in F", QStringLiteral("152.33 °F")},
+            {QStringLiteral("32°F in Celsius"), QStringLiteral("0 °C")},
+            {QStringLiteral("1平方公里转换为平方米"), "1000000 m²"},
+            {"873", {}}, {"report-2026.pdf", {}}, {"1 / 0", {}},
+            {"2+(", {}}, {"32 ft to kg", {}}, {"-300 C in F", {}},
+            {"0^sqrt(-1)", {}}, {QString(257, u'('), {}}
+        };
+        for (const auto& example : examples) {
+            const auto result = SpotlightAnswer::evaluate(example.first);
+            QVERIFY2(result == example.second,
+                qPrintable(QStringLiteral("%1 => %2, expected %3").arg(example.first, result, example.second)));
+        }
+        QLocale::setDefault(QLocale(QLocale::German));
+        QCOMPARE(SpotlightAnswer::evaluate(u"1,5*2"), QStringLiteral("3"));
+    }
+
+    void spotlightInlineAnswerUsesCompactLayoutAndKeyboardActions() {
+        ApplicationCatalog apps(nullptr, false);
+        SearchPanel panel(&apps, {});
+        panel.setDesktopCaptureEnabled(false);
+        panel.open(false, QGuiApplication::primaryScreen());
+        panel.setQuery("2+3");
+        QVERIFY(panel.hasInlineAnswer());
+        QTRY_COMPARE(panel.geometry(), panel.m_compactGeometry);
+        QCOMPARE(panel.m_search->accessibleDescription(), QStringLiteral("5"));
+        QVERIFY(!panel.inlineAnswerRect().intersects(panel.m_search->geometry()));
+        for (const int object : std::as_const(panel.m_quickObjects))
+            QVERIFY(!panel.m_objects[object].visible);
+
+        auto* clipboard = QGuiApplication::clipboard();
+        auto previous = std::make_unique<QMimeData>();
+        if (const auto* current = clipboard->mimeData())
+            for (const auto& format : current->formats())
+                previous->setData(format, current->data(format));
+        const auto restoreClipboard = qScopeGuard([&] {
+            if (previous->formats().isEmpty())
+                clipboard->clear();
+            else
+                clipboard->setMimeData(previous.release());
+        });
+        QTest::keyClick(panel.m_search, Qt::Key_C, Qt::ControlModifier);
+        QCOMPARE(clipboard->text(), QStringLiteral("5"));
+        panel.m_search->selectAll();
+        QTest::keyClick(panel.m_search, Qt::Key_C, Qt::ControlModifier);
+        QCOMPARE(clipboard->text(), QStringLiteral("2+3"));
+
+        QImage overlay(panel.size(), QImage::Format_ARGB32_Premultiplied);
+        overlay.fill(Qt::transparent);
+        QPainter painter(&overlay);
+        panel.paintOverlay(painter);
+        painter.end();
+        const auto copy = std::find_if(panel.m_hits.cbegin(), panel.m_hits.cend(),
+            [](const auto& hit) { return hit.id == QStringLiteral("answer-copy"); });
+        QVERIFY(copy != panel.m_hits.cend());
+        const QPoint click = copy->rect.center().toPoint();
+        QTest::mouseClick(&panel, Qt::LeftButton, Qt::NoModifier, click);
+        QCOMPARE(clipboard->text(), QStringLiteral("5"));
+
+        SettingsUrlReceiver calculator;
+        QDesktopServices::setUrlHandler("ms-calculator", &calculator, "receive");
+        const auto restoreHandler = qScopeGuard([] { QDesktopServices::unsetUrlHandler("ms-calculator"); });
+        QTest::keyClick(panel.m_search, Qt::Key_Return);
+        QCOMPARE(calculator.urls, QList<QUrl>{QUrl("ms-calculator:")});
+        QVERIFY(!panel.isVisible());
+
+        panel.open(false, QGuiApplication::primaryScreen());
+        panel.setQuery("report.txt");
+        QVERIFY(!panel.hasInlineAnswer());
+        QTRY_COMPARE(panel.geometry(), panel.m_spotlightGeometry);
+        QVERIFY(panel.m_search->accessibleDescription().isEmpty());
+        panel.open(true, QGuiApplication::primaryScreen());
+        panel.setQuery("2+3");
+        QVERIFY(!panel.hasInlineAnswer());
+        panel.hide();
+    }
+
+    void spotlightShapeFusionResetsAcrossPanelTransitions() {
+        ApplicationCatalog apps(nullptr, false);
+        SearchPanel panel(&apps, {});
+        panel.setDesktopCaptureEnabled(false);
+        panel.open(false, QGuiApplication::primaryScreen());
+        QVERIFY(panel.compact());
+        QCOMPARE(panel.m_spotlightShapeSmoothness, 0.f);
+
+        panel.setQuery("fusion");
+        QCOMPARE(panel.m_resultResize.state(), QAbstractAnimation::Running);
+        QCOMPARE(panel.m_spotlightShapeSmoothness, 100.f);
+        panel.m_resultResize.setCurrentTime(panel.m_resultResize.duration() / 2);
+        panel.setQuery({});
+        QCOMPARE(panel.m_resultResize.state(), QAbstractAnimation::Running);
+        QCOMPARE(panel.m_spotlightShapeSmoothness, 100.f);
+
+        panel.hide();
+        QCOMPARE(panel.m_resultResize.state(), QAbstractAnimation::Stopped);
+        QCOMPARE(panel.m_resultFade.state(), QAbstractAnimation::Stopped);
+        QCOMPARE(panel.m_spotlightShapeSmoothness, 0.f);
+
+        panel.open(false, QGuiApplication::primaryScreen());
+        panel.setQuery("fusion");
+        QCOMPARE(panel.m_resultResize.state(), QAbstractAnimation::Running);
+        panel.m_resultResize.setCurrentTime(panel.m_resultResize.duration());
+        QCOMPARE(panel.geometry(), panel.m_spotlightGeometry);
+        QCOMPARE(panel.m_spotlightShapeSmoothness, 0.f);
+        panel.hide();
+    }
+
+    void desktopSpotlightReservesBackButtonSpaceOnlyInScope() {
+        ApplicationCatalog apps(nullptr, false);
+        SearchPanel panel(&apps, [](const QString &) {});
+        panel.setDesktopCaptureEnabled(false);
+        panel.m_fileIndexBusy = true;
+        panel.open(false, QGuiApplication::primaryScreen());
+        const int unscoped = panel.m_search->x();
+        QCOMPARE(panel.searchIconInset(), 18);
+        QCOMPARE(unscoped, panel.searchTextInset());
+        panel.selectCategory(QStringLiteral("应用程序"));
+        QVERIFY(panel.scoped());
+        QTRY_COMPARE(panel.m_search->x(), panel.searchTextInset());
+        QVERIFY(panel.m_search->x() > unscoped);
+        panel.selectCategory({});
+        QTRY_COMPARE(panel.m_search->x(), unscoped);
+    }
+
+    void desktopSpotlightWaitsForItsGlassBeforeInvocation() {
+        ApplicationCatalog apps(nullptr, false);
+        SearchPanel panel(&apps, [](const QString &) {});
+        panel.setDesktopCaptureEnabled(false);
+        panel.open(false, QGuiApplication::primaryScreen());
+        QVERIFY(QTest::qWaitForWindowExposed(&panel));
+        QVERIFY(panel.compact());
+        QVERIFY(panel.m_invoking);
+        QVERIFY(!panel.m_transition);
+        QCOMPARE(panel.frameRevision(), quint64(0));
+        QCOMPARE(panel.backdropRenderScale(), LiquidGlassStyle::kSpotlightBackdropScale);
+        const auto face = LiquidGlassStyle::spotlightFace(false);
+        QCOMPARE(face.black, .4f);
+        QCOMPARE(face.maximumLuma, .94f);
+
+        QImage actualInput(panel.size(), QImage::Format_RGB32);
+        actualInput.fill(QColor(82, 123, 147));
+        panel.setBackgroundImage(actualInput);
+        QTRY_VERIFY(panel.m_transition);
+        QTRY_VERIFY(!panel.m_invoking);
+        QCOMPARE(panel.windowOpacity(), 1.);
+        QTest::keyClick(panel.m_search, Qt::Key_Return);
+        QVERIFY(panel.compact());
+        const QRect collapsed = panel.quickButtonRect(0);
+        QVERIFY(!collapsed.isEmpty());
+        panel.setQuery(QStringLiteral("document"));
+        QCOMPARE(panel.quickButtonRect(0), collapsed);
+        panel.m_resultResize.setCurrentTime(80);
+        QVERIFY(panel.quickButtonRect(0).width() < collapsed.width());
+        panel.m_resultResize.setCurrentTime(panel.m_resultResize.duration());
+        QVERIFY(panel.quickButtonRect(0).isEmpty());
+    }
+
+    void spotlightExitKeepsSamplingWhileItsPanelIsHidden() {
+        ApplicationCatalog apps(nullptr, false);
+        SearchPanel panel(&apps, [](const QString &) {});
+        panel.setDesktopCaptureEnabled(false);
+        panel.open(false, QGuiApplication::primaryScreen());
+        QImage input(panel.size(), QImage::Format_RGB32);
+        input.fill(QColor(52, 89, 155));
+        panel.setBackgroundImage(input);
+        QTRY_VERIFY(!panel.m_invoking);
+        const auto readbacks = panel.snapshotReadbacks();
+        QObject observer;
+        QPointer<QtGlassFlowScene> exit;
+        int samples = 0;
+        DesktopCapture::observeRequestsForTest(&observer, [&](QObject* receiver) {
+            const auto* timer = qobject_cast<QChronoTimer*>(receiver);
+            if (exit && timer && timer->parent() == exit)
+                ++samples;
+        });
+        panel.dismiss();
+        QVERIFY(!panel.isVisible());
+        exit = qobject_cast<QtGlassFlowScene*>(panel.m_transition.data());
+        QVERIFY(exit);
+        QCOMPARE(panel.snapshotReadbacks(), readbacks);
+        QTRY_VERIFY(samples >= 2);
+        QTRY_VERIFY(!exit);
+    }
+
+    void glassDialogExitKeepsSamplingAfterSourceDeletion() {
+        auto* dialog = new MacDialog(nullptr, Qt::Dialog, MacDialog::Presentation::Alert);
+        dialog->setAttribute(Qt::WA_DeleteOnClose);
+        dialog->setProperty("settingsTheme", QVariantMap{{"motionSpeed", 3}});
+        dialog->resize(300, 150);
+        dialog->show();
+        QTRY_VERIFY(dialog->windowOpacity() > .99);
+        QPointer<QWidget> source(dialog);
+        QPointer<QtGlassFlowScene> glass;
+        QObject observer;
+        int samples = 0;
+        DesktopCapture::observeRequestsForTest(&observer, [&](QObject* receiver) {
+            const auto* timer = qobject_cast<QChronoTimer*>(receiver);
+            if (glass && timer && timer->parent() == glass)
+                ++samples;
+        });
+        dialog->close();
+        for (auto* window : QApplication::topLevelWidgets())
+            if (window->objectName() == QStringLiteral("windowClosingFrame"))
+                glass = window->findChild<QtGlassFlowScene*>();
+        QVERIFY(glass);
+        QTRY_VERIFY(!source && samples >= 2);
+        QTRY_VERIFY(!glass);
+    }
+
+    void spotlightSizesThePlatterFromLocalAndRelatedRows() {
+        ApplicationCatalog apps(nullptr, false);
+        apps.m_apps.clear();
+        QStringList actions;
+        SearchPanel panel(&apps, [&actions](const QString &action) { actions.append(action); });
+        // Supply a deterministic local provider without starting the filesystem worker.
+        panel.m_fileIndexBusy = true;
+        panel.open(false, QGuiApplication::primaryScreen());
+        const int anchor = panel.y();
+
+        panel.setQuery(QStringLiteral("qzxqzmxqnj"));
+        QCOMPARE(panel.m_results.size(), 3);
+        QCOMPARE(panel.resultCell(0).top(), 67.);
+        QTRY_COMPARE(panel.height(), qMin(245, panel.m_spotlightMaximumHeight));
+        QVERIFY(panel.quickButtonRect(0).isEmpty());
+        panel.activateResult(1);
+        QCOMPARE(actions, QStringList{QStringLiteral("finder:search:qzxqzmxqnj")});
+
+        panel.open(false, QGuiApplication::primaryScreen());
+        panel.m_files = {{QStringLiteral("C:/example/target"), QStringLiteral("target"), false, {}}};
+        panel.setQuery(QStringLiteral("target"));
+        QCOMPARE(panel.m_firstRelatedResult, 1);
+        QCOMPARE(panel.resultCell(1).top(), 125.);
+        QTRY_COMPARE(panel.height(), qMin(303, panel.m_spotlightMaximumHeight));
+        for (int i = 0; i < 12; ++i)
+            panel.m_files.append({QString::number(i), QStringLiteral("target %1").arg(i), false, {}});
+        panel.rebuild();
+        QTRY_COMPARE(panel.height(), qMin(467, panel.m_spotlightMaximumHeight));
+        QCOMPARE(panel.y(), anchor);
+        QVERIFY(panel.maximumResultScroll() > 0);
+        QVERIFY(panel.quickButtonRect(0).isEmpty());
+
+        panel.open(true, QGuiApplication::primaryScreen());
+        QTRY_COMPARE(panel.geometry(), panel.m_launchpadGeometry);
+        panel.setQuery(QStringLiteral("qzxqzmxqnj"));
+        QVERIFY(!panel.showsFilters());
+        QCOMPARE(panel.m_results.size(), 1);
+        QCOMPARE(panel.resultCell(0).width(), qreal(panel.width() - 4));
+        QCOMPARE(panel.resultCell(0).height(), 56.);
+        QCOMPARE(panel.m_results.constFirst().id,
+                 QStringLiteral("ms-windows-store://search/?query=qzxqzmxqnj"));
+        panel.hide();
+    }
+
+    void spotlightUsesNativeFileMatchOrderAndContent() {
+        QTemporaryDir fixture;
+        QVERIFY(fixture.isValid());
+        const QList<QPair<QString, QByteArray>> files{
+            {"emberquay.txt", "name match"},
+            {"emberquayfolio.txt", "name prefix"},
+            {"chart emberquay atlas.txt", "word prefix"},
+            {"preemberquay.txt", "internal substring excluded"},
+            {"codexatlas-content-only.txt", "emberquay atlas fireglenworks"},
+            {"fenmap amber.txt", "plain fixture"},
+            {"ridge fenmap amber valley.txt", "plain fixture"},
+            {"fenmap ambertrail.txt", "plain fixture"},
+            {"fenmap split field.txt", "amber"},
+            {"body sample.txt", "fenmap amber"},
+            {"fenmap winter.txt", "plain fixture"},
+            {"mist amber.txt", "plain fixture"},
+            {"fenmap_amber.txt", "plain fixture"},
+            {"fenmap-amber.txt", "plain fixture"},
+            {"fenmap notes.json", "plain fixture"}
+        };
+        for (const auto &[name, contents] : files) {
+            QFile file(fixture.filePath(name));
+            QVERIFY(file.open(QIODevice::WriteOnly));
+            QCOMPARE(file.write(contents), contents.size());
+        }
+        const QDate day(2024, 2, 29);
+        const QDateTime start = day.startOfDay();
+        const QDateTime end = day.addDays(1).startOfDay();
+        const QList<QPair<QString, QDateTime>> datedFiles{
+            {"dateprobe-before.txt", start.addSecs(-1)},
+            {"dateprobe-start.txt", start},
+            {"dateprobe-end.txt", end},
+            {"dateprobe-after-midnight.txt", end.addMSecs(500)},
+            {"dateprobe-after.txt", end.addSecs(1)}
+        };
+        for (const auto &[name, modified] : datedFiles) {
+            QFile file(fixture.filePath(name));
+            QVERIFY(file.open(QIODevice::WriteOnly));
+            QVERIFY(file.write("thinwhisker") > 0);
+            QVERIFY(file.flush());
+            // Birth time and last write time must give different result sets.
+            const auto created = name == QStringLiteral("dateprobe-before.txt")
+                ? start.addSecs(3600) : start.addDays(-2);
+            QVERIFY(file.setFileTime(created, QFileDevice::FileBirthTime));
+            QVERIFY(file.setFileTime(modified, QFileDevice::FileModificationTime));
+        }
+        for (const QString &name : {QStringLiteral("dateprobe-archive.ZIP"), QStringLiteral("dateprobe-image.png")}) {
+            QFile file(fixture.filePath(name));
+            QVERIFY(file.open(QIODevice::WriteOnly));
+        }
+        QVERIFY(QDir(fixture.path()).mkdir(QStringLiteral("dateprobe-folder.zip")));
+        auto *preferences = ShellPreferences::instance();
+        const auto oldRoots = preferences->value("shell/search/directories");
+        const auto restore = qScopeGuard([&] {
+            preferences->setValue("shell/search/directories", oldRoots);
+        });
+        preferences->setValue("shell/search/directories", fixture.path());
+        ApplicationCatalog apps(nullptr, false);
+        SearchPanel panel(&apps, {});
+        panel.setDesktopCaptureEnabled(false);
+        panel.open(false, QGuiApplication::primaryScreen());
+        panel.setQuery("emberquay");
+        QTRY_COMPARE(panel.m_firstRelatedResult, 4);
+        QCOMPARE(panel.m_results[0].name, files[0].first);
+        QCOMPARE(panel.m_results[1].name, files[1].first);
+        QCOMPARE(panel.m_results[2].name, files[2].first);
+        QCOMPARE(panel.m_results[3].name, files[4].first);
+        QVERIFY(!panel.showsFilters());
+        QCOMPARE(panel.resultCell(1).top() - panel.resultCell(0).top(), 58.);
+        QCOMPARE(panel.resultCell(4).top() - panel.resultCell(3).top(), 58.);
+
+        panel.setQuery("fireglenworks");
+        panel.setQuery("berquay");
+        QTRY_VERIFY(!panel.m_contentDelay.isActive() && !panel.m_contentRequest);
+        QCOMPARE(panel.m_firstRelatedResult, 0);
+        panel.setQuery("fireglenworks");
+        QTRY_COMPARE(panel.m_firstRelatedResult, 1);
+        QCOMPARE(panel.m_results.constFirst().name, files.at(4).first);
+        QCOMPARE(panel.m_selected, 0);
+
+        const auto matchedNames = [&] {
+            QStringList names;
+            for (int i = 0; i < panel.m_firstRelatedResult; ++i)
+                names.append(panel.m_results.at(i).name);
+            names.sort();
+            return names;
+        };
+
+        panel.setQuery("fenmap amber");
+        QTRY_COMPARE(matchedNames(), (QStringList{
+            "body sample.txt", "fenmap amber.txt", "fenmap ambertrail.txt", "fenmap split field.txt",
+            "fenmap-amber.txt", "fenmap_amber.txt", "ridge fenmap amber valley.txt"
+        }));
+        panel.setQuery("\"fenmap amber\"");
+        QTRY_COMPARE(matchedNames(), (QStringList{"fenmap amber.txt", "ridge fenmap amber valley.txt"}));
+        panel.setQuery("content:\"fenmap amber\"");
+        QTRY_COMPARE(matchedNames(), QStringList{"body sample.txt"});
+        panel.setQuery("name:fenmap AND (name:winter OR name:split) NOT name:amber");
+        QTRY_COMPARE(matchedNames(), (QStringList{"fenmap split field.txt", "fenmap winter.txt"}));
+        panel.setQuery("fenmap_amber");
+        QTRY_COMPARE(matchedNames(), QStringList{"fenmap_amber.txt"});
+        panel.setQuery("kind:text name:fenmap");
+        QTRY_COMPARE(matchedNames(), (QStringList{
+            "fenmap amber.txt", "fenmap ambertrail.txt", "fenmap split field.txt", "fenmap winter.txt",
+            "fenmap-amber.txt", "fenmap_amber.txt", "ridge fenmap amber valley.txt"
+        }));
+
+        apps.m_apps = {{"terminal-app", QStringLiteral("\u7ec8\u7aef"), "terminal.exe", "Tools"}};
+        panel.setQuery("kind:app terminal");
+        QTRY_COMPARE(matchedNames(), QStringList{QStringLiteral("\u7ec8\u7aef")});
+        panel.setQuery("kind:text terminal");
+        QTRY_VERIFY(!panel.m_contentDelay.isActive() && !panel.m_contentRequest);
+        QCOMPARE(matchedNames(), QStringList{});
+
+        panel.setQuery("modified:2024-02-29 content:thinwhisker");
+        QTRY_COMPARE(matchedNames(), (QStringList{"dateprobe-end.txt", "dateprobe-start.txt"}));
+        panel.setQuery("created:2024-02-29 NOT modified:2024-02-29 name:dateprobe");
+        QTRY_COMPARE(matchedNames(), QStringList{"dateprobe-before.txt"});
+        panel.setQuery("content:thinwhisker NOT (modified:2024-02-29 OR name:dateprobe-before)");
+        QTRY_COMPARE(matchedNames(), (QStringList{"dateprobe-after-midnight.txt", "dateprobe-after.txt"}));
+
+        using DesktopSearch::Query;
+        const Query mixedDates(u"created:2024-02-29 NOT (modified:2024-02-29 OR NOT created:2024-02-29)",
+                               Query::Syntax::Metadata);
+        const QString indexFilter = mixedDates.indexFilter();
+        const QString upper = end.toUTC().toString(Qt::ISODate);
+        QCOMPARE(indexFilter.count(QStringLiteral("System.DateCreated:<=") + upper), 2);
+        QVERIFY(indexFilter.contains(QStringLiteral("System.DateModified:<") + upper));
+
+        panel.setQuery("name:dateprobe (kind:zip OR kind:png)");
+        QTRY_COMPARE(matchedNames(), (QStringList{"dateprobe-archive.ZIP", "dateprobe-image.png"}));
+    }
+
+    void spotlightScopeShortcutsUseNativeAppAndListLayouts() {
+        auto *preferences = ShellPreferences::instance();
+        QVERIFY(preferences->setValue("shell/search/appsListView", false));
+        QVERIFY(preferences->setValue("shell/search/filesListView", false));
+        QVERIFY(preferences->setValue("shell/search/clipboard", false));
+        QTemporaryDir root;
+        QVERIFY(root.isValid());
+        QVERIFY(preferences->setValue("shell/search/directories", root.path()));
+        QVERIFY(preferences->setValue("shell/recent", QStringList{QStringLiteral("sample-app")}));
+        ApplicationCatalog apps(nullptr, false);
+        apps.m_apps = {{QStringLiteral("sample-app"), QStringLiteral("Sample App"),
+                        QStringLiteral("sample-app.exe"), QStringLiteral("工具"),
+                        QImage(":/desktop/settings.png"), false}};
+        SearchPanel panel(&apps, {});
+        panel.open(false, QGuiApplication::primaryScreen());
+        QVERIFY(QTest::qWaitForWindowExposed(&panel));
+        QTRY_COMPARE(panel.geometry(), panel.m_compactGeometry);
+        const int anchor = panel.y();
+        const int compactHeight = panel.height();
+        QCOMPARE(compactHeight, 57);
+        QVERIFY(!panel.quickButtonRect(0).isEmpty());
+        const auto key = [&panel](Qt::Key mode) {
+            QTest::keyClick(panel.m_search, mode, Qt::ControlModifier);
+        };
+
+        key(Qt::Key_1);
+        QVERIFY(panel.launchpadMode());
+        QVERIFY(panel.gridMode());
+        QTRY_COMPARE(panel.geometry(), panel.m_launchpadGeometry);
+        QCOMPARE(panel.y(), anchor);
+        QCOMPARE(panel.m_filterChoices.size(), 8);
+        QCOMPARE(panel.m_suggestionCount, 1);
+        QCOMPARE(panel.resultCell(0).height(), 92.);
+        QCOMPARE(panel.resultCell(0).top(), 115.);
+        QCOMPARE(panel.resultCell(1).top(), 232.);
+        QCOMPARE(panel.resultCell(0).left(), 20.);
+
+        QVERIFY(preferences->setValue("shell/search/appsListView", true));
+        QVERIFY(!panel.gridMode());
+        QTRY_COMPARE(panel.geometry(), panel.m_browseGeometry);
+        QCOMPARE(panel.resultCell(0).height(), 92.);
+        QCOMPARE(panel.resultCell(1).height(), 56.);
+        QCOMPARE(panel.resultCell(1).top(), 233.);
+        QCOMPARE(panel.resultCell(1).left(), 2.);
+        panel.selectFilter(QStringLiteral("娱乐"));
+        QVERIFY(panel.m_results.isEmpty());
+        panel.selectFilter(QStringLiteral("娱乐"));
+        QCOMPARE(panel.m_results.size(), 2);
+
+        key(Qt::Key_2);
+        QCOMPARE(panel.m_category, QStringLiteral("文件"));
+        QVERIFY(!panel.launchpadMode());
+        QVERIFY(panel.gridMode());
+        QCOMPARE(panel.resultViewport().top(), 104);
+        key(Qt::Key_3);
+        QCOMPARE(panel.m_category, QStringLiteral("操作"));
+        QVERIFY(!panel.gridMode());
+        QCOMPARE(panel.resultViewport().top(), 57);
+        QCOMPARE(panel.resultHeight(), 56);
+        QCOMPARE(panel.resultCell(0).top(), 91.);
+        QCOMPARE(panel.resultCell(5).top() - panel.resultCell(4).bottom(), 36.);
+        key(Qt::Key_4);
+        QVERIFY(panel.clipboardMode());
+        QVERIFY(!panel.m_clipboardRequest);
+        QTest::keyClick(panel.m_search, Qt::Key_Escape);
+        QVERIFY(panel.compact());
+        QTRY_COMPARE(panel.geometry(), panel.m_compactGeometry);
+        panel.hide();
+    }
+
+    void spotlightWindowRetainsNativePlacementAndScopedResize() {
+        ApplicationCatalog apps(nullptr, false);
+        SearchPanel panel(&apps, {});
+        panel.setDesktopCaptureEnabled(false);
+        auto *screen = QGuiApplication::primaryScreen();
+        QVERIFY(screen);
+        panel.open(false, screen);
+        QVERIFY(QTest::qWaitForWindowExposed(&panel));
+
+        const auto drag = [&panel](QPoint start, QPoint delta) {
+            const QPoint global = panel.mapToGlobal(start);
+            QMouseEvent press(QEvent::MouseButtonPress, start, global, Qt::LeftButton,
+                              Qt::LeftButton, Qt::NoModifier);
+            QCoreApplication::sendEvent(&panel, &press);
+            QMouseEvent move(QEvent::MouseMove, start + delta, global + delta, Qt::NoButton,
+                             Qt::LeftButton, Qt::NoModifier);
+            QCoreApplication::sendEvent(&panel, &move);
+            QMouseEvent release(QEvent::MouseButtonRelease, panel.mapFromGlobal(global + delta),
+                                global + delta, Qt::LeftButton, Qt::NoButton, Qt::NoModifier);
+            QCoreApplication::sendEvent(&panel, &release);
+        };
+        const QPoint initial = panel.geometry().topLeft();
+        const QPoint delta(28, 20);
+        drag(QPoint(20, 23), delta);
+        QCOMPARE(panel.geometry().topLeft(), initial + delta);
+        panel.hide();
+        panel.open(false, screen);
+        QCOMPARE(panel.geometry().topLeft(), initial + delta);
+
+        QTest::keyClick(panel.m_search, Qt::Key_3, Qt::ControlModifier);
+        QTRY_COMPARE(panel.m_resultResize.state(), QAbstractAnimation::Stopped);
+        const auto original = panel.geometry();
+        const int change = qMin(88, panel.m_searchWorkArea.bottom() - original.bottom());
+        QVERIFY(change > 0);
+        drag(QPoint(panel.width() / 2, panel.height() - 2), QPoint(0, change));
+        QCOMPARE(panel.size(), QSize(original.width(), original.height() + change));
+        QTest::keyClick(panel.m_search, Qt::Key_2, Qt::ControlModifier);
+        QTRY_COMPARE(panel.height(), original.height() + change);
+        panel.toggleFromShortcut(screen);
+        QVERIFY(!panel.isVisible());
+        panel.toggleFromShortcut(screen);
+        QCOMPARE(panel.geometry().topLeft(), initial + delta);
+        QTest::keyClick(panel.m_search, Qt::Key_3, Qt::ControlModifier);
+        QTRY_COMPARE(panel.size(), original.size());
+
+        QTest::keyClick(panel.m_search, Qt::Key_Escape);
+        const QString query = QStringLiteral("qzxqzmxqnj");
+        panel.setQuery(query);
+        QTRY_COMPARE(panel.m_resultResize.state(), QAbstractAnimation::Stopped);
+        const int naturalHeight = panel.height();
+        drag(QPoint(panel.width() / 2, panel.height() - 2), QPoint(0, change));
+        QTRY_COMPARE(panel.height(), naturalHeight + change);
+        panel.toggleFromShortcut(screen);
+        QVERIFY(!panel.isVisible());
+        panel.toggleFromShortcut(screen);
+        QCOMPARE(panel.m_search->text(), query);
+        QTRY_COMPARE(panel.height(), naturalHeight + change);
+    }
+
+    void dockSpotlightVisualReference() {
+        const QString output = qEnvironmentVariable("MACDOWS_DOCK_SEARCH_VISUAL");
+        if (output.isEmpty())
+            QSKIP("Visual reference output was not requested");
+
+        auto *preferences = ShellPreferences::instance();
+        preferences->setValue("shell/dock/enabled", true);
+        preferences->setValue("shell/dock/autoHide", false);
+        preferences->setValue("shell/dock/position", 0);
+        preferences->setValue("shell/dock/pins", QStringList{
+            QStringLiteral("builtin:finder"), QStringLiteral("builtin:launchpad"), QStringLiteral("builtin:settings")
+        });
+        preferences->setValue("shell/search/appsListView", false);
+
+        ApplicationCatalog apps(nullptr, false);
+        apps.m_apps = {apps.application("builtin:finder"), apps.application("builtin:settings")};
+        for (const auto &[id, title] : QList<QPair<QString, QString>>{
+                 {"chrome","Chrome"}, {"terminal","终端"}, {"edge","Edge"}, {"vscode","Visual Studio Code"},
+                 {"chatgpt","ChatGPT"}, {"music","音乐"}, {"launchpad","App"}, {"downloads","下载"}}) {
+            apps.m_apps.append({id, title, id, QStringLiteral("工具"), QImage(QStringLiteral(":/desktop/") + id + ".png"), false});
+        }
+        preferences->setValue("shell/recent", QStringList{QStringLiteral("builtin:finder"), QStringLiteral("builtin:settings")});
+
+        WindowModel windows(nullptr, false);
+        DockWindow dock(&apps, &windows, [](const QString &) {});
+        dock.setDesktopCaptureEnabled(false);
+        SearchPanel panel(&apps, {});
+        panel.setDesktopCaptureEnabled(false);
+        panel.open(true, QGuiApplication::primaryScreen());
+        QVERIFY(QTest::qWaitForWindowExposed(&dock));
+        QVERIFY(QTest::qWaitForWindowExposed(&panel));
+
+        const QSize frameSize(panel.width() + 48, panel.height() + qCeil(dock.m_shelf.height()) + 88);
+        QImage reference(frameSize, QImage::Format_ARGB32_Premultiplied);
+        QLinearGradient colors(0, 0, frameSize.width(), frameSize.height());
+        colors.setColorAt(0.00, QColor(30, 69, 111));
+        colors.setColorAt(0.55, QColor(76, 137, 167));
+        colors.setColorAt(1.00, QColor(229, 162, 117));
+        {
+            QPainter scene(&reference);
+            scene.fillRect(reference.rect(), colors);
+        }
+        const QRect panelBounds(QPoint(24, 24), panel.size());
+        const QRect shelf = dock.m_shelf.adjusted(-7, -10, 7, 4).toAlignedRect().intersected(dock.rect());
+        const QRect shelfBounds(QPoint((reference.width() - shelf.width()) / 2,
+                                       reference.height() - shelf.height() - 18), shelf.size());
+        panel.setBackgroundImage(reference.copy(panelBounds));
+        QImage dockBackground(dock.size(), QImage::Format_ARGB32_Premultiplied);
+        dockBackground.fill(colors.stops().constLast().second);
+        {
+            QPainter scene(&dockBackground);
+            scene.drawImage(shelf.topLeft(), reference.copy(shelfBounds));
+        }
+        dock.setBackgroundImage(dockBackground);
+        QTRY_VERIFY(panel.frameRevision() > 0);
+        QTRY_VERIFY(dock.frameRevision() > 0);
+        QTRY_VERIFY(panel.m_searchInkWasPainted);
+        const QImage panelFrame = panel.grabFramebuffer();
+        const QImage dockFrame = dock.grabFramebuffer();
+        const qreal scale = dock.devicePixelRatioF();
+        const QRect nativeShelf(QPoint(qRound(shelf.x() * scale), qRound(shelf.y() * scale)),
+                                QSize(qRound(shelf.width() * scale), qRound(shelf.height() * scale)));
+        {
+            QPainter scene(&reference);
+            scene.setRenderHint(QPainter::SmoothPixmapTransform);
+            scene.drawImage(panelBounds, panelFrame);
+            scene.drawImage(shelfBounds, dockFrame, nativeShelf);
+        }
+        QVERIFY(reference.save(output));
+    }
+
     void desktopSearchSwitchesModesAndExpandsWithoutClosing() {
         auto* prefs = ShellPreferences::instance();
         prefs->setValue("shell/dock/enabled", false);
@@ -7094,9 +8560,9 @@ private slots:
         QVERIFY(panel->isVisible());
         QVERIFY(panel->compact());
         panel->setQuery("settings");
-        QVERIFY(panel->height() > compactHeight);
+        QTRY_VERIFY(panel->height() > compactHeight);
         panel->setQuery("");
-        QCOMPARE(panel->height(), compactHeight);
+        QTRY_COMPARE(panel->height(), compactHeight);
         controller.dispatch("search");
         QVERIFY(!panel->isVisible());
     }
@@ -7121,6 +8587,313 @@ private slots:
         QVERIFY(single.restore.isEmpty());
         QCOMPARE(single.minimize,(QVector<quintptr>{2,3}));
         QVERIFY(model.stagePlan(99).minimize.isEmpty());
+
+        model.m_stage = true;
+        model.m_active = 1;
+        model.m_windows[1].activated = 10;
+        model.m_windows[2].activated = 20;
+        const auto beforeGrouping = model.recentStageGroupsForDisplay({});
+        QCOMPARE(beforeGrouping.size(), 3);
+        QCOMPARE(beforeGrouping.first().first().id, quintptr(3));
+        QCOMPARE(beforeGrouping[1].size(), 2);
+        QCOMPARE(beforeGrouping.last().size(), 1);
+        QCOMPARE(beforeGrouping.last().first().id, quintptr(4));
+        QCOMPARE(model.stageWindowCycle(2), (QVector<quintptr>{2, 1, 5}));
+        QVERIFY(model.addToStageGroup(3));
+        QCOMPARE(model.stageGroup(1), (QSet<quintptr>{1, 3}));
+        QCOMPARE(model.stageGroup(3), model.stageGroup(1));
+        QCOMPARE(model.stagePlan(1).minimize, QVector<quintptr>{2});
+        const auto afterGrouping = model.recentStageGroupsForDisplay({});
+        QCOMPARE(afterGrouping.size(), 2);
+        QCOMPARE(afterGrouping.first().size(), 2);
+        QCOMPARE(afterGrouping.last().first().id, quintptr(4));
+        QCOMPARE(afterGrouping.first().first().id, quintptr(2));
+        QCOMPARE(afterGrouping.first().last().id, quintptr(5));
+        QVERIFY(model.removeFromStageGroup(3));
+        QCOMPARE(model.stagePlan(1).minimize, (QVector<quintptr>{2, 3}));
+    }
+
+    void desktopStagePlansKeepEachDisplayIndependent() {
+        auto *prefs = ShellPreferences::instance();
+        QVERIFY(prefs->setValue("shell/stage/allWindows", 0));
+        const auto make = [](quintptr id, const QString &app, const QString &display, bool minimized = false) {
+            DesktopWindow window;
+            window.id = id;
+            window.executable = app;
+            window.display = display;
+            window.minimized = minimized;
+            return window;
+        };
+        WindowModel model(nullptr, false);
+        model.m_windows = {make(1, "A", "one"), make(2, "B", "one"), make(3, "A", "two"),
+                           make(4, "B", "two", true), make(5, "C", "two", true)};
+        model.m_stage = true;
+        model.stageWorkspace().selections.insert("one", 1);
+        model.stageWorkspace().selections.insert("two", 3);
+        model.m_stageHidden.insert(4);
+        QCOMPARE(model.stageGroup(1), (QSet<quintptr>{1}));
+        QCOMPARE(model.stagePlan(1).minimize, (QVector<quintptr>{2}));
+        QCOMPARE(model.stagePlan(4).restore, (QVector<quintptr>{4}));
+        QCOMPARE(model.stagePlan(4).minimize, (QVector<quintptr>{3}));
+        const auto recent = model.recentStageGroupsForDisplay("two");
+        QCOMPARE(recent.size(), 2);
+        QCOMPARE(recent.first().first().id, quintptr(4));
+        QCOMPARE(recent.last().first().id, quintptr(5));
+        QCOMPARE(model.recentStageGroupsForDisplay("two", 0).size(), 3);
+        model.m_stageIncoming = 4;
+        model.toggleStageDesktop("one");
+        QCOMPARE(model.m_stageIncoming, quintptr(4));
+        model.m_stageIncoming = 0;
+        QVERIFY(model.stageDesktopVisible());
+        QCOMPARE(model.recentStageGroupsForDisplay("one").size(), 2);
+        QCOMPARE(model.recentStageGroupsForDisplay("two").size(), 2);
+        QCOMPARE(model.stageSelection("one"), quintptr(1));
+        QCOMPARE(model.stageSelection("two"), quintptr(3));
+    }
+
+    void desktopStageSeparatesMinimizedWallpaperAndFullscreen() {
+        auto *prefs = ShellPreferences::instance();
+        QVERIFY(prefs->setValue("shell/stage/recent", true));
+        QVERIFY(prefs->setValue("shell/stage/allWindows", 0));
+        QVERIFY(prefs->setValue("shell/dock/enabled", false));
+        auto *screen = QGuiApplication::primaryScreen();
+        QVERIFY(screen);
+
+        const auto display = WindowModel::stageDisplay(screen);
+        DesktopWindow front;
+        front.id = 1;
+        front.display = display;
+        front.executable = QStringLiteral("fixture.exe");
+        front.userModelId = QStringLiteral("fixture.A");
+        DesktopWindow other = front;
+        other.id = 2;
+        other.userModelId = QStringLiteral("fixture.B");
+        other.minimized = true;
+        WindowModel model(nullptr, false);
+        model.m_windows = {front, other};
+        model.m_stageHidden.insert(other.id);
+        model.m_stage = true;
+        model.stageWorkspace().selections[display] = front.id;
+        QCOMPARE(model.stageGroup(front.id), QSet<quintptr>{front.id});
+        QCOMPARE(model.stagePlan(front.id).restore.size(), 0);
+        WindowOverview overview(&model, true, [](const QString &) {});
+        overview.open(screen);
+        overview.m_stageVisibility.setCurrentTime(overview.m_stageVisibility.duration());
+        QCOMPARE(overview.m_entries.size(), 1);
+        const auto center = screen->geometry().center();
+        const auto projection = [&] {
+            const auto &entry = overview.m_entries.first();
+            auto preview = entry.front;
+            preview.sourceSize = QSize(460, 362);
+            const auto layout = overview.stagePreviewLayout(entry, preview, 0);
+            return layout.projection.mapRect(layout.frame);
+        };
+        const auto perspective = projection();
+        overview.setStageFlattened(true);
+        QCOMPARE(projection(), perspective);
+        overview.m_stageProjectionAnimation.setCurrentTime(60);
+        const auto between = projection();
+        QVERIFY(between.width() > perspective.width());
+        overview.setStageFlattened(false);
+        QCOMPARE(projection(), between);
+        overview.setStageFlattened(true);
+        overview.m_stageProjectionAnimation.setCurrentTime(overview.m_stageProjectionAnimation.duration());
+        const auto flat = projection();
+        QVERIFY(flat.width() > between.width());
+        QVERIFY(qAbs(flat.left() - perspective.left()) < .01);
+
+        model.m_windows[0].minimized = true;
+        QCOMPARE(model.stageSelection(display), quintptr(0));
+        QVERIFY(model.stageContentVisible(display));
+        overview.updateStageVisibilityAt(center);
+        QVERIFY(overview.m_stageRequested);
+        overview.synchronize();
+        QCOMPARE(overview.m_entries.size(), 2);
+        QCOMPARE(overview.m_entries.last().window.id, front.id);
+        QVERIFY(overview.m_entries.last().tile.top() > overview.m_entries.first().tile.bottom());
+
+        model.m_windows[0].minimized = false;
+        model.m_windows[0].fullscreen = true;
+        QVERIFY(model.stageFullscreen(display));
+        overview.updateStageVisibilityAt(center);
+        QVERIFY(!overview.isVisible());
+        model.m_windows[0].fullscreen = false;
+        model.stageWorkspace().desktopDisplays.insert(display);
+        overview.updateStageVisibilityAt(center);
+        QVERIFY(!overview.m_stageRequested);
+        model.stageWorkspace().desktopDisplays.clear();
+        overview.updateStageVisibilityAt(center);
+        QVERIFY(overview.m_stageRequested);
+        QVERIFY(!overview.m_stageFlattened);
+    }
+
+    void desktopStageRestoresIndependentVirtualDesktops() {
+#ifdef Q_OS_WIN
+        WindowModel model(nullptr, false);
+        model.m_stage = true;
+        QVERIFY(ShellPreferences::instance()->setValue("shell/stage/allWindows", 1));
+        const auto display = WindowModel::stageDisplay(QGuiApplication::primaryScreen());
+        QWindow one, two, pinned;
+        const auto make = [&display](QWindow &source, bool active) {
+            DesktopWindow window;
+            window.id = source.winId();
+            window.process = quint32(QCoreApplication::applicationPid());
+            window.executable = QCoreApplication::applicationFilePath();
+            window.display = display;
+            window.active = active;
+            return window;
+        };
+        auto first = make(one, true);
+        const QRect firstBounds(100, 80, 420, 360);
+        const QRect firstFrame = firstBounds.adjusted(6, 0, -6, -6);
+        first.bounds = firstBounds;
+        first.visibleFrame = firstFrame;
+        auto second = make(two, true);
+        auto shared = make(pinned, false);
+        const auto firstSpace = QUuid::createUuid();
+        const auto secondSpace = QUuid::createUuid();
+        const QSet<QUuid> workspaces{firstSpace, secondSpace};
+        QSignalSpy switches(&model, &WindowModel::stageWorkspaceChanged);
+
+        model.acceptSnapshot({first, shared}, false, firstSpace, workspaces);
+        model.stageWorkspace().groups = {QSet<quintptr>{first.id, shared.id}};
+        model.stageWorkspace().desktopDisplays.insert(display);
+        model.stageWorkspace().recency.insert(shared.id, 10);
+        QCOMPARE(model.stageSelection(display), first.id);
+
+        model.acceptSnapshot({second, shared}, false, secondSpace, workspaces);
+        QVERIFY(!model.stageDesktopVisible(display));
+        QCOMPARE(model.stageSelection(display), second.id);
+        QCOMPARE(model.stageGroup(shared.id), QSet<quintptr>{shared.id});
+        model.stageWorkspace().groups = {QSet<quintptr>{second.id, shared.id}};
+        model.stageWorkspace().recency.insert(shared.id, 20);
+
+        first.active = false;
+        first.minimized = true;
+        first.bounds = {};
+        first.visibleFrame = {};
+        model.m_stageHidden.insert(first.id);
+        shared.active = true;
+        model.acceptSnapshot({first, shared}, false, firstSpace, workspaces);
+        QVERIFY(model.stageDesktopVisible(display));
+        QCOMPARE(model.windowById(first.id)->lastVisibleBounds, firstBounds);
+        QCOMPARE(model.windowById(first.id)->visibleFrame, firstFrame);
+        QCOMPARE(model.stageSelection(display), first.id);
+        QCOMPARE(model.stageGroup(shared.id), (QSet<quintptr>{first.id, shared.id}));
+        QCOMPARE(model.stageWorkspace().recency.value(shared.id), 10);
+
+        shared.active = false;
+        model.acceptSnapshot({second, shared}, false, secondSpace, workspaces);
+        QVERIFY(!model.stageDesktopVisible(display));
+        QCOMPARE(model.stageSelection(display), second.id);
+        QCOMPARE(model.stageGroup(shared.id), (QSet<quintptr>{second.id, shared.id}));
+        QCOMPARE(model.stageWorkspace().recency.value(shared.id), 20);
+        QCOMPARE(switches.count(), 4);
+
+        model.acceptSnapshot({second, shared}, false, secondSpace, {secondSpace});
+        QVERIFY(!model.m_stageWorkspaces.contains(firstSpace));
+#endif
+    }
+
+    void desktopStageTracksNativeVirtualDesktopChanges() {
+#ifdef Q_OS_WIN
+        if (!qEnvironmentVariableIsSet("MACDOWSOS_TEST_VIRTUAL_DESKTOPS"))
+            QSKIP("Set MACDOWSOS_TEST_VIRTUAL_DESKTOPS to create and remove a temporary virtual desktop.");
+
+        constexpr auto workspaceRegistry = LR"(Software\Microsoft\Windows\CurrentVersion\Explorer\VirtualDesktops)";
+        const auto readCurrent = [workspaceRegistry] {
+            GUID desktop{};
+            DWORD size = sizeof(desktop);
+            if (RegGetValueW(HKEY_CURRENT_USER, workspaceRegistry, L"CurrentVirtualDesktop",
+                    RRF_RT_REG_BINARY, nullptr, &desktop, &size) == ERROR_SUCCESS
+                && size == sizeof(desktop))
+                return QUuid(desktop);
+            return QUuid();
+        };
+        const auto readDesktops = [workspaceRegistry] {
+            DWORD size = 0;
+            QSet<QUuid> ids;
+            if (RegGetValueW(HKEY_CURRENT_USER, workspaceRegistry, L"VirtualDesktopIDs", RRF_RT_REG_BINARY,
+                             nullptr, nullptr, &size) != ERROR_SUCCESS || size % sizeof(GUID) != 0)
+                return ids;
+            std::vector<GUID> desktopIds(size / sizeof(GUID));
+            if (RegGetValueW(HKEY_CURRENT_USER, workspaceRegistry, L"VirtualDesktopIDs", RRF_RT_REG_BINARY,
+                             nullptr, desktopIds.data(), &size) == ERROR_SUCCESS)
+                for (size_t i = 0; i < size / sizeof(GUID); ++i)
+                    ids.insert(QUuid(desktopIds[i]));
+            return ids;
+        };
+        const auto pressShortcut = [](WORD key) {
+            std::array<INPUT, 6> input{};
+            const WORD codes[] = {VK_LWIN, VK_LCONTROL, key, key, VK_LCONTROL, VK_LWIN};
+            for (size_t i = 0; i < input.size(); ++i) {
+                input[i].type = INPUT_KEYBOARD;
+                input[i].ki.wVk = codes[i];
+                input[i].ki.dwFlags = (i >= 3 ? KEYEVENTF_KEYUP : 0)
+                    | (codes[i] == VK_LWIN ? KEYEVENTF_EXTENDEDKEY : 0);
+            }
+            return SendInput(UINT(input.size()), input.data(), sizeof(INPUT));
+        };
+        const QUuid original = readCurrent();
+        const auto originals = readDesktops();
+        QVERIFY(!original.isNull() && originals.contains(original));
+        QWindow first;
+        first.setTitle(QStringLiteral("Stage virtual desktop fixture"));
+        first.setProperty("desktopApplicationWindow", true);
+        first.resize(320, 180);
+        first.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&first));
+        first.requestActivate();
+        QVERIFY(QTest::qWaitForWindowActive(&first));
+
+        WindowModel model(nullptr, true);
+        QTRY_COMPARE(model.m_stageWorkspaceId, original);
+        QTRY_VERIFY(model.windowById(first.winId()));
+        const auto id = quintptr(first.winId());
+        model.stageWorkspace().groups.append(QSet<quintptr>{id});
+
+        const auto newDesktop = [&] {
+            const auto current = readCurrent();
+            const auto created = readDesktops() - originals;
+            return created.size() == 1 && created.contains(current) ? current : QUuid();
+        };
+        QUuid temporary;
+        const auto restore = qScopeGuard([&] {
+            if (!temporary.isNull() && newDesktop() == temporary) {
+                pressShortcut(VK_F4);
+                QElapsedTimer wait;
+                wait.start();
+                while (readCurrent() == temporary && wait.elapsed() < 1500)
+                    QTest::qWait(25);
+            }
+        });
+        const auto created = QtConcurrent::run(pressShortcut, 'D');
+        QTRY_VERIFY(created.isFinished());
+        QCOMPARE(created.result(), UINT(6));
+        QTRY_VERIFY_WITH_TIMEOUT(!(temporary = newDesktop()).isNull(), 2500);
+        QTRY_COMPARE_WITH_TIMEOUT(model.m_stageWorkspaceId, temporary, 4000);
+        QVERIFY(!model.windowById(id));
+        QVERIFY(model.stageWorkspace().groups.isEmpty());
+        QVERIFY(model.m_stageWorkspaces.value(original).groups.contains(QSet<quintptr>{id}));
+
+        QWindow second;
+        second.resize(320, 180);
+        second.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&second));
+        second.requestActivate();
+        QVERIFY(QTest::qWaitForWindowActive(&second));
+        QCOMPARE(newDesktop(), temporary);
+        const auto removed = QtConcurrent::run(pressShortcut, VK_F4);
+        QTRY_VERIFY(removed.isFinished());
+        QCOMPARE(removed.result(), UINT(6));
+        QTRY_VERIFY_WITH_TIMEOUT(readCurrent() != temporary, 2500);
+        QTRY_VERIFY(!model.m_stageWorkspaces.contains(temporary));
+        if (readCurrent() != original)
+            QSKIP("Windows selected a different existing desktop after closing the test desktop.");
+        QTRY_COMPARE_WITH_TIMEOUT(model.m_stageWorkspaceId, original, 4000);
+        QTRY_VERIFY(model.windowById(id));
+        QVERIFY(model.stageWorkspace().groups.contains(QSet<quintptr>{id}));
+#endif
     }
 
     void desktopOverviewReusesThumbnailsAndReleasesOnHide() {
@@ -7148,6 +8921,440 @@ private slots:
         QCOMPARE(overview.m_entries.first().thumbnail,quintptr(0));
     }
 
+
+    void desktopStageStripOnlyReceivesInputOnWindowTiles() {
+        auto *prefs = ShellPreferences::instance();
+        QVERIFY(prefs->setValue("shell/stage/recent", true));
+        ColorWindow source;
+        source.resize(360, 230);
+        source.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&source));
+
+        DesktopWindow entry;
+        entry.id = source.winId();
+        entry.title = QStringLiteral("Stage preview");
+        entry.display = WindowModel::stageDisplay(source.screen());
+        entry.executable = QCoreApplication::applicationFilePath();
+        WindowModel model(nullptr, false);
+        model.m_windows = {entry};
+        WindowOverview overview(&model, true, [](const QString &) {});
+        overview.setStageScreen(source.screen());
+        QVERIFY(QTest::qWaitForWindowExposed(&overview));
+        QCOMPARE(overview.m_entries.size(), 1);
+        const QPoint tile = overview.m_entries.first().tile.center().toPoint();
+        const QPoint gap(tile.x(), 1);
+        QTRY_VERIFY(overview.windowHandle()->mask().contains(tile));
+        QVERIFY(!overview.windowHandle()->mask().contains(gap));
+        QVERIFY(!overview.containsPopupPress(overview.mapToGlobal(gap)));
+        overview.setStageScreen(nullptr);
+        QTRY_VERIFY(!overview.isVisible());
+    }
+
+    void desktopStageMouseRevealEndsWhenPointerLeavesTheStrip() {
+        const QRect primary(0, 0, 1000, 800);
+        const QList<QRect> neighbors{QRect(-800, 200, 800, 600), QRect(1000, 200, 800, 600)};
+        for (const bool right : {false, true}) {
+            const int edgeX = right ? primary.right() : primary.left();
+            const int inward = right ? -1 : 1;
+            const auto contains = [&](int distance, int y) {
+                return WindowOverview::stageMouseAtEdge(primary, neighbors, QPoint(edgeX + inward * distance, y), right);
+            };
+            QVERIFY(contains(0, 100));
+            QVERIFY(!contains(1, 100));
+            QVERIFY(!contains(0, 800));
+            QVERIFY(!contains(-3, 300));
+            QVERIFY(contains(-2, 300));
+            QVERIFY(contains(4, 300));
+            QVERIFY(!contains(5, 300));
+        }
+
+        auto *prefs = ShellPreferences::instance();
+        QVERIFY(prefs->setValue("shell/stage/recent", false));
+        QVERIFY(prefs->setValue("shell/dock/position", 0));
+        auto *screen = QGuiApplication::primaryScreen();
+        QVERIFY(screen);
+        WindowModel model(nullptr, false);
+        WindowOverview overview(&model, true, [](const QString &) {});
+        const QRect display = screen->geometry();
+        const QPoint edge(display.left(), display.center().y());
+        overview.m_stageScreen = screen;
+        overview.updateStageVisibilityAt(edge);
+        QVERIFY(!overview.m_stageRequested);
+        QTRY_VERIFY(overview.m_stageEdgeEnter.elapsed() >= 150);
+        overview.updateStageVisibilityAt(edge);
+        QVERIFY(overview.m_stageRequested);
+        QVERIFY(overview.m_stageRevealedAtEdge);
+        overview.m_stageVisibility.setCurrentTime(overview.m_stageVisibility.duration());
+
+        const QRect strip = overview.stageBounds(screen);
+        overview.updateStageVisibilityAt(strip.center());
+        QVERIFY(overview.m_stageRequested);
+        const QPoint outside(strip.right() + 1, strip.center().y());
+        overview.updateStageVisibilityAt(outside);
+        QVERIFY(!overview.m_stageRequested);
+        QVERIFY(!overview.m_stageRevealedAtEdge);
+        QVERIFY(overview.isVisible());
+
+        overview.updateStageVisibilityAt(edge);
+        QVERIFY(!overview.m_stageRequested);
+        overview.m_stageVisibility.setCurrentTime(overview.m_stageVisibility.duration());
+        QVERIFY(!overview.isVisible());
+        QVERIFY(overview.m_stageEdgeEnter.isValid());
+        QTRY_VERIFY(overview.m_stageEdgeEnter.elapsed() >= 150);
+        overview.updateStageVisibilityAt(edge);
+        QVERIFY(overview.m_stageRequested);
+    }
+
+    void desktopStageStripUsesNativeInsetsAndReversesFromItsPosition() {
+        auto *prefs = ShellPreferences::instance();
+        QVERIFY(prefs->setValue("shell/stage/allWindows", 1));
+        auto *screen = QGuiApplication::primaryScreen();
+        QVERIFY(screen);
+        WindowModel model(nullptr, false);
+        DesktopWindow a;
+        a.id = 1;
+        a.title = QStringLiteral("Preview 1");
+        a.executable = QStringLiteral("A.exe");
+        a.display = WindowModel::stageDisplay(screen);
+        DesktopWindow b = a;
+        b.id = 2;
+        b.executable = QStringLiteral("B.exe");
+        model.m_windows = {a, b};
+        WindowOverview overview(&model, true, [](const QString &) {});
+        overview.open(screen);
+        QCOMPARE(overview.m_entries.size(), 2);
+        const QRectF first = overview.m_entries[0].tile;
+        QCOMPARE(first.left(), 16.);
+        QCOMPARE(overview.m_entries[1].tile.top() - first.bottom(), 30.);
+        QCOMPARE(first.height(), WindowOverview::stageRowLayout(overview.height()).height);
+        QCOMPARE(overview.stageOffset(), -first.right());
+        overview.m_stageRight = true;
+        QCOMPARE(overview.stageOffset(), overview.width() - first.left());
+        overview.m_stageRight = false;
+        QCOMPARE(overview.m_stageVisibility.state(), QAbstractAnimation::Running);
+        QCOMPARE(overview.m_stageVisibility.duration(), 600);
+        overview.m_stageVisibility.setCurrentTime(60);
+        const auto progress = overview.m_stageProgress;
+        const auto slideVelocity = overview.m_stageVelocity;
+        const auto position = overview.m_hits[0].rect.left();
+        QVERIFY(qAbs(progress - .26132825) < .000001);
+        QVERIFY(position < first.left());
+        QCOMPARE(overview.m_hits[0].rect.left(), first.left() + overview.stageOffset());
+        overview.animateStageVisibility(false);
+        QCOMPARE(overview.m_stageVisibilityStart.position, progress);
+        QCOMPARE(overview.m_stageVisibilityStart.velocity, slideVelocity);
+        QCOMPARE(overview.m_hits[0].rect.left(), position);
+        overview.m_stageVisibility.setCurrentTime(10);
+        QVERIFY(overview.m_hits[0].rect.left() > position);
+        overview.m_stageVisibility.setCurrentTime(overview.m_stageVisibility.duration());
+        QVERIFY(!overview.isVisible());
+
+        overview.open(screen);
+        overview.m_stageVisibility.setCurrentTime(overview.m_stageVisibility.duration());
+        overview.animateStageVisibility(false);
+        overview.m_stageVisibility.setCurrentTime(120);
+        QVERIFY(qAbs(overview.m_stageProgress - (1. - .5896908)) < .000001);
+        overview.m_stageVisibility.setCurrentTime(overview.m_stageVisibility.duration());
+        QVERIFY(!overview.isVisible());
+
+        overview.open(screen);
+        overview.m_stageVisibility.setCurrentTime(overview.m_stageVisibility.duration());
+        overview.setHoveredHit(0);
+        overview.retargetStageFeedback();
+        QCOMPARE(overview.m_stageFeedback.state(), QAbstractAnimation::Running);
+        QCOMPARE(overview.m_stageFeedback.duration(), 600);
+        overview.m_stageFeedback.setCurrentTime(60);
+        const qreal inFlight = overview.m_entries[0].scale;
+        const qreal velocity = overview.m_entries[0].scaleVelocity;
+        // At 60 ms the critically damped 380 ms spring has covered about 26% of the distance.
+        QVERIFY(qAbs((inFlight - 1.) * first.width() / 16. - .261) < .002);
+        QVERIFY(velocity > 0.);
+        QTest::mousePress(&overview, Qt::LeftButton, {}, first.center().toPoint());
+        QCOMPARE(overview.m_entries[0].scaleFrom, inFlight);
+        QCOMPARE(overview.m_entries[0].scaleFromVelocity, velocity);
+        overview.m_stageFeedback.setCurrentTime(10);
+        QVERIFY(overview.m_entries[0].scale > inFlight);
+        overview.m_stageFeedback.setCurrentTime(overview.m_stageFeedback.duration());
+        const qreal pressedScale = (first.width() - 16.) / first.width();
+        QCOMPARE(overview.m_entries[0].scale, pressedScale);
+        QCOMPARE(overview.m_hits[0].rect, first);
+        QTest::mouseRelease(&overview, Qt::LeftButton, {}, first.center().toPoint());
+        QCOMPARE(overview.m_entries[0].scaleFrom, pressedScale);
+        overview.m_stageFeedback.setCurrentTime(overview.m_stageFeedback.duration());
+        QCOMPARE(overview.stageTileTransform(overview.m_entries[0]).mapRect(first).width(),
+                 first.width() + 16.);
+        QVERIFY(overview.m_hits[0].rect.right() > first.right());
+    }
+
+    void desktopStageRestoreStartsWithTheVisiblePerspectiveSlices() {
+        using DesktopWindowMotion::StagePreviewSlice;
+        using DesktopWindowMotion::stageRestoreSlice;
+        const StagePreviewSlice left{QRectF(0, 4, 200, 112), QRectF(10, 18, 30, 22)};
+        const StagePreviewSlice right{QRectF(200, 0, 200, 120), QRectF(40, 12, 32, 34)};
+        const QSize size(400, 120);
+        const QRect target(234, 60, 400, 120);
+        QCOMPARE(stageRestoreSlice(left, size, target, 0, 2, 0).destination, left.destination);
+        QCOMPARE(stageRestoreSlice(right, size, target, 1, 2, 0).source, right.source);
+        const auto leftMid = stageRestoreSlice(left, size, target, 0, 2, .5);
+        const auto rightMid = stageRestoreSlice(right, size, target, 1, 2, .5);
+        QCOMPARE(leftMid.destination.right(), rightMid.destination.left());
+        QCOMPARE(leftMid.source.top(), 2.);
+        QCOMPARE(stageRestoreSlice(left, size, target, 0, 2, 1).destination.united(
+                     stageRestoreSlice(right, size, target, 1, 2, 1).destination), QRectF(target));
+    }
+
+    void desktopStageRestoreUsesNativeSpringAndHonorsNewerActivation() {
+        QCOMPARE(DesktopWindowMotion::stageRestoreProgress(0), 0.);
+        QCOMPARE(DesktopWindowMotion::stageRestoreProgress(1), 1.);
+        const qreal phase = 2 * std::acos(-1.) * .3 / .38;
+        QCOMPARE(DesktopWindowMotion::stageRestoreProgress(.5), 1 - (1 + phase) * std::exp(-phase));
+#ifdef Q_OS_WIN
+        auto *prefs = ShellPreferences::instance();
+        QVERIFY(prefs->setValue("shell/stage/allWindows", 1));
+        DesktopNativeFixture fixture;
+        QVERIFY(fixture.start());
+        const auto active = fixture.windows[0];
+        const auto incoming = fixture.windows[1];
+        const HWND handle = reinterpret_cast<HWND>(incoming);
+        MONITORINFO monitor{};
+        monitor.cbSize = sizeof(monitor);
+        QVERIFY(GetMonitorInfoW(MonitorFromWindow(handle, MONITOR_DEFAULTTONEAREST), &monitor));
+        for (const auto id : {active, incoming}) {
+            const auto hwnd = reinterpret_cast<HWND>(id);
+            RECT bounds{};
+            QVERIFY(GetWindowRect(hwnd, &bounds));
+            const int left = monitor.rcWork.left +
+                ((monitor.rcWork.right - monitor.rcWork.left) - (bounds.right - bounds.left)) / 2;
+            QVERIFY(SetWindowPos(hwnd, nullptr, left + (id == incoming ? 48 : 0), bounds.top, 0, 0,
+                                 SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE));
+        }
+        WindowModel model(nullptr, false);
+        QObject::disconnect(&model.m_scan, nullptr, &model, nullptr);
+        for (auto window : WindowModel::enumerate())
+            if (window.process == fixture.process.processId()) {
+                window.lastVisibleBounds = window.bounds;
+                model.m_windows.append(window);
+            }
+        model.m_active = active;
+        model.setStageEnabled(true);
+        QTRY_VERIFY(IsIconic(handle));
+        const QList<DesktopWindowMotion::StagePreviewSlice> preview{
+            {QRectF(0, 0, 100, 70), QRectF(20, 140, 100, 70)}
+        };
+        WindowOverview overview(&model, true, [](const QString &) {});
+        auto *screen = QGuiApplication::primaryScreen();
+        QVERIFY(screen);
+        overview.setStageScreen(screen);
+        overview.open(screen);
+        overview.m_stageVisibility.setCurrentTime(overview.m_stageVisibility.duration());
+        QCOMPARE(overview.m_entries.size(), 2);
+        QCOMPARE(overview.m_entries.first().window.id, incoming);
+        QCOMPARE(overview.m_entries.last().window.id, fixture.windows[2]);
+        QVERIFY(model.stageWindowMinimized(overview.m_entries.last().window));
+        QVERIFY(!overview.m_entries.first().front.slices.front().destination.isEmpty());
+        overview.activateEntry(incoming);
+        QCOMPARE(overview.m_stageRestoreSource, incoming);
+        QVERIFY(DesktopWindowMotion::stageRestorePreviewVisible(incoming));
+        QCOMPARE(overview.m_entries.first().window.id, active);
+        QVERIFY(overview.m_entries.first().front.slices.front().destination.isEmpty());
+        QVERIFY(IsIconic(handle));
+        QVERIFY(model.activate(active));
+        overview.updateStageVisibility();
+        QCOMPARE(overview.m_stageRestoreSource, quintptr(0));
+        QVERIFY(!DesktopWindowMotion::stageRestorePreviewVisible(incoming));
+        QVERIFY(!overview.m_entries.first().front.slices.front().destination.isEmpty());
+        QTest::qWait(650);
+        QVERIFY(IsIconic(handle));
+
+        const auto exitTargets = overview.stageExitTargets(incoming);
+        QVERIFY(exitTargets.contains(active));
+        const auto &outgoing = exitTargets.value(active);
+        QCOMPARE(outgoing.size(), WindowOverview::stagePreviewSliceCount);
+        QVERIFY(!outgoing.first().destination.isEmpty());
+        QVERIFY(outgoing[2].destination.height() != outgoing[9].destination.height());
+        QVERIFY(!exitTargets.contains(incoming));
+        WINDOWPLACEMENT placementBefore{sizeof(placementBefore)};
+        QVERIFY(GetWindowPlacement(handle, &placementBefore));
+        const auto target = model.stageCycleBounds(incoming, active);
+        QCOMPARE(target.topLeft(), model.windowById(active)->lastVisibleBounds.topLeft());
+        QVERIFY(target.topLeft() != model.windowById(incoming)->lastVisibleBounds.topLeft());
+        QVERIFY(model.activateFromStage(incoming, preview, exitTargets, target));
+        QVERIFY(IsIconic(handle));
+        WINDOWPLACEMENT duringRestore{sizeof(duringRestore)};
+        QVERIFY(GetWindowPlacement(handle, &duringRestore));
+        QVERIFY(EqualRect(&placementBefore.rcNormalPosition, &duringRestore.rcNormalPosition));
+        QVERIFY(DesktopWindowMotion::stageExitPreviewSources().contains(active));
+        model.toggleStageDesktop("second-display");
+        QVERIFY(DesktopWindowMotion::stageRestorePreviewVisible(incoming));
+        overview.open(screen);
+        overview.m_stageVisibility.setCurrentTime(overview.m_stageVisibility.duration());
+        QCOMPARE(overview.m_entries.first().window.id, active);
+        QVERIFY(overview.m_entries.first().front.slices.front().destination.isEmpty());
+        QTRY_VERIFY(!overview.m_entries.first().front.slices.front().destination.isEmpty());
+        QVERIFY(!DesktopWindowMotion::stageExitPreviewSources().contains(active));
+        QTRY_VERIFY_WITH_TIMEOUT(!IsIconic(handle), 1500);
+        QCOMPARE(model.stageSelection(WindowModel::stageDisplay(screen)), incoming);
+        QTRY_VERIFY(!DesktopWindowMotion::stageRestorePreviewVisible(incoming));
+        RECT restored{};
+        QVERIFY(GetWindowRect(handle, &restored));
+        QCOMPARE(QPoint(restored.left, restored.top), target.topLeft());
+        QTRY_VERIFY(IsIconic(reinterpret_cast<HWND>(active)));
+
+        const auto display = WindowModel::stageDisplay(screen);
+        QVERIFY(overview.stageExitTargets(0).contains(incoming));
+        overview.toggleStageDesktop();
+        QVERIFY(model.stageDesktopVisible(display));
+        QVERIFY(DesktopWindowMotion::stageExitPreviewSources().contains(incoming));
+        QTRY_VERIFY(IsIconic(handle));
+        QTRY_VERIFY(!DesktopWindowMotion::stageExitPreviewSources().contains(incoming));
+        overview.toggleStageDesktop();
+        QTRY_VERIFY(!model.stageDesktopVisible(display));
+        QTRY_VERIFY(!IsIconic(handle));
+        model.setStageEnabled(false);
+#endif
+    }
+
+    void desktopStageRightStripMirrorsSlideAndPileGeometry() {
+        auto *prefs = ShellPreferences::instance();
+        QVERIFY(prefs->setValue("shell/dock/enabled", true));
+        QVERIFY(prefs->setValue("shell/dock/position", 1));
+        WindowModel model(nullptr, false);
+        DesktopWindow front;
+        front.id = 1;
+        front.executable = QStringLiteral("A.exe");
+        front.display = WindowModel::stageDisplay(QGuiApplication::primaryScreen());
+        DesktopWindow back = front;
+        back.id = 2;
+        QVERIFY(prefs->setValue("shell/stage/allWindows", 0));
+        model.m_windows = {front, back};
+        WindowOverview overview(&model, true, [](const QString &) {});
+        overview.open(QGuiApplication::primaryScreen());
+        QCOMPARE(overview.m_entries.size(), 1);
+        QVERIFY(overview.stageOffset() > 0.);
+        overview.m_stageVisibility.setCurrentTime(overview.m_stageVisibility.duration());
+        auto &entry = overview.m_entries.first();
+        QCOMPARE(entry.behind.size(), 1);
+        const auto frontFrame = overview.stagePileFrame(entry, 0);
+        const auto backFrame = overview.stagePileFrame(entry, 1);
+        QCOMPARE(frontFrame.right() - backFrame.right(), 16.);
+        entry.front.sourceSize = QSize(1600, 900);
+        const auto preview = overview.stagePreviewLayout(entry, entry.front, 0);
+        const QPointF left(preview.frame.left(), preview.frame.top());
+        const QPointF right(preview.frame.right(), preview.frame.top());
+        QVERIFY(preview.projection.map(left).y() < preview.projection.map(right).y());
+    }
+
+    void desktopStageLayoutMatchesNativeRowAndPreviewLimits() {
+        const auto shortDisplay = WindowOverview::stageRowLayout(650);
+        QCOMPARE(shortDisplay.capacity, 4);
+        QCOMPARE(shortDisplay.height, 125.);
+        QCOMPARE(shortDisplay.gap, 30.);
+        const auto mediumDisplay = WindowOverview::stageRowLayout(990);
+        QCOMPARE(mediumDisplay.capacity, 5);
+        QCOMPARE(mediumDisplay.height, 160.);
+        const auto tallDisplay = WindowOverview::stageRowLayout(1300);
+        QCOMPARE(tallDisplay.capacity, 6);
+        QCOMPARE(tallDisplay.height, 160.);
+        const auto cramped = WindowOverview::stageRowLayout(96);
+        QCOMPARE(cramped.height, 20.);
+        QVERIFY(cramped.gap < 30.);
+
+        const QRectF frame(0, 0, 110, 160);
+        const auto smallPreview = WindowOverview::stagePreviewLayout(frame, QSize(180, 480), 150, 1000, 0, -1750.);
+        QCOMPARE(smallPreview.frame.height(), 96.);
+        QCOMPARE(smallPreview.frame.width(), 36.);
+        QVERIFY(smallPreview.projection.mapRect(smallPreview.frame).height() < 102.);
+        const auto large = WindowOverview::stagePreviewLayout(frame, QSize(200, 900), 150, 1000, 0, -1750.);
+        QCOMPARE(large.frame.height(), 135.);
+        const auto wide = WindowOverview::stagePreviewLayout(frame, QSize(800, 400), 150, 1000, 0, -1750.);
+        QCOMPARE(wide.frame.width(), frame.width());
+        QCOMPARE(wide.frame.height(), 55.);
+        const auto behind = WindowOverview::stagePreviewLayout(frame, QSize(180, 480), 150, 1000, 1, -1750.);
+        QVERIFY(qFuzzyCompare(behind.frame.height(), 96. * .9));
+    }
+
+    void desktopStagePerspectiveUsesNativeDisplayAreaInterpolation() {
+        QCOMPARE(WindowOverview::stagePerspectiveDistance(QSize(1024, 768)), -1475.);
+        QCOMPARE(WindowOverview::stagePerspectiveDistance(QSize(1592, 982)), -1550.);
+        QCOMPARE(WindowOverview::stagePerspectiveDistance(QSize(1728, 1117)), -1750.);
+        QCOMPARE(WindowOverview::stagePerspectiveDistance(QSize(3840, 2160)), -3000.);
+        const qreal weight = (1920. * 1080 - 1728. * 1117) / (2560. * 1440 - 1728. * 1117);
+        QCOMPARE(WindowOverview::stagePerspectiveDistance(QSize(1920, 1080)),
+                 -1750. + weight * (-3000. + 1750.));
+        QCOMPARE(WindowOverview::stagePerspectiveDistance(QSize(1080, 1920)),
+                 WindowOverview::stagePerspectiveDistance(QSize(1920, 1080)));
+    }
+
+    void desktopStagePileProjectsLiveThumbnailsAndReusesThemDuringLayout() {
+#ifdef Q_OS_WIN
+        auto *prefs = ShellPreferences::instance();
+        QVERIFY(prefs->setValue("shell/stage/allWindows", 0));
+
+        ColorWindow first, second;
+        for (auto *window : {&first, &second}) {
+            window->resize(400, 280);
+            window->show();
+            QVERIFY(QTest::qWaitForWindowExposed(window));
+        }
+        DesktopWindow front;
+        front.id = first.winId();
+        front.executable = QCoreApplication::applicationFilePath();
+        front.display = WindowModel::stageDisplay(first.screen());
+        DesktopWindow back = front;
+        back.id = second.winId();
+        WindowModel model(nullptr, false);
+        model.m_windows = {front, back};
+        WindowOverview overview(&model, true, [](const QString &) {});
+        overview.open(first.screen());
+        QVERIFY(QTest::qWaitForWindowExposed(&overview));
+        overview.m_stageVisibility.setCurrentTime(overview.m_stageVisibility.duration());
+        QCOMPARE(overview.m_entries.size(), 1);
+        auto &entry = overview.m_entries.first();
+        QCOMPARE(entry.behind.size(), 1);
+        const auto frontFrame = overview.stagePileFrame(entry, 0);
+        const auto backFrame = overview.stagePileFrame(entry, 1);
+        QCOMPARE(backFrame.left() - frontFrame.left(), 16.);
+        QVERIFY(qFuzzyCompare(backFrame.height(), frontFrame.height() * .9));
+
+        const auto &slices = entry.front.slices;
+        const auto &backSlices = entry.behind.front().slices;
+        for (size_t i = 0; i < slices.size(); ++i) {
+            QVERIFY(slices[i].thumbnail);
+            QVERIFY(backSlices[i].thumbnail);
+            QVERIFY(!slices[i].destination.isEmpty());
+            if (i) {
+                QCOMPARE(slices[i - 1].destination.right() + 1, slices[i].destination.left());
+                QCOMPARE(slices[i - 1].source.right() + 1, slices[i].source.left());
+            }
+        }
+        QVERIFY(slices[2].destination.height() < slices[9].destination.height());
+        QVERIFY(slices[0].destination.top() > slices[1].destination.top());
+        QVERIFY(slices.back().destination.top() > slices[slices.size() - 2].destination.top());
+        auto *badge = overview.findChild<QWidget *>(QStringLiteral("desktopStageBadges"));
+        QVERIFY(badge);
+        QTRY_VERIFY(badge->isVisible());
+        const auto badgeWindow = reinterpret_cast<HWND>(badge->winId());
+        const auto stripWindow = reinterpret_cast<HWND>(overview.winId());
+        QCOMPARE(GetWindow(badgeWindow, GW_OWNER), stripWindow);
+        QVERIFY(GetWindowLongPtrW(stripWindow, GWL_EXSTYLE) & WS_EX_TOPMOST);
+        QVERIFY(GetWindowLongPtrW(badgeWindow, GWL_EXSTYLE) & WS_EX_TRANSPARENT);
+        const auto above = [badgeWindow, stripWindow] {
+            for (HWND window = GetWindow(stripWindow, GW_HWNDPREV); window;
+                 window = GetWindow(window, GW_HWNDPREV))
+                if (window == badgeWindow)
+                    return true;
+            return false;
+        };
+        QVERIFY(above());
+        const quintptr handle = slices.front().thumbnail;
+        overview.synchronize();
+        QCOMPARE(overview.m_entries.first().front.slices.front().thumbnail, handle);
+        overview.hide();
+        QVERIFY(!badge->isVisible());
+        for (const auto &slice : overview.m_entries.first().front.slices)
+            QCOMPARE(slice.thumbnail, quintptr(0));
+#endif
+    }
 
     void desktopThemeRejectsOverlappingInvalidGroupsAndPreservesIndependentOverrides() {
         QTemporaryDir directory;
@@ -7184,6 +9391,39 @@ private slots:
             QCOMPARE(effective.value(key), defaults.value(key));
         QCOMPARE(effective.value("motion.windowOpenMs").toInt(), 217);
         QCOMPARE(effective.value("widget.dictionary.titleInk").toString(), QString("#ff34aabb"));
+    }
+
+    void desktopGenieRasterHasSubpixelCoverageWithoutStripSeams() {
+#ifdef Q_OS_WIN
+        QImage source(480, 380, QImage::Format_ARGB32_Premultiplied);
+        source.fill(QColor(70, 110, 150));
+        const auto mesh = DesktopWindowMotion::genieMesh(
+            QRectF(0, 0, 480, 380), QRectF(510, 540, 48, 42), .55);
+        QVERIFY(mesh.size() > 2);
+        for (qreal scale : {1., 1.25, 2.}) {
+            const auto raster = DesktopWindowMotion::rasterizeGenieForTest(source, mesh, scale);
+            QVERIFY(!raster.isNull());
+            int partialRows = 0;
+            for (int y = 1; y < raster.height() - 2; ++y) {
+                const auto *row = reinterpret_cast<const QRgb *>(raster.constScanLine(y));
+                bool covered = false, pastEdge = false, opaque = false, fractional = false;
+                for (int x = 0; x < raster.width(); ++x) {
+                    const auto alpha = qAlpha(row[x]);
+                    if (alpha) {
+                        QVERIFY(!pastEdge);
+                        covered = true;
+                        opaque |= alpha == 255;
+                        fractional |= alpha < 255;
+                    } else if (covered) {
+                        pastEdge = true;
+                    }
+                }
+                QVERIFY(opaque);
+                partialRows += fractional;
+            }
+            QVERIFY(partialRows > raster.height() / 2);
+        }
+#endif
     }
 
     void desktopGenieMeshMatchesNativePhasesAndEndsAtDock() {
@@ -7235,19 +9475,17 @@ private slots:
         checkRow(end.back(), 832, 480, 528);
     }
 
-    void desktopMinimizeMotionSettingCancelsFramesAndPreservesSystemAttributes_data() {
+    void desktopMinimizeClearsFramesAndPreservesSystemAttributes_data() {
         QTest::addColumn<int>("effect");
         QTest::newRow("scale") << 0;
         QTest::newRow("genie") << DesktopWindowMotion::Genie;
     }
 
-    void desktopMinimizeMotionSettingCancelsFramesAndPreservesSystemAttributes() {
+    void desktopMinimizeClearsFramesAndPreservesSystemAttributes() {
 #ifdef Q_OS_WIN
         QFETCH(int, effect);
         ColorWindow source;
-        auto* prefs = ShellPreferences::instance();
-        prefs->setValue("shell/motion", true);
-        WindowModel model(nullptr, false);
+        source.setProperty("windowTransitionsExcluded", true);
         source.setWindowTitle("Motion lifecycle source");
         source.setGeometry(100,100,340,220);
         source.show();
@@ -7262,10 +9500,13 @@ private slots:
         for (auto* widget : QApplication::topLevelWidgets())
             hasFrame |= widget->objectName() == "desktopMinimizeFrame";
         QVERIFY(hasFrame);
-        // The preference change must remove the live compositor frame immediately.
-        prefs->setValue("shell/motion", false);
-        for (auto* widget : QApplication::topLevelWidgets())
-            QVERIFY(widget->objectName() != "desktopMinimizeFrame");
+        const auto noFrames = [] {
+            for (const auto *widget : QApplication::topLevelWidgets())
+                if (widget->objectName() == "desktopMinimizeFrame")
+                    return false;
+            return true;
+        };
+        QTRY_VERIFY(noFrames());
         QTRY_VERIFY_WITH_TIMEOUT(IsIconic(hwnd), 1000);
         BOOL after = !before;
         QVERIFY(SUCCEEDED(DwmGetWindowAttribute(hwnd, DWMWA_NCRENDERING_ENABLED, &after, sizeof(after))));
@@ -7278,7 +9519,6 @@ private slots:
 
     void desktopGenieAnimatesRetainedThumbnailAfterExternalMinimize() {
 #ifdef Q_OS_WIN
-        ShellPreferences::instance()->setValue("shell/motion", true);
         DesktopNativeFixture fixture;
         QVERIFY(fixture.start());
         const WId id = fixture.windows[1];
@@ -7309,22 +9549,19 @@ private slots:
     void desktopDockRestoresMinimizedWindowWithReverseGenie_data() {
         QTest::addColumn<bool>("intoApp");
         QTest::addColumn<bool>("initiallyMinimized");
-        QTest::addColumn<bool>("interrupt");
-        QTest::newRow("independent-tile") << false << false << false;
-        QTest::newRow("app-tile-existing-window") << true << true << false;
-        QTest::newRow("disable-motion-midway") << false << false << true;
+        QTest::newRow("independent-tile") << false << false;
+        QTest::newRow("app-tile-existing-window") << true << true;
     }
 
     void desktopDockRestoresMinimizedWindowWithReverseGenie() {
 #ifdef Q_OS_WIN
         QFETCH(bool, intoApp);
         QFETCH(bool, initiallyMinimized);
-        QFETCH(bool, interrupt);
         auto *prefs = ShellPreferences::instance();
-        QVERIFY(prefs->setValue("shell/motion", true));
         QVERIFY(prefs->setValue("shell/dock/enabled", true));
         QVERIFY(prefs->setValue("shell/dock/autoHide", false));
         QVERIFY(prefs->setValue("shell/dock/position", intoApp ? 1 : 0));
+        QVERIFY(prefs->setValue("shell/dock/magnificationEnabled", false));
         QVERIFY(prefs->setValue("shell/dock/minimizeIntoApp", intoApp));
         QVERIFY(prefs->setValue("shell/dock/pins", QStringList{"builtin:finder"}));
         QVERIFY(prefs->setValue("shell/dock/minimizeAnimation", DesktopWindowMotion::Genie));
@@ -7341,25 +9578,44 @@ private slots:
         };
         model.acceptSnapshot(snapshot(), false);
         QCOMPARE(model.windows().size(), 1);
+        ApplicationCatalog apps(nullptr, false);
+        DockWindow dock(&apps, &model, [](const QString &) {});
+        QVERIFY(QTest::qWaitForWindowExposed(&dock));
+        const QRect expectedLanding = dock.minimizeTarget(model.windows().front());
+        QVERIFY(!expectedLanding.isEmpty());
         if (!initiallyMinimized) {
             QVERIFY(!model.windows().front().lastVisibleBounds.isEmpty());
+            const QRect renderedFrame = model.windows().front().visibleFrame;
+            QVERIFY(!renderedFrame.isEmpty());
             QVERIFY(ShowWindowAsync(hwnd, SW_MINIMIZE));
             QTRY_VERIFY_WITH_TIMEOUT(IsIconic(hwnd), 2000);
             model.acceptSnapshot(snapshot(), false);
             QVERIFY(!model.windows().front().lastVisibleBounds.isEmpty());
+            QCOMPARE(model.windows().front().visibleFrame, renderedFrame);
         } else {
             QVERIFY(model.windows().front().lastVisibleBounds.isEmpty());
+            QVERIFY(model.windows().front().visibleFrame.isEmpty());
         }
         QVERIFY(model.windows().front().minimized);
 
-        ApplicationCatalog apps(nullptr, false);
-        DockWindow dock(&apps, &model, [](const QString &) {});
-        QVERIFY(QTest::qWaitForWindowExposed(&dock));
         const QString executable = model.windows().front().executable;
         const auto found = std::find_if(dock.m_items.cbegin(), dock.m_items.cend(),
             [&](const auto &item) { return intoApp ? !item.window && item.app.target == executable : item.window == id; });
         QVERIFY(found != dock.m_items.cend());
         const int index = int(found - dock.m_items.cbegin());
+        if (!intoApp) {
+            QVERIFY(index + 1 < dock.m_items.size());
+            QCOMPARE(dock.m_items[index + 1].app.id, QStringLiteral("builtin:trash"));
+            QTRY_COMPARE_WITH_TIMEOUT(dock.m_itemProgress, 1., 1200);
+            auto retained = dock.m_items[index];
+            retained.windowSize = {};
+            QTRY_VERIFY_WITH_TIMEOUT(dock.windowPreviewRect(retained, dock.itemRect(index)) != dock.itemRect(index),
+                                     1200);
+            const QRect actualLanding = dock.minimizeTarget(model.windows().front());
+            QVERIFY((actualLanding.center() - expectedLanding.center()).manhattanLength() <= 2);
+            QVERIFY(qAbs(actualLanding.width() - expectedLanding.width()) <= 1);
+            QVERIFY(qAbs(actualLanding.height() - expectedLanding.height()) <= 1);
+        }
         const QPoint anchor = dock.mapToGlobal(dock.itemRect(index).center().toPoint());
         const auto frames = [] {
             const auto all = QApplication::topLevelWidgets();
@@ -7378,10 +9634,6 @@ private slots:
         dock.open(index);
         QCOMPARE(frames().size(), 1);
         QCOMPARE(frames().front(), first.data());
-        if (interrupt) {
-            QVERIFY(prefs->setValue("shell/motion", false));
-            QVERIFY(!first);
-        }
         QTRY_VERIFY_WITH_TIMEOUT(!IsIconic(hwnd), 2000);
         QTRY_VERIFY_WITH_TIMEOUT(!first, 2000);
 #endif
@@ -7390,7 +9642,6 @@ private slots:
     void desktopDockGenieReversesAnInFlightMinimize() {
 #ifdef Q_OS_WIN
         auto *prefs = ShellPreferences::instance();
-        QVERIFY(prefs->setValue("shell/motion", true));
         QVERIFY(prefs->setValue("shell/dock/minimizeAnimation", DesktopWindowMotion::Genie));
         DesktopNativeFixture fixture;
         QVERIFY(fixture.start());
@@ -7400,7 +9651,7 @@ private slots:
         model.acceptSnapshot(WindowModel::enumerate(), false);
         const QRect available = QGuiApplication::primaryScreen()->availableGeometry();
         const QRect target(available.center().x(), available.bottom() - 52, 48, 48);
-        model.setMinimizeTarget([target](const QString &) { return target; });
+        model.setMinimizeTarget([target](const DesktopWindow &) { return target; });
         QVERIFY(model.minimize(id));
         QPointer<QWidget> original;
         for (auto *widget : QApplication::topLevelWidgets())
@@ -7416,12 +9667,17 @@ private slots:
 #endif
     }
 
+    void desktopNativeMinimizeInterceptsExternalWindowWithoutChangingSystemSetting_data() {
+        QTest::addColumn<bool>("preflight");
+        QTest::newRow("CBT") << true;
+        QTest::newRow("WinEvent fallback") << false;
+    }
+
     void desktopNativeMinimizeInterceptsExternalWindowWithoutChangingSystemSetting() {
 #ifdef Q_OS_WIN
         ANIMATIONINFO previous{sizeof(ANIMATIONINFO), 0};
         QVERIFY(SystemParametersInfoW(SPI_GETANIMATION, previous.cbSize, &previous, 0));
         auto *prefs = ShellPreferences::instance();
-        prefs->setValue("shell/motion", true);
         prefs->setValue("shell/dock/enabled", true);
         prefs->setValue("shell/dock/nativeMinimize", true);
         prefs->setValue("shell/dock/minimizeAnimation", DesktopWindowMotion::Genie);
@@ -7435,14 +9691,17 @@ private slots:
         QVERIFY(std::any_of(model.windows().cbegin(), model.windows().cend(),
                             [id](const DesktopWindow &window) { return window.id == id; }));
         int animated = 0;
-        model.setMinimizeTarget([&](const QString &executable) {
+        model.setMinimizeTarget([&](const DesktopWindow &window) {
             ++animated;
-            return executable.isEmpty() ? QRect() : QRect(200, 600, 45, 45);
+            return window.executable.isEmpty() ? QRect() : QRect(200, 600, 45, 45);
         }, true);
         ANIMATIONINFO current{sizeof(ANIMATIONINFO), 0};
         QVERIFY(SystemParametersInfoW(SPI_GETANIMATION, current.cbSize, &current, 0));
         QCOMPARE(current.iMinAnimate, previous.iMinAnimate);
         QVERIFY2(GetPropW(hwnd, DockMinimizeHook::receiverProperty), "No minimize broker attached to the fixture window");
+        QFETCH(bool, preflight);
+        if (!preflight)
+            QVERIFY(RemovePropW(hwnd, DockMinimizeHook::receiverProperty));
         QVERIFY(PostMessageW(hwnd, WM_SYSCOMMAND, SC_MINIMIZE, 0));
         const auto frameVisible = [] {
             const auto widgets = QApplication::topLevelWidgets();
@@ -7477,7 +9736,9 @@ private slots:
         QTRY_VERIFY(banner());
         QWidget* shown = banner();
         QVERIFY(QTest::qWaitForWindowExposed(shown));
-        shown->grab().save("artifacts/desktop-notification-banner.png");
+        auto *glass = qobject_cast<QtGlassFlowScene*>(shown);
+        QVERIFY(glass);
+        QTRY_VERIFY(glass->frameRevision() > 0);
         shown->hide();
         prefs->setValue("shell/focus",true);
         controller.notifications()->post("Suppressed","Focus enabled");
@@ -7486,6 +9747,35 @@ private slots:
         prefs->setValue("shell/notifications/banner",false);
         controller.notifications()->post("History only","Banner disabled");
         QVERIFY(!banner());
+    }
+
+    void desktopNotificationBannerExpandsAndDropsPrivateDetails() {
+        auto* prefs = ShellPreferences::instance();
+        prefs->setValue("shell/dock/enabled", false);
+        prefs->setValue("shell/bar/enabled", false);
+        prefs->setValue("shell/notifications/banner", true);
+        prefs->setValue(NotificationStore::previewSetting, NotificationStore::Always);
+        DesktopController controller(nullptr, false);
+        controller.notifications()->post(QStringLiteral("Long notification"),
+                                         QStringLiteral("A longer notification body. ").repeated(28));
+        ShellSurface* banner = nullptr;
+        for (auto* window : QApplication::topLevelWidgets())
+            if (window->objectName() == QStringLiteral("desktopNotificationBanner"))
+                banner = static_cast<ShellSurface*>(window);
+        QVERIFY(banner);
+        const auto details = [&] {
+            for (const auto& hit : std::as_const(banner->m_hits))
+                if (hit.id == QStringLiteral("notificationDetails") && !hit.rect.isEmpty())
+                    return hit.activate;
+            return std::function<void()>{};
+        };
+        QTRY_VERIFY(details());
+        const auto compact = banner->height();
+        details()();
+        QVERIFY(banner->height() > compact);
+        prefs->setValue(NotificationStore::previewSetting, NotificationStore::Never);
+        QVERIFY(!details());
+        QVERIFY(banner->height() < compact);
     }
 
     void desktopNotificationPreviewFollowsPolicyAndSession() {
@@ -7928,6 +10218,233 @@ private slots:
     }
 #endif
 
+    void desktopLowLevelHooksRespectDebuggerAndInputPreferences() {
+#ifdef Q_OS_WIN
+        auto *prefs = ShellPreferences::instance();
+        QVERIFY(prefs->setValue("shell/windows/titleDoubleClick", 0));
+        QVERIFY(prefs->setValue("shell/desktop/clickWallpaper", 2));
+        QVERIFY(prefs->setValue("shell/stage/enabled", false));
+        QVERIFY(prefs->setValue(NotificationStore::takeOverSetting, true));
+        DesktopInput input([](const QString &) {}, [](const QString &) {});
+        QVERIFY(!input.m_mouseHook);
+        const bool debuggerAttached = IsDebuggerPresent();
+        QCOMPARE(bool(input.m_notificationKeyHook), !debuggerAttached);
+
+        QVERIFY(prefs->setValue("shell/stage/enabled", true));
+        QCOMPARE(bool(input.m_mouseHook), !debuggerAttached);
+        QVERIFY(prefs->setValue("shell/stage/enabled", false));
+        QVERIFY(!input.m_mouseHook);
+
+        QVERIFY(prefs->setValue("shell/windows/titleDoubleClick", 1));
+        QCOMPARE(bool(input.m_mouseHook), !debuggerAttached);
+#endif
+    }
+
+    void desktopNotificationShortcutUsesLocalCenterOnce() {
+#ifdef Q_OS_WIN
+        QWidget target;
+        target.resize(240, 120);
+        target.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&target));
+        target.activateWindow();
+        QVERIFY(QTest::qWaitForWindowActive(&target));
+
+        QStringList invoked;
+        DesktopInput input([&invoked](const QString &action) { invoked.append(action); },
+                           [](const QString &) {});
+        QVERIFY(input.m_notificationKeyHook);
+        std::array<INPUT, 5> keys{};
+        for (auto &key : keys)
+            key.type = INPUT_KEYBOARD;
+        keys[0].ki.wVk = keys[4].ki.wVk = VK_LWIN;
+        keys[1].ki.wVk = keys[2].ki.wVk = keys[3].ki.wVk = 'N';
+        keys[0].ki.dwFlags = KEYEVENTF_EXTENDEDKEY;
+        keys[3].ki.dwFlags = KEYEVENTF_KEYUP;
+        keys[4].ki.dwFlags = KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP;
+        // Keep the hook thread pumping native messages as Windows delivers the input.
+        const auto sent = QtConcurrent::run([keys]() mutable {
+            return SendInput(UINT(keys.size()), keys.data(), sizeof(INPUT));
+        });
+        QTRY_VERIFY(sent.isFinished());
+        QCOMPARE(sent.result(), UINT(keys.size()));
+        QTRY_COMPARE(invoked, QStringList{QStringLiteral("notifications")});
+#endif
+    }
+
+    void desktopNotificationsDefaultToAlwaysAndPreserveExplicitChoices() {
+        auto *prefs = ShellPreferences::instance();
+        const QString key = NotificationStore::relayBannerSetting;
+        QCOMPARE(prefs->value(key).toInt(), int(NotificationStore::RelayAlways));
+        for (const int mode : {NotificationStore::RelayOff, NotificationStore::RelayAlways,
+                               NotificationStore::RelayWithFinder}) {
+            QVERIFY(prefs->setValue(key, mode));
+            QVERIFY(AppSettings::flushPendingWrites());
+            prefs->reload();
+            QCOMPARE(prefs->value(key).toInt(), mode);
+        }
+        QVERIFY(prefs->setValue(key, true));
+        QCOMPARE(prefs->value(key).toInt(), int(NotificationStore::RelayAlways));
+        QVERIFY(prefs->setValue(key, false));
+        QCOMPARE(prefs->value(key).toInt(), int(NotificationStore::RelayOff));
+    }
+
+    void desktopNotificationsRestoreBannersWhenListenerFailsOrStalls() {
+        QList<bool> requests;
+        NotificationStore store;
+        store.m_readBackend = [](const QStringList &) { return NotificationStore::Read{}; };
+        store.m_nativeBannerBackend = [&requests](bool suppress) {
+            requests.append(suppress);
+            return suppress;
+        };
+        NotificationStore::Read authorized;
+        authorized.allowed = authorized.complete = true;
+        store.applyRead(authorized);
+        QVERIFY(!store.nativeBannersSuppressed());
+        requests.clear();
+        store.setSystemMonitoringEnabled(true);
+        QCOMPARE(requests, QList<bool>{false});
+        QVERIFY(!store.nativeBannersSuppressed());
+        QTRY_VERIFY(!store.m_readPending);
+
+        store.applyRead(authorized);
+        QVERIFY(store.nativeBannersSuppressed());
+        NotificationStore::Read transient;
+        transient.error = QStringLiteral("Temporary listener error");
+        store.applyRead(transient);
+        QVERIFY(!store.nativeBannersSuppressed());
+        QVERIFY(store.connected());
+        QCOMPARE(requests, (QList<bool>{false, true, false}));
+
+        store.m_nativeBannerLease.setInterval(1);
+        store.applyRead(authorized);
+        QVERIFY(store.nativeBannersSuppressed());
+        QTRY_VERIFY(!store.nativeBannersSuppressed());
+        QCOMPARE(requests, (QList<bool>{false, true, false, true, false}));
+
+        store.setSystemMonitoringEnabled(false);
+        store.applyRead(authorized);
+        QVERIFY(!store.nativeBannersSuppressed());
+        QVERIFY(!requests.last());
+    }
+
+    void desktopNotificationsSuppressBeforeRelayAndRestoreOnPermissionLoss() {
+        QList<bool> requests;
+        NotificationStore store;
+        store.m_readBackend = [](const QStringList &) { return NotificationStore::Read{}; };
+        store.m_nativeBannerBackend = [&requests](bool suppress) {
+            requests.append(suppress);
+            return suppress;
+        };
+        store.setSystemMonitoringEnabled(true);
+        QVERIFY(!store.nativeBannersSuppressed());
+        QVERIFY(!requests.last());
+        int posted = 0;
+        connect(&store, &NotificationStore::systemPosted, &store, [&](const DesktopNotification &) {
+            ++posted;
+            QVERIFY(store.nativeBannersSuppressed());
+            QVERIFY(requests.last());
+        });
+        NotificationStore::Read result;
+        result.allowed = result.complete = true;
+        DesktopNotification item;
+        item.id = QStringLiteral("system:takeover-order");
+        item.system = true;
+        item.time = store.m_monitoringStarted.addMSecs(-1);
+        result.items.append(item);
+        store.applyRead(result);
+        QCOMPARE(posted, 0);
+
+        item.id = QStringLiteral("system:after-takeover");
+        item.time = store.m_monitoringStarted.addMSecs(1);
+        result.items.append(item);
+        store.applyRead(result);
+        QCOMPARE(posted, 1);
+        QVERIFY(store.nativeBannersSuppressed());
+        result = {};
+        result.permissionDenied = true;
+        store.applyRead(result);
+        QVERIFY(!store.connected());
+        QVERIFY(!store.nativeBannersSuppressed());
+        QVERIFY(!requests.last());
+        QTRY_VERIFY(!store.m_readPending);
+    }
+
+    void desktopNotificationsReportSuppressionFailureAndReleaseOnDestruction() {
+        QList<bool> requests;
+        bool canSuppress = false;
+        {
+            NotificationStore store;
+            store.m_readBackend = [](const QStringList &) { return NotificationStore::Read{}; };
+            store.m_nativeBannerBackend = [&](bool suppress) {
+                requests.append(suppress);
+                return suppress && canSuppress;
+            };
+            store.setSystemMonitoringEnabled(true);
+            NotificationStore::Read authorized;
+            authorized.allowed = authorized.complete = true;
+            store.applyRead(authorized);
+            QVERIFY(store.connected());
+            QVERIFY(!store.nativeBannersSuppressed());
+            QVERIFY(store.systemStatus().contains(QStringLiteral("原生横幅抑制未启用")));
+            canSuppress = true;
+            store.applyRead(authorized);
+            QVERIFY(store.nativeBannersSuppressed());
+            QVERIFY(!store.systemStatus().contains(QStringLiteral("原生横幅抑制未启用")));
+            QTRY_VERIFY(!store.m_readPending);
+        }
+        QVERIFY(!requests.last());
+    }
+
+    void desktopNotificationsSyncBeforeThePanelOpens() {
+        NotificationStore store;
+        store.m_readBackend = [](const QStringList &) {
+            NotificationStore::Read result;
+            result.allowed = result.complete = true;
+            DesktopNotification item;
+            item.id = QStringLiteral("system:42");
+            item.system = true;
+            item.time = QDateTime::currentDateTimeUtc().addSecs(-1);
+            result.items.append(item);
+            item.id = QStringLiteral("system:43");
+            item.time = QDateTime::currentDateTimeUtc();
+            result.items.prepend(item);
+            return result;
+        };
+        QStringList posted;
+        connect(&store, &NotificationStore::systemPosted, &store, [&posted](const DesktopNotification &notice) {
+            posted.append(notice.id);
+        });
+        store.setSystemMonitoringEnabled(true);
+        QTRY_VERIFY(store.connected());
+        QVERIFY(!store.m_visible);
+        QVERIFY(store.m_poll.isActive());
+        QCOMPARE(store.m_system.size(), 2);
+        QCOMPARE(posted, QStringList{QStringLiteral("system:43")});
+        NotificationStore::Read next;
+        next.allowed = next.complete = true;
+        next.items = store.m_system;
+        auto recent = next.items.first();
+        recent.id = QStringLiteral("system:44");
+        recent.time = store.m_monitoringStarted.addMSecs(3);
+        auto earlier = recent;
+        earlier.id = QStringLiteral("system:45");
+        earlier.time = store.m_monitoringStarted.addMSecs(1);
+        next.items.append(recent);
+        next.items.append(earlier);
+        store.applyRead(next);
+        store.applyRead(next);
+        auto incompleteHistory = next;
+        incompleteHistory.items.removeLast();
+        store.applyRead(incompleteHistory);
+        store.applyRead(next);
+        QCOMPARE(posted, (QStringList{QStringLiteral("system:43"), earlier.id, recent.id}));
+        store.setVisible(true);
+        store.setVisible(false);
+        QVERIFY(store.m_poll.isActive());
+        store.setSystemMonitoringEnabled(false);
+        QVERIFY(!store.m_poll.isActive());
+    }
+
     void desktopNotificationsReadExistingSystemAccessOnOpen() {
         NotificationStore store;
         store.m_readBackend = [](const QStringList &) {
@@ -7983,7 +10500,6 @@ private slots:
                                                  : layout == "all-controls"
                                                      ? QStringList{}
                                                      : QStringList{"battery"});
-        prefs->setValue("shell/motion", true);
         SystemControls system(nullptr, [](auto, const auto &) { return SystemControlSnapshot{}; });
         ControlCenter center(&system, [](const QString &) {});
         center.setDismissOnOutside(false);
@@ -8046,6 +10562,7 @@ private slots:
         center.setDismissOnOutside(false);
         center.open("control",{},QGuiApplication::primaryScreen());
         QVERIFY(QTest::qWaitForWindowExposed(&center));
+        QTRY_VERIFY_WITH_TIMEOUT(center.frameRevision() > 0, 3000);
         auto tile = [&](const QString& id) -> QRectF {
             for(const auto& item:center.m_tiles) if(item.id==id) return item.rect;
             return {};
@@ -8076,6 +10593,7 @@ private slots:
         int actions=0;
         for(const auto& hit:center.m_hits) if(hit.id.startsWith("remove:")) ++actions;
         QCOMPARE(actions,center.m_tiles.size());
+        QTRY_VERIFY_WITH_TIMEOUT(center.m_gallery->frameRevision() > 0, 3000);
         center.m_gallery->grabFramebuffer();
         QVERIFY(std::any_of(center.m_gallery->m_hits.cbegin(),center.m_gallery->m_hits.cend(),[](const auto &hit){return hit.id.startsWith("add:");}));
         center.grab().save("artifacts/desktop-control-editor.png");
@@ -8085,7 +10603,6 @@ private slots:
 
     void desktopControlCenterNativeFamiliesNormalizeOldLayouts() {
         auto *prefs = ShellPreferences::instance();
-        prefs->setValue("shell/motion", false);
         prefs->setValue("shell/controls/sizes", QVariantMap{{"wifi", "4x1"}, {"bluetooth", "4x1"}, {"dark", "4x1"}, {"media", "4x2"}});
         SystemControls system(nullptr, [](auto, const auto &) {
             SystemControlSnapshot state;
@@ -8117,8 +10634,8 @@ private slots:
                         QVERIFY(!center.m_tiles[i].rect.intersects(center.m_tiles[j].rect));
             }
         }
-        center.openDetail("wifi"); QCOMPARE(center.transitionProgress(), qreal(1));
-        center.back(); QVERIFY(center.detail().isEmpty()); QCOMPARE(center.transitionProgress(), qreal(0));
+        center.openDetail("wifi"); QTRY_COMPARE(center.transitionProgress(), qreal(1));
+        center.back(); QTRY_VERIFY(center.detail().isEmpty()); QCOMPARE(center.transitionProgress(), qreal(0));
     }
     void desktopControlCenterBluetoothUsesIdentityAndPreservesQueuedDevices() {
         using Command = SystemControls::Command;
@@ -8293,7 +10810,7 @@ private slots:
         QFile blurEvidence(QFINDTESTDATA("fixtures/control-center-blur-26B131.json"));
         QVERIFY(blurEvidence.open(QIODevice::ReadOnly));
         const auto blurNative = QJsonDocument::fromJson(blurEvidence.readAll()).object();
-        const auto profile = blurNative.value("controlProfile").toObject();
+        const auto profile = blurNative.value("macProviderProfile").toObject();
         for (int i=0;i<4;++i) {
             QCOMPARE(LiquidGlassStyle::kControlCenterBlurOpacities[i], float(profile.value("opacities").toArray()[i].toDouble()));
             QCOMPARE(LiquidGlassStyle::kControlCenterBlurDistances[i], float(profile.value("distances").toArray()[i].toDouble()));
@@ -8302,8 +10819,9 @@ private slots:
             const auto reference = entry.toObject();
             QVERIFY(qAbs(LiquidGlassStyle::controlCenterBlurLod(reference.value("radius").toDouble()) - reference.value("lod").toDouble()) < 1e-6);
         }
+        QCOMPARE(LiquidGlassStyle::kControlCenterBackdropScale, .5f);
         for (float dpi : {1.f, 1.25f, 1.5f, 2.f, 3.f})
-            QVERIFY(qAbs(LiquidGlassStyle::controlCenterBlurRadiusTexels(LiquidGlassStyle::kBlurRadius, dpi) - dpi) < 1e-6);
+            QVERIFY(qAbs(LiquidGlassStyle::controlCenterBlurRadiusTexels(LiquidGlassStyle::kBlurRadius, dpi) - 3.2f * dpi) < 2e-6);
         ControlCenterGlassProbe::verify(context, sourceVertex, sourceFragment, blurNative);
         context.doneCurrent();
         QFile compositionFile(QFINDTESTDATA("fixtures/control-center-composition-26B131.json"));
@@ -8317,11 +10835,20 @@ private slots:
             QCOMPARE(sample.value("fillAlpha").toDouble(),0.);
             QVERIFY(!sample.value("foregroundFilter").toBool());
         }
-        const auto adjustments=composition.value("macContrastAdjustment").toObject();
-        const auto light=LiquidGlassStyle::controlCenterAccessibleOptics(64,140,LiquidGlassStyle::kRefractionPower,false,true);
-        const auto dark=LiquidGlassStyle::controlCenterAccessibleOptics(64,140,LiquidGlassStyle::kRefractionPower,true,true);
-        QVERIFY(qAbs(light.black-optics.black-adjustments.value("lightBlackDelta").toDouble())<1e-6);
-        QVERIFY(qAbs(dark.white-optics.white-adjustments.value("darkWhiteDelta").toDouble())<1e-6);
+        const auto light = LiquidGlassStyle::controlCenterAccessibleOptics(56, 56, LiquidGlassStyle::kRefractionPower, false, true);
+        const auto dark = LiquidGlassStyle::controlCenterAccessibleOptics(56, 56, LiquidGlassStyle::kRefractionPower, true, true);
+        QCOMPARE(QVector3D(light.black, light.white, light.saturation), QVector3D(-.1f, 1.f, .8f));
+        QCOMPARE(QVector3D(dark.black, dark.white, dark.saturation), QVector3D(.1f, .75f, .8f));
+        const std::array<float, 3> depths{56.f, 130.f, 260.f};
+        const std::array<float, 3> spreads{80.f, 83.541667f, 90.f};
+        for (size_t i = 0; i < depths.size(); ++i) {
+            const auto normal = LiquidGlassStyle::controlCenterKeyFill(depths[i], false);
+            const auto contrast = LiquidGlassStyle::controlCenterKeyFill(depths[i], true);
+            QVERIFY(qAbs(qRadiansToDegrees(normal.spread) - spreads[i]) < .00002f);
+            QCOMPARE(normal.alpha, 1.f);
+            QCOMPARE(contrast.spread, normal.spread);
+            QCOMPARE(contrast.alpha, .55f);
+        }
         SystemControls model(nullptr,[](auto,const auto &) {
             SystemControlSnapshot value; value.wifiAvailable=value.wifiOn=value.bluetoothAvailable=value.bluetoothOn=true;
             value.audioAvailable=value.brightnessAvailable=true; return value;
@@ -8348,7 +10875,6 @@ private slots:
     }
     void desktopControlCenterEditorDragsResizesAddsAndPersists() {
         auto *prefs=ShellPreferences::instance();
-        prefs->setValue("shell/motion",false);
         prefs->setValue("shell/controls/order",QStringList{});
         prefs->setValue("shell/controls/hidden",QStringList{"battery"});
         prefs->setValue("shell/controls/added",QStringList{});
@@ -8362,8 +10888,10 @@ private slots:
         ControlCenter center(&system,[](const QString &){});
         center.setDismissOnOutside(false);center.open("control",{},QGuiApplication::primaryScreen());
         QVERIFY(QTest::qWaitForWindowExposed(&center));
+        QTRY_VERIFY_WITH_TIMEOUT(center.frameRevision() > 0, 3000);
         for(const auto &tile:center.m_tiles)QVERIFY((!QStringList{"nearby","music","keyboard","voice"}.contains(tile.id)));
         center.startEditing();QVERIFY(center.isEditing());QVERIFY(center.m_gallery&&center.m_gallery->isVisible());
+        QTRY_COMPARE(center.m_editProgress, 1.);
         const auto findTile=[&](const QString &id){
             for(const auto &tile:center.m_tiles)if(tile.id==id)return tile;
             return ControlCenter::Tile{};
@@ -8380,15 +10908,17 @@ private slots:
         for (const auto &hit : center.m_hits) QVERIFY(hit.id != "editControls");
         center.resizeControl("sound", QSize(1, 1));
         center.resizeControl("display", QSize(1, 1));
-        QVERIFY(!center.m_volume->isVisible());
-        QVERIFY(!center.m_brightness->isVisible());
+        QTRY_VERIFY(!center.m_volume->isVisible());
+        QTRY_VERIFY(!center.m_brightness->isVisible());
         center.resizeControl("sound", QSize(2, 1));
         center.resizeControl("display", QSize(4, 1));
+        QTRY_COMPARE(center.m_gridAnimation.state(), QAbstractAnimation::Stopped);
         auto original=findTile("bluetooth");QVERIFY(!original.id.isEmpty());
         const QPointF start=original.rect.center();
         const QPointF destination=center.gridRect(QPoint(0,3),original.span).topLeft()+(start-original.rect.topLeft());
         drag(start,destination);
         QCOMPARE(findTile("bluetooth").cell,QPoint(0,3));
+        QTRY_COMPARE(center.m_gridAnimation.state(), QAbstractAnimation::Stopped);
         center.grabFramebuffer();
         auto moved=findTile("bluetooth");
         drag(moved.rect.bottomRight()-QPointF(8,8),center.gridRect(moved.cell,QSize(2,2)).bottomRight()-QPointF(8,8));
@@ -8398,9 +10928,11 @@ private slots:
         QDragEnterEvent enter(drop,Qt::CopyAction,&mime,Qt::LeftButton,Qt::NoModifier);QApplication::sendEvent(&center,&enter);QVERIFY(enter.isAccepted());
         QDropEvent release(drop,Qt::CopyAction,&mime,Qt::LeftButton,Qt::NoModifier);QApplication::sendEvent(&center,&release);QVERIFY(release.isAccepted());
         QVERIFY(!findTile("lock").id.isEmpty());
+        QTRY_COMPARE(center.m_gridAnimation.state(), QAbstractAnimation::Stopped);
         for(qsizetype i=0;i<center.m_tiles.size();++i)for(qsizetype j=i+1;j<center.m_tiles.size();++j)
             QVERIFY(!center.m_tiles[i].rect.intersects(center.m_tiles[j].rect));
         auto *search=center.m_gallery->findChild<QLineEdit*>("controlGallerySearch");QVERIFY(search);search->setText(QStringLiteral("锁定"));
+        QTRY_VERIFY_WITH_TIMEOUT(center.m_gallery->frameRevision() > 0, 3000);
         center.m_gallery->grabFramebuffer();
         int matches=0;for(const auto &hit:center.m_gallery->m_hits)if(hit.id.startsWith("add:")){QCOMPARE(hit.id,QString("add:lock"));++matches;}
         QCOMPARE(matches,1);search->clear();
@@ -8410,7 +10942,7 @@ private slots:
             QVERIFY(center.grab().save(QDir(out).filePath("windows-editor-grid.png")));
             QVERIFY(center.m_gallery->grab().save(QDir(out).filePath("windows-editor-gallery.png")));
         }
-        center.finishEditing();QVERIFY(!center.isEditing());QVERIFY(!center.m_gallery->isVisible());
+        center.finishEditing();QVERIFY(!center.isEditing());QTRY_VERIFY(!center.m_gallery->isVisible());
         prefs->reload();
         QCOMPARE(prefs->value("shell/controls/sizes").toMap().value("bluetooth").toString(),QString("2x2"));
         QVERIFY(prefs->value("shell/controls/added").toStringList().contains("lock"));
@@ -8420,25 +10952,40 @@ private slots:
         center.hide();
     }
     void desktopControlCenterChildTitleAndMenuBarReturnWithoutButtons() {
-        auto *prefs=ShellPreferences::instance();prefs->setValue("shell/motion",false);prefs->setValue("shell/dock/enabled",false);
+        auto *prefs=ShellPreferences::instance();prefs->setValue("shell/dock/enabled",false);
         DesktopController desktop(nullptr,false);auto *bar=desktop.menuBar();
         QVERIFY(QTest::qWaitForWindowExposed(bar));bar->grabFramebuffer();
         const auto clickBar=[&]{QTest::mouseClick(bar,Qt::LeftButton,Qt::NoModifier,bar->mapFromGlobal(bar->anchorFor("control").center()));};
         clickBar();ControlCenter *center=nullptr;
         for(auto *window:QApplication::topLevelWidgets())if((center=dynamic_cast<ControlCenter*>(window)))break;
         QVERIFY(center);QVERIFY(center->isVisible());
+        QTRY_VERIFY_WITH_TIMEOUT(center->frameRevision() > 0, 3000);
         QTRY_VERIFY(!center->m_system->m_workActive);
         center->m_system->m_backend=[](auto,const auto &){SystemControlSnapshot state;state.wifiAvailable=state.wifiOn=state.bluetoothAvailable=state.bluetoothOn=true;return state;};
         center->m_system->request();QTRY_VERIFY(center->m_system->snapshot().wifiAvailable);
-        for(const auto &id:QStringList{"wifi","bluetooth"}) {
-            center->openDetail(id);center->grabFramebuffer();QCOMPARE(center->detail(),id);
-            QPoint point;bool found=false;
-            for(const auto &hit:center->m_hits)if(hit.id=="headerBack"){point=hit.rect.center().toPoint();found=true;}
-            QVERIFY(found);QTest::mouseClick(center,Qt::LeftButton,Qt::NoModifier,point);QVERIFY(center->detail().isEmpty());
-            center->openDetail(id);clickBar();QVERIFY(center->isVisible());QVERIFY(center->detail().isEmpty());
+        auto &transition = center->m_animation;
+        for (const auto &id : QStringList{"wifi", "bluetooth"}) {
+            center->openDetail(id);
+            transition.setCurrentTime(transition.duration());
+            QCOMPARE(center->transitionProgress(), 1.);
+            center->grabFramebuffer();
+            QCOMPARE(center->detail(), id);
+            const auto headerBack = std::find_if(center->m_hits.cbegin(), center->m_hits.cend(),
+                [](const auto &hit) { return hit.id == "headerBack"; });
+            QVERIFY(headerBack != center->m_hits.cend());
+            QTest::mouseClick(center, Qt::LeftButton, Qt::NoModifier, headerBack->rect.center().toPoint());
+            transition.setCurrentTime(transition.duration());
+            QVERIFY(center->detail().isEmpty());
+
+            center->openDetail(id);
+            transition.setCurrentTime(transition.duration() / 2);
+            clickBar();
+            QVERIFY(center->isVisible());
+            transition.setCurrentTime(transition.duration());
+            QVERIFY(center->detail().isEmpty());
         }
         center->startEditing();QVERIFY(center->isEditing());clickBar();QVERIFY(!center->isEditing());QVERIFY(center->isVisible());
-        clickBar();QVERIFY(!center->isVisible());
+        clickBar();QTRY_VERIFY(!center->isVisible());
     }
     void desktopControlCenterDoesNotMislabelSavedWifiAsScanResults() {
         SystemControls system(nullptr,[](auto,const auto &){
@@ -8449,6 +10996,7 @@ private slots:
         system.request();QTRY_VERIFY(system.snapshot().initialized);
         ControlCenter center(&system,[](const QString &){});center.setDismissOnOutside(false);
         center.open("wifi",{},QGuiApplication::primaryScreen());QVERIFY(QTest::qWaitForWindowExposed(&center));
+        QTRY_VERIFY_WITH_TIMEOUT(center.frameRevision() > 0, 3000);
         QTRY_COMPARE(center.transitionProgress(),1.);center.grabFramebuffer();
         bool profile=false;
         for(const auto &hit:center.m_hits){QVERIFY(hit.id!="otherNetworks");if(hit.id=="Saved profile")profile=true;}
@@ -8456,7 +11004,6 @@ private slots:
     }
 
     void desktopControlCenterDisplayOffersWindowsNightLight() {
-        ShellPreferences::instance()->setValue("shell/motion", false);
         SystemControls system(nullptr, [](auto, const auto &) {
             SystemControlSnapshot state;
             state.brightness = 46;
@@ -8469,6 +11016,7 @@ private slots:
         center.setDismissOnOutside(false);
         center.open("display", {}, QGuiApplication::primaryScreen());
         QVERIFY(QTest::qWaitForWindowExposed(&center));
+        QTRY_VERIFY_WITH_TIMEOUT(center.frameRevision() > 0, 3000);
         const QImage frame = center.grab().toImage();
         const auto option = [&](const QString &id) {
             return std::find_if(center.m_hits.cbegin(), center.m_hits.cend(),
@@ -8500,7 +11048,6 @@ private slots:
         if (directory.isEmpty()) QSKIP("Set MACDOWS_CONTROL_REFERENCE for native panel visual inspection");
         QDir().mkpath(directory);
         auto *prefs = ShellPreferences::instance();
-        prefs->setValue("shell/motion", false);
         prefs->setValue("shell/theme", 1);
         prefs->setValue("shell/controls/hidden", QStringList{"battery"});
         SystemControls system(nullptr, [](auto command, const QVariant &value) {
@@ -9265,10 +11812,9 @@ private slots:
             auto close = qScopeGuard([dialog] { dialog->reject(); });
             auto* through = dialog->findChild<QCheckBox*>("mouseThrough");
             auto* power = dialog->findChild<QCheckBox*>("lowPowerRefresh");
-            auto* backdrop = dialog->findChild<QCheckBox*>("liveBackdrop");
             auto* quality = dialog->findChild<QComboBox*>("renderQuality");
             auto* opacity = dialog->findChild<QDoubleSpinBox*>("materialOpacity");
-            QVERIFY(through && power && backdrop && quality && opacity);
+            QVERIFY(through && power && quality && opacity);
             QVERIFY(dialog->findChild<QComboBox*>("fontAntialiasing"));
             for (auto* label : dialog->findChildren<QLabel*>()) {
                 QVERIFY(label->text() != QStringLiteral("文字显示"));
@@ -9302,10 +11848,7 @@ private slots:
                 auto* pages = dialog->findChild<QStackedWidget*>("settingsPages");
                 auto* scroll = qobject_cast<QScrollArea*>(pages->currentWidget());
                 scroll->ensureWidgetVisible(quality);
-                const bool before = backdrop->isChecked();
-                QTest::mouseClick(backdrop, Qt::LeftButton);
-                QCOMPARE(widget.liveBackdropEnabled(), !before);
-                QCOMPARE(AppSettings().value("appearance/liveBackdrop").toBool(), !before);
+                QVERIFY(widget.liveBackdropEnabled());
                 bool selectedInGlass = false;
                 QTimer::singleShot(0, quality, [&] {
                     auto *menu = dynamic_cast<LiquidGlassMenu *>(QApplication::activePopupWidget());
@@ -9368,16 +11911,27 @@ private slots:
         DesktopWidget live(nullptr, DesktopWidget::CardKind::Clock, false);
         live.setDesktopCaptureEnabled(false);
         DesktopWidget preview(nullptr, DesktopWidget::CardKind::Clock, false, {}, 0, true);
+        const QRect workArea(0, 0, 1710, 1112);
+        const auto scale = CardMetrics::desktopScale(1.);
+        using Card = DesktopWidget::CardKind;
+        QCOMPARE(DesktopWidget::cardSize(Card::Battery, 0, scale, workArea, true), QSize(164, 164));
+        QCOMPARE(DesktopWidget::cardSize(Card::Battery, 1, scale, workArea, true), QSize(344, 164));
+        QCOMPARE(DesktopWidget::cardSize(Card::Battery, 2, scale, workArea, true), QSize(344, 344));
+        const QRect largerDisplay(0, 0, 2560, 1440);
+        QCOMPARE(DesktopWidget::cardSize(Card::Battery, 0, scale, largerDisplay, true), QSize(212, 212));
+        QCOMPARE(DesktopWidget::cardSize(Card::Battery, 1, scale, largerDisplay, true), QSize(445, 212));
+        QCOMPARE(DesktopWidget::cardSize(Card::Battery, 1, 1., largerDisplay), QSize(344, 164));
         const qreal previewScale = preview.m_widgetScale;
         const int count = DesktopWidget::desktopInstances().size();
         QVERIFY(DesktopWidget::desktopInstances().contains(&live));
         QVERIFY(!DesktopWidget::desktopInstances().contains(&preview));
-        live.syncGroupSettings(1.4, true, true, false, .6, 4, true);
+        live.syncGroupSettings(1.4, true, true, .6, 4, true);
         QCOMPARE(live.m_widgetScale, CardMetrics::desktopScale(1.4));
         const auto area = QGuiApplication::primaryScreen()->availableGeometry();
         const auto original = DesktopWidget::cardSize(DesktopWidget::CardKind::Battery, 2, 1.4, area);
         const auto desktop = DesktopWidget::cardSize(DesktopWidget::CardKind::Battery, 2, live.m_widgetScale, area, true);
-        const QSize scaled = original * CardMetrics::desktopSizeFactor();
+        const QSize scaled = original * (CardMetrics::desktopSizeFactor()
+            * WidgetGeometry::displayFactor(QGuiApplication::primaryScreen()->geometry()));
         // Each cell and the gap are rounded before the card spans are added.
         QVERIFY(qAbs(desktop.width() - scaled.width()) <= 1);
         QVERIFY(qAbs(desktop.height() - scaled.height()) <= 1);
@@ -9594,18 +12148,18 @@ private slots:
         dialog.show();
         QVERIFY(QTest::qWaitForWindowExposed(&dialog));
         auto close = qScopeGuard([&] { dialog.reject(); });
-        const auto clocks = dialog.findChildren<QThread*>(QString(), Qt::FindDirectChildrenOnly);
-        QCOMPARE(clocks.size(), 1);
-        QVERIFY(clocks.first()->isRunning());
+        QVERIFY(dialog.m_backdropTimer.isActive());
+        QCOMPARE(dialog.m_backdropTimer.interval().count(),
+                 QtGlassFlowScene::displayFrameInterval(dialog.screen()).count());
         dialog.showMinimized();
         QTRY_VERIFY(dialog.isMinimized());
-        QTRY_VERIFY(!clocks.first()->isRunning());
-        const quint64 ticks = dialog.property("settingsVSyncTicks").toULongLong();
+        QTRY_VERIFY(!dialog.m_backdropTimer.isActive());
+        const quint64 ticks = dialog.property("settingsBackdropTicks").toULongLong();
         QTest::qWait(120);
-        QCOMPARE(dialog.property("settingsVSyncTicks").toULongLong(), ticks);
+        QCOMPARE(dialog.property("settingsBackdropTicks").toULongLong(), ticks);
         dialog.showNormal();
-        QTRY_VERIFY(clocks.first()->isRunning());
-        QTRY_VERIFY_WITH_TIMEOUT(dialog.property("settingsVSyncTicks").toULongLong() > ticks, 2000);
+        QTRY_VERIFY(dialog.m_backdropTimer.isActive());
+        QTRY_VERIFY_WITH_TIMEOUT(dialog.property("settingsBackdropTicks").toULongLong() > ticks, 2000);
     }
 
     void settingsWindowPerformance() {
@@ -9678,7 +12232,7 @@ private slots:
             };
             const auto footprint = [&](const char* state) {
                 const double before = cpuTime();
-                const auto ticks = dialog->property("settingsVSyncTicks").toULongLong();
+                const auto ticks = dialog->property("settingsBackdropTicks").toULongLong();
                 const auto frames = dialog->property("settingsBackdropFrames").toULongLong();
                 QElapsedTimer wall; wall.start();
                 QTest::qWait(2000);
@@ -9687,7 +12241,7 @@ private slots:
                 qInfo() << state << "cpu_ms_per_second" << (cpuTime() - before) * 1000 / wall.elapsed()
                     << "private_bytes" << quint64(memory.PrivateUsage)
                     << "working_set_bytes" << quint64(memory.WorkingSetSize)
-                    << "ticks" << dialog->property("settingsVSyncTicks").toULongLong() - ticks
+                    << "ticks" << dialog->property("settingsBackdropTicks").toULongLong() - ticks
                     << "backgrounds" << dialog->property("settingsBackdropFrames").toULongLong() - frames;
             };
             footprint("settings_stationary");
@@ -9917,7 +12471,14 @@ private slots:
         dialog.grab().save("artifacts/settings-live-drag.png");
     }
 
-    void settingsVSyncKeepsFramesDuringContinuousMovement() {
+    void desktopShellVSyncExcludesWidgetCards() {
+        ShellSurface panel(QStringLiteral("desktopVSyncProbe"));
+        QCOMPARE(panel.format().swapInterval(), 1);
+        DesktopWidget card(nullptr, DesktopWidget::CardKind::Clock, false, QStringLiteral("vsync-card"));
+        QCOMPARE(card.format().swapInterval(), 0);
+    }
+
+    void settingsBackdropKeepsFramesDuringContinuousMovement() {
         ColorWindow background;
         background.setGeometry(QGuiApplication::primaryScreen()->availableGeometry());
         background.show();
@@ -9928,9 +12489,6 @@ private slots:
         auto close = qScopeGuard([&] { dialog.reject(); });
         QVERIFY(QTest::qWaitForWindowExposed(&dialog));
         QTRY_VERIFY_WITH_TIMEOUT(dialog.property("settingsBackdropFrames").toULongLong() > 0, 4000);
-#ifdef Q_OS_WIN
-        QTRY_VERIFY_WITH_TIMEOUT(dialog.property("settingsVSyncActive").toBool(), 2000);
-#endif
         auto* region = dialog.findChild<QWidget*>("settingsToolbar");
         QVERIFY(region);
         const QPoint local(100, region->height() / 2), anchor = region->mapToGlobal(local);
@@ -9958,20 +12516,18 @@ private slots:
         motion.start(1);
         animation.start(20);
         QTest::qWait(2000);
+        QTRY_VERIFY_WITH_TIMEOUT(moves > 100, 2000);
         const quint64 submitted = dialog.property("settingsBackdropFrames").toULongLong() - before;
         motion.stop(); animation.stop();
         mouse(*region, QEvent::MouseButtonRelease, region->mapFromGlobal(global), global, Qt::LeftButton, Qt::NoButton);
-        qInfo() << "Continuous drag moves:" << moves << "presented backgrounds:" << submitted
-                << "DWM synced:" << dialog.property("settingsVSyncActive").toBool();
-        QVERIFY(moves > 100);
+        qInfo() << "Continuous drag moves:" << moves << "presented backgrounds:" << submitted;
         QVERIFY2(submitted >= 10, "Continuous mouse movement starved background presentation");
-        dialog.grab().save("artifacts/settings-vsync-continuous-drag.png");
         dialog.hide();
-        const quint64 ticks = dialog.property("settingsVSyncTicks").toULongLong();
+        const quint64 ticks = dialog.property("settingsBackdropTicks").toULongLong();
         QTest::qWait(80);
-        QCOMPARE(dialog.property("settingsVSyncTicks").toULongLong(), ticks);
+        QCOMPARE(dialog.property("settingsBackdropTicks").toULongLong(), ticks);
         dialog.show();
-        QTRY_VERIFY_WITH_TIMEOUT(dialog.property("settingsVSyncTicks").toULongLong() > ticks, 2000);
+        QTRY_VERIFY_WITH_TIMEOUT(dialog.property("settingsBackdropTicks").toULongLong() > ticks, 2000);
     }
 
     void customWidgetValidationAndImportExport() {
@@ -10055,9 +12611,32 @@ private slots:
         QVERIFY(gallery);
         gallery->hide();
         QPointer<DesktopWidget> guardedCard(card);
-        card->removeFromDesktop();
-        QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
-        QVERIFY(!guardedCard);
+        QVERIFY(QTest::qWaitForWindowExposed(card));
+        QTRY_VERIFY(card->windowOpacity() > .99);
+        const auto desktopCardGhosts = [card] {
+            const auto windows = QApplication::topLevelWidgets();
+            return std::count_if(windows.begin(), windows.end(), [card](QWidget *window) {
+                return window->objectName() == QStringLiteral("windowClosingFrame")
+                    && window->geometry() == card->geometry();
+            });
+        };
+        DesktopWidget::toggleWidgetVisibility();
+        QVERIFY(!card->isVisible());
+        QCOMPARE(desktopCardGhosts(), 0);
+        DesktopWidget::toggleWidgetVisibility();
+        QTRY_VERIFY(card->windowOpacity() > .99);
+        QContextMenuEvent context(QContextMenuEvent::Mouse, card->rect().center(),
+                                  card->mapToGlobal(card->rect().center()));
+        QApplication::sendEvent(card, &context);
+        auto *menu = qobject_cast<QMenu *>(QApplication::activePopupWidget());
+        QVERIFY(menu);
+        const auto actions = menu->actions();
+        const auto remove = std::find_if(actions.cbegin(), actions.cend(), [](QAction *action) {
+            return action->text() == QStringLiteral("移除此小组件");
+        });
+        QVERIFY(remove != actions.cend());
+        QTest::mouseClick(menu, Qt::LeftButton, {}, menu->actionGeometry(*remove).center());
+        QTRY_VERIFY(!guardedCard);
         QVERIFY(DesktopWidget::desktopInstances().isEmpty());
         QCOMPARE(DesktopWidget::m_trayIcon, tray);
         QVERIFY(gallery);
@@ -11064,7 +13643,7 @@ private slots:
             QCOMPARE(file.write("actual contents"), qint64(15));
         }
         FinderHost host;
-        QVERIFY(host.open(directory.path(), false));
+        QVERIFY(host.open(directory.filePath("target"), false));
         QQuickWindow* window = nullptr;
         for (auto* candidate : QGuiApplication::allWindows())
             if (candidate->objectName() == "finderWindow" && candidate->property("desktopApplicationId").toString() == "builtin:finder")
@@ -11077,14 +13656,32 @@ private slots:
         const auto copy = QUrl::fromLocalFile(directory.filePath("source/copy.txt")).toString();
         const auto move = QUrl::fromLocalFile(directory.filePath("source/move.txt")).toString();
         QCOMPARE(native->preferredTransferAction({copy}, target), int(Qt::MoveAction));
-        QVERIFY(native->transferItems({copy}, target, Qt::CopyAction));
+        auto *browser = window->findChild<QQuickItem *>("fileBrowser");
+        QVERIFY(browser);
+        const QPoint point = browser->mapToScene(QPointF(browser->width() / 2, browser->height() / 2)).toPoint();
+        const auto drop = [&](const QString &file, Qt::KeyboardModifier modifier) {
+            QMimeData mime;
+            mime.setUrls({QUrl(file)});
+            const auto actions = Qt::CopyAction | Qt::MoveAction;
+            QDragEnterEvent enter(point, actions, &mime, Qt::LeftButton, modifier);
+            QCoreApplication::sendEvent(window, &enter);
+            if (!enter.isAccepted())
+                return Qt::IgnoreAction;
+            QDropEvent event(point, actions, &mime, Qt::LeftButton, modifier);
+            QCoreApplication::sendEvent(window, &event);
+            return event.isAccepted() ? event.dropAction() : Qt::IgnoreAction;
+        };
+        QCOMPARE(drop(copy, Qt::ControlModifier), Qt::CopyAction);
+        QVERIFY(!QFileInfo::exists(directory.filePath("target/copy.txt")));
+        QTRY_VERIFY(QFileInfo::exists(directory.filePath("target/copy.txt")));
         QVERIFY(QFileInfo::exists(directory.filePath("source/copy.txt")));
         QFile copied(directory.filePath("target/copy.txt"));
         QVERIFY(copied.open(QIODevice::ReadOnly));
         QCOMPARE(copied.readAll(), QByteArray("actual contents"));
         copied.close();
-        QVERIFY(native->transferItems({move}, target, Qt::MoveAction));
-        QVERIFY(!QFileInfo::exists(directory.filePath("source/move.txt")));
+        QCOMPARE(drop(move, Qt::ShiftModifier), Qt::CopyAction);
+        QVERIFY(QFileInfo::exists(directory.filePath("source/move.txt")));
+        QTRY_VERIFY(!QFileInfo::exists(directory.filePath("source/move.txt")));
         QFile moved(directory.filePath("target/move.txt"));
         QVERIFY(moved.open(QIODevice::ReadOnly));
         QCOMPARE(moved.readAll(), QByteArray("actual contents"));
@@ -11653,7 +14250,36 @@ private slots:
         QVERIFY(tab->setProperty("searchText", ""));
         QTRY_COMPARE(filter->count(), 2);
         QVERIFY(!filter->searching());
-        QVERIFY(tab->setProperty("searchText", "[match]"));
+        QFile content(directory.filePath("content-only.txt"));
+        QVERIFY(content.open(QIODevice::WriteOnly));
+        content.write("fireglenworks");
+        QVERIFY(content.flush());
+        const QDateTime created = QDate(2024, 2, 29).startOfDay().addSecs(3600);
+        QVERIFY(content.setFileTime(created, QFileDevice::FileBirthTime));
+        QVERIFY(content.setFileTime(created.addDays(2), QFileDevice::FileModificationTime));
+        content.close();
+        QVERIFY(tab->setProperty("searchText", "fireglenworks"));
+        QTRY_VERIFY(!filter->searching());
+        QCOMPARE(filter->count(), 1);
+        QCOMPARE(filter->get(0, "fileName").toString(), QStringLiteral("content-only.txt"));
+
+        QVERIFY(tab->setProperty("searchText", "content fireglenworks"));
+        QTRY_VERIFY(!filter->searching());
+        QCOMPARE(filter->count(), 1);
+        QCOMPARE(filter->get(0, "fileName").toString(), QStringLiteral("content-only.txt"));
+
+        QVERIFY(tab->setProperty("searchText", "name:content AND content:fireglenworks"));
+        QTRY_VERIFY(!filter->searching());
+        QCOMPARE(filter->count(), 1);
+        QCOMPARE(filter->get(0, "fileName").toString(), QStringLiteral("content-only.txt"));
+
+        QVERIFY(tab->setProperty("searchText", "created:2024/02/29 NOT modified:2024-02-29 content:fireglenworks"));
+        QTRY_VERIFY(!filter->searching());
+        QCOMPARE(filter->count(), 1);
+        QCOMPARE(filter->get(0, "fileName").toString(), QStringLiteral("content-only.txt"));
+        QVERIFY(tab->setProperty("searchText", "modified:2024-02-29 name:content"));
+        QTRY_VERIFY(!filter->searching());
+        QCOMPARE(filter->count(), 0);
         window->close();
     }
 
@@ -13008,7 +15634,6 @@ private slots:
 
     void init() {
         DesktopWidget::shutdown(); // Application-owned services must not cross test cases.
-        qApp->setProperty("windowMotionDisabled", true);
         qApp->setProperty("desktopAccent", {});
         AppSettings::discardPendingWrites();
         // 每个测试独立清理显示与交互设置，避免鼠标穿透或实时模式影响后续用例。
@@ -13589,6 +16214,87 @@ private slots:
         QCOMPARE(defaults.materialParameters().noise, LiquidGlassStyle::kNoiseAmount);
     }
 
+    void frostedMaterialSharesBlurAndColorAcrossSurfaces() {
+        using Surface = LiquidGlassStyle::Surface;
+        using Style = LiquidGlassStyle::Style;
+        PipelineProbe scene;
+        scene.setImageAntialiasingEnabled(false);
+        scene.setRenderScale(.75f);
+        scene.resize(160, 120);
+        scene.addGlassObject({}, scene.size());
+        scene.setGlassObjectCornerRadius(0, 14.f);
+        QImage background(scene.size(), QImage::Format_RGB32);
+        for (int y = 0; y < background.height(); ++y)
+            for (int x = 0; x < background.width(); ++x)
+                background.setPixelColor(x, y, (x / 8 + y / 8) % 2 ? QColor(25, 50, 160) : QColor(220, 100, 30));
+        scene.setBackgroundImage(background);
+        auto params = QtGlassFlowScene::styleParameters(Style::Ios18Blur, false);
+        params.refraction = 1.5f; // Stale liquid-glass settings must not affect the flat material.
+        params.noise = 0.f;
+        scene.applyMaterialConfiguration({Style::Ios18Blur, .4f, params});
+        scene.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&scene));
+        for (const bool dark : {false, true}) {
+            scene.setDarkModeEnabled(dark);
+            scene.setLightSurface(false);
+            scene.setLiquidGlassSurface(Surface::Standard);
+            const QImage reference = scene.grabFramebuffer();
+            QVERIFY(!reference.isNull());
+            const QPoint center = reference.rect().center();
+            const QColor expected = reference.pixelColor(center);
+            QCOMPARE(expected.alpha(), 255);
+            QVERIFY(dark ? expected.lightness() < 145 : expected.lightness() > 185);
+            scene.setLightSurface(true);
+            for (const auto surface : {Surface::DesktopCard, Surface::Gallery, Surface::Alert,
+                                       Surface::Dock, Surface::ContextMenu}) {
+                scene.setLiquidGlassSurface(surface);
+                QCOMPARE(scene.grabFramebuffer().pixelColor(center), expected);
+            }
+            scene.setAppKitMenuCompositionEnabled(true);
+            QCOMPARE(scene.grabFramebuffer().pixelColor(center), expected);
+            scene.setAppKitMenuCompositionEnabled(false);
+            scene.setControlCenterCompositionEnabled(true);
+            QCOMPARE(scene.grabFramebuffer().pixelColor(center), expected);
+            scene.setControlCenterCompositionEnabled(false);
+            scene.setNotificationCompositionEnabled(true);
+            QCOMPARE(scene.grabFramebuffer().pixelColor(center), expected);
+            scene.setNotificationCompositionEnabled(false);
+
+            scene.setSpotlightCompositionEnabled(true);
+            scene.applyMaterialConfiguration({Style::Ios18Blur, .4f, params});
+            QCOMPARE(scene.grabFramebuffer().pixelColor(center), expected);
+            QVERIFY(!scene.m_spotlightForegroundFbo);
+            QVERIFY(!scene.m_controlMipsReady);
+            scene.setSpotlightCompositionEnabled(false);
+            scene.applyMaterialConfiguration({Style::Ios18Blur, .4f, params});
+        }
+    }
+
+    void settingsSidebarRoutesFrostedMaterialThroughSharedScene() {
+        AppSettings config;
+        config.setValue("material/style", int(LiquidGlassStyle::Style::Ios18Blur));
+        QVERIFY(config.sync());
+        QWidget host;
+        SettingsBackdrop backdrop(&host);
+        backdrop.resize(140, 100);
+        host.show();
+        QImage source(backdrop.size(), QImage::Format_RGB32);
+        source.fill(QColor(32, 65, 115));
+        backdrop.setBackdrop(source, 6);
+        QVERIFY(backdrop.usesFrostedMaterial());
+        auto* scene = backdrop.findChild<QtGlassFlowScene*>();
+        QVERIFY(scene);
+        QCOMPARE(scene->materialStyle(), LiquidGlassStyle::Style::Ios18Blur);
+        QTRY_VERIFY(scene->frameRevision() > 0);
+        QCOMPARE(backdrop.backdropPixelSize(), source.size());
+
+        config.setValue("material/style", int(LiquidGlassStyle::Style::LiquidGlass));
+        QVERIFY(config.sync());
+        backdrop.setBackdrop(source, 6);
+        QVERIFY(!backdrop.usesFrostedMaterial());
+        QTRY_COMPARE(backdrop.backdropPixelSize(), source.size());
+    }
+
     void ios18BlurStyleUsesFlatFrostMaterial() {
         // 样式编号写入设置后，新场景按样式取默认参数；液态玻璃的常量保持不变。
         AppSettings().setValue("material/style",
@@ -13842,7 +16548,7 @@ private slots:
             const int side = qRound(CardMetrics::gridBaseCell() * scale);
             QCOMPARE(compactSize, QSize(side, side));
             QCOMPARE(wide.height(), compactSize.height());
-            QCOMPARE(wide.width(), compactSize.width() * 2 + WidgetGeometry::gridGapForArea(workArea, scale));
+            QCOMPARE(wide.width(), compactSize.width() * 2 + WidgetGeometry::gridGapForArea({}, scale));
         }
     }
 
@@ -13990,6 +16696,91 @@ private slots:
 #else
         QSKIP("Requires Windows system media sessions");
 #endif
+    }
+
+    void spotlightShapeSetConnectsFacingContoursDuringResize() {
+        PipelineProbe scene;
+        scene.setLiquidGlassSurface(LiquidGlassStyle::Surface::ContextMenu);
+        scene.setSpotlightCompositionEnabled(true);
+        scene.setImageAntialiasingEnabled(false);
+        scene.resize(176, 88);
+        const int left = scene.addGlassObject(QPointF(40, 24), QSizeF(40, 40));
+        const int right = scene.addGlassObject(QPointF(96, 24), QSizeF(40, 40));
+        for (const int index : {left, right}) {
+            scene.setGlassObjectContinuousCorners(index, true);
+            scene.setGlassObjectCornerRadius(index, 20.f);
+        }
+        QImage backdrop(scene.size(), QImage::Format_RGB32);
+        backdrop.fill(QColor(90, 110, 130));
+        scene.setBackgroundImage(backdrop);
+        scene.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&scene));
+        QTRY_VERIFY(scene.frameRevision() > 0);
+        const auto gapAlpha = [&scene] {
+            scene.makeCurrent();
+            const qreal dpr = scene.devicePixelRatioF();
+            GLubyte pixel[4]{};
+            scene.context()->extraFunctions()->glReadPixels(qFloor(88 * dpr),
+                qRound(scene.height() * dpr) - 1 - qFloor(44 * dpr),
+                1, 1, GL_RGBA, GL_UNSIGNED_BYTE, pixel);
+            scene.doneCurrent();
+            return int(pixel[3]);
+        };
+        QCOMPARE(gapAlpha(), 0);
+        auto revision = scene.frameRevision();
+        scene.setSpotlightShapeSmoothness(100.f);
+        QTRY_VERIFY(scene.frameRevision() > revision);
+        QVERIFY(gapAlpha() > 200);
+        revision = scene.frameRevision();
+        scene.setSpotlightShapeSmoothness(0.f);
+        QTRY_VERIFY(scene.frameRevision() > revision);
+        QCOMPARE(gapAlpha(), 0);
+    }
+
+    void spotlightForegroundLensDisplacesInkAndKeepsInteriorStable() {
+        class LensProbe final : public QtGlassFlowScene {
+        public:
+            void paintOverlay(QPainter &painter) override {
+                painter.fillRect(QRect(100, 6, 60, 4), Qt::red);
+                painter.fillRect(QRect(100, 46, 60, 8), Qt::green);
+            }
+        } scene;
+        scene.setLiquidGlassSurface(LiquidGlassStyle::Surface::ContextMenu);
+        scene.setSpotlightCompositionEnabled(true);
+        scene.setImageAntialiasingEnabled(false);
+        scene.resize(260, 100);
+        scene.addGlassObject({}, QSizeF(scene.size()));
+        scene.setGlassObjectCornerRadius(0, 24);
+        scene.setGlassObjectContinuousCorners(0, true);
+        QImage backdrop(scene.size(), QImage::Format_RGB32);
+        backdrop.fill(QColor(92, 92, 92));
+        scene.setBackgroundImage(backdrop);
+        scene.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&scene));
+        QTRY_VERIFY_WITH_TIMEOUT(scene.frameRevision() > 0, 3000);
+        QVERIFY(scene.m_spotlightForegroundFbo);
+        const auto sample = [&scene](int x, int y) {
+            scene.makeCurrent();
+            const auto dpr = scene.devicePixelRatioF();
+            auto *gl = scene.context()->extraFunctions();
+            GLubyte pixel[4]{};
+            gl->glReadPixels(qFloor((x + .5) * dpr),
+                             qRound(scene.height() * dpr) - 1 - qFloor((y + .5) * dpr),
+                             1, 1, GL_RGBA, GL_UNSIGNED_BYTE, pixel);
+            scene.doneCurrent();
+            return QColor(pixel[0], pixel[1], pixel[2], pixel[3]);
+        };
+        const QColor edge = sample(130, 3);
+        QVERIFY(edge.red() > edge.green() + 50);
+        const QColor center = sample(130, 50);
+        QVERIFY(center.green() > 240 && center.red() < 15);
+
+        const quint64 prior = scene.frameRevision();
+        scene.setSpotlightCompositionEnabled(false);
+        QTRY_VERIFY(scene.frameRevision() > prior);
+        QVERIFY(!scene.m_spotlightForegroundFbo);
+        const QColor plainEdge = sample(130, 3);
+        QVERIFY(qAbs(plainEdge.red() - plainEdge.green()) < 20);
     }
 
     void darkGlassSwitchKeepsLightPixelsAndBlurCache() {
@@ -14158,7 +16949,7 @@ private slots:
             AppSettings defaults;
             QCOMPARE(defaults.value("appearance/scale").toDouble(), 1.0);
             QCOMPARE(defaults.value("appearance/darkMode").toBool(), false);
-            QCOMPARE(defaults.value("performance/renderScale").toDouble(), 0.60);
+            QCOMPARE(defaults.value("performance/renderScale").toDouble(), 1.0);
             QVERIFY(!defaults.value("appearance/blurStrength").isValid());
             QVERIFY(!defaults.value("appearance/opacity").isValid());
         }
@@ -14799,12 +17590,13 @@ private slots:
                 widget->setDesktopLayerEnabled(false);
                 widget->setAnimationEnabled(false);
             }
-            const int pitch = qRound(CardMetrics::gridBaseCell() * scale) + gridGapForArea(area, scale);
+            const int cell = DesktopWidget::gridCellForScale(scale, false, area);
+            const int pitch = cell + DesktopWidget::gridGapForArea(area, scale);
             anchor.move(area.center() - QPoint(anchor.width() / 2, anchor.height() / 2));
             anchor.show();
             QVERIFY(QTest::qWaitForWindowExposed(&anchor));
             const QRect bounds = anchor.geometry();
-            const int gap = gridGapForArea(area, scale);
+            const int gap = DesktopWidget::gridGapForArea(area, scale);
             for (int offset : {-1, 0, 1}) {
                 const QPoint positions[] = {
                     {bounds.left() + offset * pitch, bounds.top() - gap - moving.height()},
@@ -14858,8 +17650,8 @@ private slots:
         QScreen* screen = QGuiApplication::primaryScreen();
         QVERIFY(screen);
         const QRect area = screen->availableGeometry();
-        const int cell = qRound(CardMetrics::gridBaseCell() * scale);
-        const int pitch = cell + gridGapForArea(area, scale);
+        const int cell = DesktopWidget::gridCellForScale(scale, false, area);
+        const int pitch = cell + DesktopWidget::gridGapForArea(area, scale);
         const QPoint origin = area.center() - QPoint(pitch * 3 / 2, pitch * 3 / 2);
         DesktopWidget battery(nullptr, Kind::Battery, false, "left-slot-battery", 1);
         DesktopWidget analog(nullptr, Kind::Clock, false, "left-slot-analog", 0);
@@ -14901,12 +17693,11 @@ private slots:
         FirstRunWizard wizard;
         auto* scale = wizard.findChild<QSlider*>();
         const auto boxes = wizard.findChildren<QComboBox*>();
-        auto* live = wizard.findChild<QCheckBox*>();
         auto* welcomeNext = wizard.findChild<QPushButton*>(QStringLiteral("continueButton"));
         auto* scaleNext = wizard.findChild<QPushButton*>(QStringLiteral("primaryButton"));
         auto* start = wizard.findChild<QPushButton*>(QStringLiteral("startButton"));
         auto* welcome = wizard.findChild<QLabel*>(QStringLiteral("welcomeTitle"));
-        QVERIFY(scale && boxes.size() == 1 && live && welcomeNext && scaleNext && start);
+        QVERIFY(scale && boxes.size() == 1 && welcomeNext && scaleNext && start);
         QVERIFY(welcome && welcome->text().contains(QStringLiteral("欢迎使用")));
         QVERIFY(!QFile::exists(AppSettings::filePath()));
         QCOMPARE(wizard.renderScale(), 0.6f);
@@ -14915,7 +17706,6 @@ private slots:
         QVERIFY(wizard.desktopCaptureEnabled());
         QCOMPARE(scale->value(), 100);
         QCOMPARE(boxes.at(0)->currentData().toDouble(), 0.60);
-        QVERIFY(live->isChecked());
         wizard.show();
         QVERIFY(QTest::qWaitForWindowExposed(&wizard));
         QTest::qWait(450);
@@ -14933,7 +17723,6 @@ private slots:
         scaleNext->click();
         QTRY_VERIFY_WITH_TIMEOUT(!scaleNext->isVisible(), 1500);
         boxes.at(0)->setCurrentIndex(3);
-        live->setChecked(true);
         QVERIFY(wizard.grab().save(QStringLiteral("artifacts/first-run-quality.png")));
         QCOMPARE(scale->value(), 85);
         start->click();
@@ -15069,23 +17858,18 @@ private slots:
         auto* quality = wizard.findChild<QComboBox*>();
         QVERIFY(quality);
         for (int index : {0, 1, 3}) {
-            bool glass = false;
-            QTimer::singleShot(0, quality, [&] {
-                auto *popup = dynamic_cast<LiquidGlassMenu *>(QApplication::activePopupWidget());
-                if (!popup) return;
-                auto close = qScopeGuard([&] { popup->close(); });
-                glass = true;
-                QVERIFY(!NativeWindows::isCaptureCandidate(popup->winId()));
-                const auto stack = NativeWindows::snapshot();
-                const int position = NativeWindows::indexOf(stack, popup->winId());
-                QVERIFY(position >= 0 && stack[position].excluded);
-                const auto revision = wizard.frameRevision();
-                background.color = QColor::fromHsv(index * 70, 210, 210);
-                background.update();
-                QTRY_VERIFY_WITH_TIMEOUT(wizard.frameRevision() > revision, 1000);
-            });
             quality->showPopup();
-            QVERIFY(glass);
+            QTRY_VERIFY(dynamic_cast<LiquidGlassMenu *>(QApplication::activePopupWidget()));
+            auto *popup = static_cast<LiquidGlassMenu *>(QApplication::activePopupWidget());
+            QVERIFY(!NativeWindows::isCaptureCandidate(popup->winId()));
+            const auto stack = NativeWindows::snapshot();
+            const int position = NativeWindows::indexOf(stack, popup->winId());
+            QVERIFY(position >= 0 && stack[position].excluded);
+            const auto revision = wizard.frameRevision();
+            background.color = QColor::fromHsv(index * 70, 210, 210);
+            background.update();
+            QTRY_VERIFY_WITH_TIMEOUT(wizard.frameRevision() > revision, 1000);
+            popup->close();
             quality->setCurrentIndex(index);
             QTest::qWait(150);
         }
@@ -15349,7 +18133,13 @@ private slots:
         QVERIFY(!QFile::exists(AppSettings::filePath()));
     }
 
-    void draggingCardHidesApplicationWindowsButKeepsWidgets() {
+    void widgetPlacementHidesOnlyExternalApplicationWindows() {
+#ifdef Q_OS_WIN
+        DesktopNativeFixture fixture;
+        QVERIFY(fixture.start());
+        const HWND external = reinterpret_cast<HWND>(fixture.windows.first());
+        QVERIFY(IsWindowVisible(external));
+#endif
         AppSettings().setValue("appearance/scale", 0.4);
 
         DesktopWidget dragged(nullptr, DesktopWidget::CardKind::Weather, false,
@@ -15383,9 +18173,10 @@ private slots:
         QVERIFY(!hiddenPeer.isVisible());
 #ifdef Q_OS_WIN
         QTRY_VERIFY_WITH_TIMEOUT(
-            !IsWindowVisible(reinterpret_cast<HWND>(applicationWindow.winId())),
+            !IsWindowVisible(external),
             1000);
-        QVERIFY(!IsIconic(reinterpret_cast<HWND>(applicationWindow.winId())));
+        QVERIFY(!IsIconic(external));
+        QVERIFY(IsWindowVisible(reinterpret_cast<HWND>(applicationWindow.winId())));
 #endif
 
         mouse(dragged, QEvent::MouseButtonRelease, {70, 30},
@@ -15394,8 +18185,21 @@ private slots:
         QVERIFY(!hiddenPeer.isVisible());
 #ifdef Q_OS_WIN
         QTRY_VERIFY_WITH_TIMEOUT(
-            IsWindowVisible(reinterpret_cast<HWND>(applicationWindow.winId())),
+            IsWindowVisible(external),
             1000);
+#endif
+
+        // The gallery uses the same policy when opened on its own.
+        WidgetLibraryDialog gallery;
+        gallery.showGallery();
+        QVERIFY(QTest::qWaitForWindowExposed(&gallery));
+#ifdef Q_OS_WIN
+        QTRY_VERIFY(!IsWindowVisible(external));
+        QVERIFY(IsWindowVisible(reinterpret_cast<HWND>(applicationWindow.winId())));
+#endif
+        gallery.hide();
+#ifdef Q_OS_WIN
+        QTRY_VERIFY(IsWindowVisible(external));
 #endif
 
         // 取消和失去焦点应使用相同的窗口恢复路径。
@@ -15407,18 +18211,41 @@ private slots:
         QVERIFY(visiblePeer.isVisible());
 #ifdef Q_OS_WIN
         QTRY_VERIFY_WITH_TIMEOUT(
-            !IsWindowVisible(reinterpret_cast<HWND>(applicationWindow.winId())),
+            !IsWindowVisible(external),
             1000);
-        QVERIFY(!IsIconic(reinterpret_cast<HWND>(applicationWindow.winId())));
+        QVERIFY(!IsIconic(external));
+        QVERIFY(IsWindowVisible(reinterpret_cast<HWND>(applicationWindow.winId())));
 #endif
         QEvent ungrab(QEvent::UngrabMouse);
         QApplication::sendEvent(&dragged, &ungrab);
+        QVERIFY(!dragged.m_dragWindowHiding);
+#ifdef Q_OS_WIN
+        QTRY_VERIFY(IsWindowVisible(external));
+#endif
+
+        // Opening the gallery takes over the active hiding session before ending the drag.
+        const QPoint thirdOrigin = dragged.pos();
+        mouse(dragged, QEvent::MouseButtonPress, {30, 30},
+              thirdOrigin + QPoint(30, 30), Qt::LeftButton, Qt::LeftButton);
+        mouse(dragged, QEvent::MouseMove, {70, 30},
+              thirdOrigin + QPoint(70, 30), Qt::NoButton, Qt::LeftButton);
+        QVERIFY(dragged.m_dragWindowHiding);
+#ifdef Q_OS_WIN
+        QTRY_VERIFY(!IsWindowVisible(external));
+#endif
+        gallery.showGallery();
+        QVERIFY(gallery.m_windowHiding);
+        QVERIFY(!dragged.m_dragWindowHiding);
         QVERIFY(visiblePeer.isVisible());
         QVERIFY(!hiddenPeer.isVisible());
 #ifdef Q_OS_WIN
-        QTRY_VERIFY_WITH_TIMEOUT(
-            IsWindowVisible(reinterpret_cast<HWND>(applicationWindow.winId())),
-            1000);
+        QVERIFY(NativeWindows::isApplicationWindowHidden(fixture.windows.first()));
+        QVERIFY(!IsWindowVisible(external));
+        QVERIFY(IsWindowVisible(reinterpret_cast<HWND>(applicationWindow.winId())));
+#endif
+        gallery.hide();
+#ifdef Q_OS_WIN
+        QTRY_VERIFY_WITH_TIMEOUT(IsWindowVisible(external), 1000);
 #endif
     }
 
@@ -15432,6 +18259,7 @@ private slots:
         QVERIFY(NativeWindows::isCaptureCandidate(background.winId()));
         ColorWindow tool;
         tool.setWindowFlags(Qt::Tool | Qt::FramelessWindowHint | Qt::WindowStaysOnTopHint);
+        tool.setProperty("windowTransitionsExcluded", true);
         tool.color = QColor(20, 40, 220);
         tool.setGeometry(background.geometry());
         tool.show();
@@ -15504,6 +18332,16 @@ private slots:
         const QPoint sample = frame.image.rect().center();
         QVERIFY(frame.valid.contains(sample));
         QVERIFY(frame.image.pixelColor(sample).blue() > 170);
+
+        // An HWND can be registered after the native stack was collected or
+        // after an existing WGC session started. Recheck before reading it.
+        const WId registered = tool.winId();
+        NativeWindows::registerGlassWindow(registered);
+        const auto unregister = qScopeGuard([registered] { NativeWindows::unregisterGlassWindow(registered); });
+        QVERIFY(!NativeWindows::isCaptureCandidate(registered));
+        const auto recomposed = DesktopCapture::grab(glass.geometry(), 1, glass.winId());
+        QVERIFY(recomposed.valid.contains(sample));
+        QVERIFY(recomposed.image.pixelColor(sample).red() > 170);
         QCOMPARE(captureFirstChanceExceptions.load(), 0);
 #else
         QSKIP("Requires Windows Graphics Capture");
@@ -15616,77 +18454,47 @@ private slots:
         QVERIFY(!glass.dragging());
     }
 
-    void desktopDragUsesSameWorkWithLiveOnAndOff() {
-        DesktopDragGlass lower;
-        DesktopDragGlass moving;
-        TestGlass panel;
+    void desktopDragCapturesLiveWindowsWithEitherIdleMode() {
+        ColorWindow background;
         const QPoint center = QGuiApplication::primaryScreen()->availableGeometry().center();
-        panel.setLiveBackdropEnabled(true, false);
-        panel.move(center + QPoint(110, 10));
-        panel.show();
-        QVERIFY(QTest::qWaitForWindowExposed(&panel));
-        lower.move(center - QPoint(110, 70));
-        moving.move(center - QPoint(30, 45));
-        lower.show();
+        background.setGeometry(QRect(center - QPoint(320, 220), QSize(640, 440)));
+        background.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&background));
+
+        ToggleLiveGlass moving;
+        moving.move(center - QPoint(90, 55));
         moving.show();
         moving.raise();
         QVERIFY(QTest::qWaitForWindowExposed(&moving));
         for (const bool live : {false, true}) {
-            lower.setLiveBackdropEnabled(live);
-            moving.setLiveBackdropEnabled(live);
+            moving.setLiveBackdropEnabled(live, false);
+            QTRY_VERIFY_WITH_TIMEOUT(!moving.m_lastCompositedBackdrop.isNull(), 6000);
+            background.color = QColor(30, 210, 45);
+            background.repaint();
             const QPoint origin = moving.pos();
+            const quint64 before = moving.m_captureRequestsSubmitted;
             mouse(moving, QEvent::MouseButtonPress, {30, 30}, origin + QPoint(30, 30),
                   Qt::LeftButton, Qt::LeftButton);
             mouse(moving, QEvent::MouseMove, {60, 30}, origin + QPoint(60, 30),
                   Qt::NoButton, Qt::LeftButton);
             QVERIFY(moving.dragging());
-            QTest::qWait(150);
-            QCOMPARE(lower.m_backdropTimer->interval(), 10000);
-            QCOMPARE(moving.m_backdropTimer->interval(), moving.activeDisplayInterval());
-            // 按下鼠标前已排队的 WGC 请求允许完成，拖动期间不能继续补充。
-            QTRY_VERIFY_WITH_TIMEOUT(!moving.m_capturesInFlight && !lower.m_capturesInFlight, 2000);
-            const quint64 lowerRevision = lower.frameRevision();
-            const quint64 movingRevision = moving.frameRevision();
-            const quint64 panelRequests = panel.m_captureRequestsSubmitted;
-            int steps = 0;
-            QTimer movement;
-            movement.setInterval(moving.activeDisplayInterval());
-            connect(&movement, &QTimer::timeout, &moving, [&]() {
-                mouse(moving, QEvent::MouseMove, {60, 30},
-                    origin + QPoint(60 + (++steps % 24), 30), Qt::NoButton, Qt::LeftButton);
-            });
-            movement.start();
-            QTest::qWait(700);
-            movement.stop();
-            qInfo() << "Drag live=" << live << "frames=" << moving.frameRevision() - movingRevision
-                    << "peer frames=" << lower.frameRevision() - lowerRevision;
-            QCOMPARE(lower.frameRevision(), lowerRevision);
-            QVERIFY(moving.frameRevision() > movingRevision + 10);
-            QVERIFY(panel.m_captureRequestsSubmitted > panelRequests);
-            QVERIFY(!moving.m_capturesInFlight);
+            QVERIFY(!moving.m_lastCompositedBackdrop.isNull());
+            QVERIFY(background.isVisible());
+            QCOMPARE(moving.m_backdropTimer->interval().count(), moving.displayFrameInterval(moving.screen()).count());
+            QTRY_VERIFY(moving.m_captureRequestsSubmitted > before);
+            const auto sampledColor = [&] {
+                const auto &image = moving.m_lastCompositedBackdrop;
+                return image.isNull() ? QColor() : image.pixelColor(image.rect().center());
+            };
+            QTRY_COMPARE_WITH_TIMEOUT(sampledColor(), background.color, 6000);
+
+            background.color = QColor(40, 55, 215);
+            background.repaint();
+            QTRY_COMPARE_WITH_TIMEOUT(sampledColor(), background.color, 6000);
             mouse(moving, QEvent::MouseButtonRelease, {60, 30}, moving.pos() + QPoint(60, 30),
                   Qt::LeftButton, Qt::NoButton);
-            QCOMPARE(lower.m_backdropTimer->interval(), live ? qMax(100, lower.activeDisplayInterval()) : 10000);
-            QTest::qWait(150);
+            QVERIFY(!moving.dragging());
         }
-        lower.setLiveBackdropEnabled(false);
-        moving.setLiveBackdropEnabled(false);
-        auto removed = std::make_unique<DesktopDragGlass>();
-        lower.setLiveBackdropEnabled(true);
-        removed->move(center);
-        removed->show();
-        removed->raise();
-        QVERIFY(QTest::qWaitForWindowExposed(removed.get()));
-        mouse(*removed, QEvent::MouseButtonPress, {30, 30}, center + QPoint(30, 30),
-              Qt::LeftButton, Qt::LeftButton);
-        mouse(*removed, QEvent::MouseMove, {60, 30}, center + QPoint(60, 30),
-              Qt::NoButton, Qt::LeftButton);
-        QVERIFY(removed->dragging());
-        QCOMPARE(lower.m_backdropTimer->interval(), 10000);
-        removed.reset();
-        QCOMPARE(lower.m_backdropTimer->interval(), qMax(100, lower.activeDisplayInterval()));
-        QVERIFY(lower.m_frameListenerActive);
-        lower.setLiveBackdropEnabled(false);
     }
 
     void systemScreenshotModeIncludesGlassWithoutFeedback() {
@@ -16198,14 +19006,14 @@ private slots:
 
         ToggleLiveGlass glass;
         glass.setLiveBackdropEnabled(false);
-        QCOMPARE(glass.m_backdropTimer->interval(), 10000);
+        QCOMPARE(glass.m_backdropTimer->interval().count(), std::chrono::nanoseconds(std::chrono::seconds(10)).count());
         glass.move(background.pos() + QPoint(180, 120));
         glass.show();
         glass.raise();
         QVERIFY(QTest::qWaitForWindowExposed(&glass));
 
         glass.setLiveBackdropEnabled(true);
-        QCOMPARE(glass.m_backdropTimer->interval(), qMax(100, glass.activeDisplayInterval()));
+        QCOMPARE(glass.m_backdropTimer->interval().count(), glass.displayFrameInterval(glass.screen()).count());
         QVERIFY(glass.m_frameListenerActive);
         QVERIFY(glass.m_backdropTimer->isActive());
         QColor observed;
@@ -16223,6 +19031,66 @@ private slots:
                 && qAbs(observed.green() - color.green()) < 60
                 && qAbs(observed.blue() - color.blue()) < 60), 3000);
         }
+    }
+
+    void partiallyOffscreenGlassKeepsUpdatingItsBackdrop_data() {
+        QTest::addColumn<bool>("finder");
+        QTest::newRow("shared") << false;
+        QTest::newRow("finder") << true;
+    }
+
+    void partiallyOffscreenGlassKeepsUpdatingItsBackdrop() {
+#ifdef Q_OS_WIN
+        QFETCH(bool, finder);
+        const QRect display = QGuiApplication::primaryScreen()->geometry();
+        ColorWindow background;
+        background.setGeometry(display);
+        background.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&background));
+
+        const QRect bounds(display.left() - 50, display.center().y(), 200, 140);
+        std::unique_ptr<QtGlassFlowScene> glass;
+        if (finder) {
+            auto sidebar = std::make_unique<WidgetGlass>();
+            sidebar->setWindowFlags(Qt::Tool | Qt::FramelessWindowHint | Qt::WindowStaysOnTopHint
+                | Qt::WindowDoesNotAcceptFocus | Qt::WindowTransparentForInput);
+            sidebar->fit(bounds, 0);
+            glass = std::move(sidebar);
+        } else {
+            glass = std::make_unique<TestGlass>();
+            glass->setGeometry(bounds);
+        }
+        glass->show();
+        glass->raise();
+        QVERIFY(QTest::qWaitForWindowExposed(glass.get()));
+        QVERIFY(!display.contains(glass->geometry()));
+        const auto sample = [&] {
+            const QImage& image = glass->m_bgImage;
+            return image.isNull() ? QColor{} : image.pixelColor(image.rect().center());
+        };
+        QTRY_VERIFY_WITH_TIMEOUT(sample().red() > 160 && sample().green() < 70, 3000);
+        background.color = QColor(30, 180, 60);
+        background.update();
+        QTRY_VERIFY_WITH_TIMEOUT(sample().red() < 70 && sample().green() > 130, 3000);
+#endif
+    }
+
+    void stationaryGlassKeepsPollingAtDisplayCadenceWithoutNotifications() {
+        ToggleLiveGlass glass;
+        glass.m_frameNotificationsEnabled = false;
+        glass.setLiveBackdropEnabled(true, false);
+        glass.move(glass.screen()->availableGeometry().center());
+        glass.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&glass));
+        QCOMPARE(glass.m_backdropTimer->interval().count(),
+                 glass.displayFrameInterval(glass.screen()).count());
+        QTest::qWait(500);
+        const auto requests = glass.m_captureRequestsSubmitted;
+        QTRY_VERIFY_WITH_TIMEOUT(glass.m_captureRequestsSubmitted >= requests + 5, 900);
+        QCOMPARE(glass.m_backdropTimer->interval().count(),
+                 glass.displayFrameInterval(glass.screen()).count());
+        glass.hide();
+        QVERIFY(!glass.m_backdropTimer->isActive());
     }
 
     void stationaryLiveRenderingIsDrivenByBackgroundChanges() {
@@ -16399,6 +19267,11 @@ private slots:
             glass->show();
             glass->raise();
             QVERIFY(QTest::qWaitForWindowExposed(glass.get()));
+            if (cycle == 6) {
+                background.hide();
+                background.show();
+                glass->raise();
+            }
             background.resize(cycle % 2 ? QSize(620, 440) : QSize(680, 500));
             background.color = cycle % 2 ? QColor(20, 205, 45) : QColor(210, 35, 25);
             background.repaint();
@@ -16929,8 +19802,8 @@ private slots:
     }
 
     void libraryRepeatedFilteringAndIdlePerformance() {
-        AppSettings().setValue("appearance/liveBackdrop", false);
         WidgetLibraryDialog library;
+        library.setLiveBackdropEnabled(false, false);
         library.prepareBackdrop();
         library.show();
         QVERIFY(QTest::qWaitForWindowExposed(&library));
@@ -16955,10 +19828,11 @@ private slots:
         qInfo() << "gallery_filter_ms_median" << searchTimes.at(searchTimes.size() / 2)
             << "p95" << searchTimes.at(qMin(searchTimes.size() - 1, qsizetype(searchTimes.size() * .95)));
         library.m_search->clear();
-        QTest::qWait(300);
-        const auto revision = library.frameRevision();
+        QTRY_VERIFY(!library.m_renderTimer.isActive());
+        QTRY_COMPARE(library.m_liveCapturesInFlight, 0);
+        const auto samples = library.m_liveBackdropSamples;
         QTest::qWait(250);
-        QCOMPARE(library.frameRevision(), revision);
+        QCOMPARE(library.m_liveBackdropSamples, samples);
         QVERIFY(!library.m_liveBackdropTimer.isActive());
         library.hide();
         const auto hiddenRevision = library.frameRevision();
@@ -16966,32 +19840,23 @@ private slots:
         QCOMPARE(library.frameRevision(), hiddenRevision);
     }
 
-    void libraryHonorsGlobalLiveBackdropSetting() {
+    void libraryKeepsDisplayCadenceWithLegacyBackdropSetting() {
         AppSettings().setValue(QStringLiteral("appearance/liveBackdrop"), false);
-        WidgetLibraryDialog staticLibrary;
-        QVERIFY(!staticLibrary.liveBackdropEnabled());
-        QCOMPARE(staticLibrary.m_blurRadius, LiquidGlassStyle::kBlurRadius);
-        QCOMPARE(staticLibrary.glassOpacity(), 1.0f);
-        staticLibrary.prepareBackdrop();
-        staticLibrary.show();
-        QVERIFY(QTest::qWaitForWindowExposed(&staticLibrary));
+        WidgetLibraryDialog library;
+        QVERIFY(library.liveBackdropEnabled());
+        QCOMPARE(library.m_blurRadius, LiquidGlassStyle::kBlurRadius);
+        QCOMPARE(library.glassOpacity(), 1.0f);
+        library.prepareBackdrop();
+        library.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&library));
+        QTRY_VERIFY_WITH_TIMEOUT(library.m_liveBackdropTimer.isActive(), 1000);
+        QCOMPARE(library.m_liveBackdropTimer.interval().count(),
+                 library.displayFrameInterval(library.screen()).count());
         QTest::qWait(400);
-        QVERIFY(!staticLibrary.m_liveBackdropTimer.isActive());
-        staticLibrary.hide();
-
-        AppSettings().setValue(QStringLiteral("appearance/liveBackdrop"), true);
-        WidgetLibraryDialog liveLibrary;
-        QVERIFY(liveLibrary.liveBackdropEnabled());
-        liveLibrary.prepareBackdrop();
-        liveLibrary.show();
-        QVERIFY(QTest::qWaitForWindowExposed(&liveLibrary));
-        QTRY_VERIFY_WITH_TIMEOUT(liveLibrary.m_liveBackdropTimer.isActive(), 1000);
-        const int interval = liveLibrary.m_liveBackdropTimer.interval();
-        QVERIFY(interval == liveLibrary.activeDisplayInterval()
-                || interval == qMax(1, liveLibrary.activeDisplayInterval() / 2)
-                || interval == qMax(100, liveLibrary.activeDisplayInterval()));
-        liveLibrary.hide();
-        AppSettings().setValue(QStringLiteral("appearance/liveBackdrop"), false);
+        QCOMPARE(library.m_liveBackdropTimer.interval().count(),
+                 library.displayFrameInterval(library.screen()).count());
+        library.hide();
+        QVERIFY(!library.m_liveBackdropTimer.isActive());
     }
 
     void libraryLiveBackdropFollowsAnimatedWindow() {
@@ -17197,6 +20062,93 @@ private slots:
         QVERIFY2(largestDifference > 70, qPrintable(QString::number(largestDifference)));
     }
 
+    void dockBackdropFollowsWindowContentWithoutPointerMovement_data() {
+        QTest::addColumn<bool>("partiallyCapturable");
+        QTest::addColumn<bool>("registeredBackdrop");
+        QTest::newRow("full") << false << false;
+        QTest::newRow("partial") << true << false;
+        QTest::newRow("registered") << false << true;
+    }
+
+    void dockBackdropFollowsWindowContentWithoutPointerMovement() {
+#ifdef Q_OS_WIN
+        QFETCH(bool, partiallyCapturable);
+        QFETCH(bool, registeredBackdrop);
+        auto *prefs = ShellPreferences::instance();
+        QVERIFY(prefs->setValue("shell/dock/enabled", false));
+        QVERIFY(prefs->setValue("shell/dock/autoHide", false));
+        QVERIFY(prefs->setValue("shell/dock/position", 0));
+        ApplicationCatalog apps(nullptr, false);
+        WindowModel windows;
+        DockWindow dock(&apps, &windows, [](const QString &) {});
+        ColorWindow background;
+        background.setGeometry(QGuiApplication::primaryScreen()->geometry());
+        background.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&background));
+        QVERIFY(prefs->setValue("shell/dock/enabled", true));
+        QVERIFY(QTest::qWaitForWindowExposed(&dock));
+        const QRect area = dock.backdropCaptureArea();
+        const QPoint point = dock.mapToGlobal(dock.m_shelf.center().toPoint());
+        QVERIFY(area.contains(point));
+        QVERIFY(area.width() < dock.frameGeometry().width());
+        QCOMPARE(dock.m_backdropTimer->interval().count(), dock.displayFrameInterval(dock.screen()).count());
+
+        const auto sampled = [&] {
+            const auto& image = dock.m_lastCompositedBackdrop;
+            const auto& bounds = dock.m_lastBackdropRect;
+            const QPoint local = dock.mapFromGlobal(point);
+            if (image.isNull() || !bounds.contains(local))
+                return QColor{};
+            const QPoint offset = local - bounds.topLeft();
+            return image.pixelColor(offset.x() * image.width() / bounds.width(),
+                                    offset.y() * image.height() / bounds.height());
+        };
+        QTRY_VERIFY_WITH_TIMEOUT(sampled().red() > 160 && sampled().green() < 70, 3000);
+        QTRY_VERIFY(dock.hasCompleteFrame());
+        ColorWindow tool;
+        WId registered = 0;
+        const auto unregister = qScopeGuard([&] { NativeWindows::unregisterGlassWindow(registered); });
+        if (partiallyCapturable || registeredBackdrop) {
+            // A tool-only HWND blocks one side of the capture. The remainder
+            // must reach the shader even when complete coverage is impossible.
+            tool.setWindowFlags(Qt::Tool | Qt::FramelessWindowHint | Qt::WindowStaysOnTopHint);
+            tool.setProperty("windowTransitionsExcluded", true);
+            tool.setGeometry(registeredBackdrop ? area
+                : QRect(QPoint(point.x() + area.width() / 8, area.top()), area.bottomRight()));
+            if (registeredBackdrop) {
+                registered = tool.winId();
+                NativeWindows::registerGlassWindow(registered);
+            }
+            tool.show();
+            QVERIFY(QTest::qWaitForWindowExposed(&tool));
+            dock.raise();
+            NativeWindows::invalidate();
+            QVERIFY(!NativeWindows::isCaptureCandidate(tool.winId()));
+            const auto stack = NativeWindows::snapshot();
+            const int toolIndex = NativeWindows::indexOf(stack, tool.winId());
+            QVERIFY(NativeWindows::indexOf(stack, dock.winId()) < toolIndex);
+            QVERIFY(toolIndex < NativeWindows::indexOf(stack, background.winId()));
+            if (partiallyCapturable) {
+                const auto frame = DesktopCapture::grab(area, dock.devicePixelRatioF() * dock.requiredBackdropScale(), dock.winId());
+                QVERIFY(!frame.valid.isEmpty());
+                QVERIFY(frame.valid != QRegion(frame.image.rect()));
+            }
+        }
+        QTRY_VERIFY_WITH_TIMEOUT(!dock.m_tick.isActive(), 1500);
+        const QImage initialRender = dock.surfaceSnapshot();
+        QVERIFY(!initialRender.isNull());
+        ColorWindow& changingBackdrop = registeredBackdrop ? tool : background;
+        changingBackdrop.color = QColor(20, 180, 65);
+        changingBackdrop.repaint();
+        QTRY_VERIFY_WITH_TIMEOUT(sampled().red() < 70 && sampled().green() > 130, 3000);
+        QTRY_VERIFY_WITH_TIMEOUT(dock.surfaceSnapshot() != initialRender, 1000);
+        if (registeredBackdrop) {
+            tool.hide();
+            QTRY_VERIFY_WITH_TIMEOUT(sampled().red() > 160 && sampled().green() < 70, 1500);
+        }
+#endif
+    }
+
     void dockShelfBackdropScaleKeepsNativeOutput() {
         QtGlassFlowScene dock;
         dock.resize(320, 192);
@@ -17211,7 +20163,7 @@ private slots:
 
         const qreal dpr = dock.devicePixelRatioF();
         const QSize nativeSize(qRound(dock.width() * dpr), qRound(dock.height() * dpr));
-        const QSize dockBackdropSize(qRound(nativeSize.width() * 0.25), qRound(nativeSize.height() * 0.25));
+        const QSize dockBackdropSize(qRound(nativeSize.width() * .5), qRound(nativeSize.height() * .5));
         for (float quality : {0.6f, 1.5f}) {
             dock.setRenderScale(quality);
             QCOMPARE(dock.grabFramebuffer().size(), nativeSize);
@@ -17228,6 +20180,10 @@ private slots:
     }
 
     void dockShelfSamplesOutsideHostWithoutMovingItsContour() {
+        auto *accessibility = VisualAccessibility::instance();
+        const auto system = accessibility->m_state;
+        const auto restore = qScopeGuard([&] { accessibility->m_state = system; });
+        accessibility->m_state.increasedContrast = false;
         LiquidGlassWidget dock;
         dock.setDesktopCaptureEnabled(false);
         dock.setDesktopLayerEnabled(false);
@@ -17253,18 +20209,36 @@ private slots:
         QVERIFY(captureArea.top() < frame.top());
         QVERIFY(screen->geometry().contains(captureArea));
 
+        dock.setLiquidGlassTransparency(1.f);
+        const int blurMargin = dock.backdropSamplingMargin();
         dock.setRefractionPower(LiquidGlassStyle::kRefractionPower);
-        const auto refraction = LiquidGlassStyle::dockRefraction(92, LiquidGlassStyle::kRefractionPower, false);
-        const auto darkRefraction = LiquidGlassStyle::dockRefraction(92, LiquidGlassStyle::kRefractionPower, true);
-        QVERIFY(refraction.innerHeight > darkRefraction.innerHeight);
-        QVERIFY(refraction.innerAmount < darkRefraction.innerAmount);
-        QCOMPARE(refraction.outerAmount, darkRefraction.outerAmount);
-        QCOMPARE(dock.backdropSamplingMargin(),
-                 qCeil((qCeil(4.0f * 0.25f * 1.95f * 3.0f) * 2 + 1)
-                              / (dock.devicePixelRatioF() * 0.25f) + refraction.outerAmount));
-        const auto capped = LiquidGlassStyle::dockRefraction(400, LiquidGlassStyle::kRefractionPower, false);
-        QCOMPARE(capped.innerHeight, 20.0f);
-        QCOMPARE(capped.innerAmount, -60.0f);
+        const auto optics = dock.dockGlassOptics();
+        QCOMPARE(optics.innerHeight, 13.28f);
+        QCOMPARE(optics.innerAmount, -29.88f);
+        QCOMPARE(optics.outerOpacity, .2f);
+        QCOMPARE(optics.blurOpacities[1], .5f);
+        QVERIFY(dock.backdropSamplingMargin() >= blurMargin + qFloor(qAbs(optics.innerAmount)));
+        const auto contrast = LiquidGlassStyle::dockGlassOptics(LiquidGlassStyle::kRefractionPower,
+            LiquidGlassStyle::kBlurRadius, 1.f, true, true);
+        QCOMPARE(contrast.blurRadius, 1.5f);
+        QCOMPARE(contrast.innerAmount, optics.innerAmount);
+        QCOMPARE(contrast.blurOpacities[1], .5f);
+        QCOMPARE(contrast.face.white, .65f);
+        QCOMPARE(optics.highlightSpread, 1.523526993f);
+        QCOMPARE(contrast.highlightOpacity, .75f);
+        QCOMPARE(optics.shadowOpacity, 0.f);
+        const auto tooltip = LiquidGlassStyle::dockGlassOptics(LiquidGlassStyle::kRefractionPower,
+            LiquidGlassStyle::kBlurRadius, 1.f, true, false,
+            LiquidGlassStyle::DockGlassKind::RoundLabel);
+        QCOMPARE(tooltip.highlightSpread, 1.396263402f);
+        QCOMPARE(tooltip.shadowOpacity, .04f);
+        QCOMPARE(tooltip.ringShadowOpacity, .06f);
+        const auto frostedTooltip = LiquidGlassStyle::dockGlassOptics(LiquidGlassStyle::kRefractionPower,
+            LiquidGlassStyle::kBlurRadius, 0.f, true, false, LiquidGlassStyle::DockGlassKind::RoundLabel);
+        QVERIFY(frostedTooltip.blurRadius > tooltip.blurRadius);
+        QCOMPARE(frostedTooltip.innerAmount, 0.f);
+        QCOMPARE(frostedTooltip.face.fillOpacity, tooltip.face.fillOpacity);
+        QCOMPARE(frostedTooltip.ringShadowOpacity, tooltip.ringShadowOpacity);
         dock.setRefractionPower(0.0f);
 
         // Use unequal margins and put red strictly outside the native host.
@@ -17291,8 +20265,8 @@ private slots:
                 QCOMPARE(qAlpha(expanded.pixel(x, y)), qAlpha(cropped.pixel(x, y)));
 
         QCOMPARE(dock.m_backgroundSourceRect, area.translated(-frame.topLeft()));
-        QVERIFY(dock.m_sceneFbo->width() > qRound(cropped.width() * 0.25));
-        QVERIFY(dock.m_sceneFbo->height() > qRound(cropped.height() * 0.25));
+        QVERIFY(dock.m_sceneFbo->width() > qRound(cropped.width() * .5));
+        QVERIFY(dock.m_sceneFbo->height() > qRound(cropped.height() * .5));
 
         dock.move(frame.left(), screen->geometry().bottom() - frame.height() + 1);
         QCOMPARE(dock.backdropCaptureArea().bottom(), screen->geometry().bottom());
@@ -17338,6 +20312,88 @@ private slots:
         }
     }
 
+    void nativeMenuGlassResolvesDepthAndHighlights() {
+        const auto compact = LiquidGlassStyle::menuGlassOptics(34.f, false);
+        QCOMPARE(compact.innerAmount, -17.f);
+        QCOMPARE(compact.outerAmount, 16.f);
+        QCOMPARE(compact.blurOpacity, 0.f);
+        const auto larger = LiquidGlassStyle::menuGlassOptics(136.f, true);
+        QCOMPARE(larger.innerAmount, -60.f);
+        QCOMPARE(larger.outerAmount, 34.f);
+        QCOMPARE(larger.blurOpacity, .6f);
+        QCOMPARE(larger.face.maximumLuma, .45f);
+        QCOMPARE(LiquidGlassStyle::menuBleedRadiusTexels(compact, .5f), 0.f);
+        QVERIFY(qAbs(LiquidGlassStyle::menuBleedRadiusTexels(larger, .5f) - 19.04f) < .00001f);
+
+        QtGlassFlowScene scene;
+        scene.resize(210, 160);
+        scene.setLiquidGlassSurface(LiquidGlassStyle::Surface::ContextMenu);
+        scene.setAppKitMenuCompositionEnabled(true);
+        scene.setMaterialStyle(LiquidGlassStyle::Style::LiquidGlass);
+        scene.setDarkModeEnabled(true);
+        scene.setAnimationEnabled(false);
+        const int face = scene.addGlassObject(QPointF(20, 20), QSizeF(170, 120));
+        scene.setGlassObjectContinuousCorners(face, true);
+        scene.setGlassObjectCornerRadius(face, 12);
+        QImage source(scene.size(), QImage::Format_RGB32);
+        source.fill(QColor(45, 54, 65));
+        scene.setBackgroundImage(source);
+        scene.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&scene));
+        const QImage result = scene.grabFramebuffer();
+        QVERIFY(!result.isNull());
+        const qreal dpr = scene.devicePixelRatioF();
+        const auto middle = result.pixelColor(qRound(105 * dpr), qRound(80 * dpr));
+        int edgeLightness = 0;
+        for (int y = qCeil(20 * dpr); y < qCeil(24 * dpr); ++y)
+            edgeLightness = qMax(edgeLightness, result.pixelColor(qRound(105 * dpr), y).lightness());
+        QVERIFY(edgeLightness > middle.lightness() + 20);
+        QCOMPARE(middle.alpha(), 255);
+        QCOMPARE(result.pixelColor(0, 0).alpha(), 0);
+    }
+
+    void nativePanelSpecularShadesBackdropBeyondFace() {
+        for (int variant : {0, 1, 2}) {
+            QtGlassFlowScene scene;
+            scene.resize(210, 155);
+            scene.setLiquidGlassSurface(LiquidGlassStyle::Surface::ContextMenu);
+            scene.setMaterialStyle(LiquidGlassStyle::Style::LiquidGlass);
+            scene.setDarkModeEnabled(true);
+            scene.setAnimationEnabled(false);
+            scene.setWallpaperTintEnabled(true);
+            scene.setControlCenterCompositionEnabled(variant == 0);
+            scene.setNotificationCompositionEnabled(variant == 1);
+            scene.setSpotlightCompositionEnabled(variant == 2);
+            const int face = scene.addGlassObject(QPointF(20, 20), QSizeF(170, 115));
+            scene.setGlassObjectContinuousCorners(face, true);
+            scene.setGlassObjectCornerRadius(face, 16);
+            if (variant == 1)
+                scene.setNotificationObjectMaterial(face, 0, true, false);
+            QImage background(scene.size(), QImage::Format_RGB32);
+            background.fill(QColor(120, 120, 120));
+            scene.setBackgroundImage(background);
+            scene.show();
+            QVERIFY(QTest::qWaitForWindowExposed(&scene));
+            const qreal dpr = scene.devicePixelRatioF();
+            const QImage output = scene.grabFramebuffer();
+            QVERIFY(!output.isNull());
+
+            // Outside the glass face, only the horizontal DarkSpecular lobe
+            // contributes. Compare its source-over result with the backdrop.
+            const int edge = qCeil(20 * dpr - .5) - 1;
+            const QColor side = output.pixelColor(edge, qRound(77 * dpr));
+            const QColor above = output.pixelColor(qRound(105 * dpr), edge);
+            QVERIFY2(side.alpha() > above.alpha() + 10, qPrintable(QString::number(variant)));
+            QImage composited(output.size(), QImage::Format_RGB32);
+            composited.fill(QColor(120, 120, 120));
+            QPainter painter(&composited);
+            painter.drawImage(composited.rect(), output, output.rect());
+            painter.end();
+            const int edgeLevel = qRed(composited.pixel(edge, qRound(77 * dpr)));
+            QVERIFY2(edgeLevel < 118, qPrintable(QString("%1: %2").arg(variant).arg(edgeLevel)));
+        }
+    }
+
     void contextMenuReferenceMaterial() {
         const QString path = qEnvironmentVariable("WIDGET_MENU_REFERENCE_BACKDROP");
         if (path.isEmpty())
@@ -17374,12 +20430,13 @@ private slots:
         const QPoint cursor = host.geometry().center();
         menu.popup(cursor);
         QVERIFY(QTest::qWaitForWindowExposed(&menu));
-        QCOMPARE(menu.pos() + QPoint(10, 10), cursor);
+        const int gutter = qRound(ShellAppearance::number("menu.panelInset"));
+        QCOMPARE(menu.pos() + QPoint(gutter, gutter), cursor);
         QVERIFY(menu.geometry().intersects(host.geometry()));
         menu.hide();
         AppSettings().setValue("appearance/liveBackdrop", false);
         DesktopWidget staticHost(nullptr, DesktopWidget::CardKind::Battery, false, "saved-static", 0, false);
-        QVERIFY(!staticHost.liveBackdropEnabled());
+        QVERIFY(staticHost.liveBackdropEnabled());
     }
 
     void trayMenuUsesGlassAndStaysLiveWhenCardsAreStatic() {
@@ -17387,6 +20444,7 @@ private slots:
         AppSettings().setValue("appearance/liveBackdrop", false);
         QApplication::setEffectEnabled(Qt::UI_AnimateMenu, false);
         DesktopWidget owner(nullptr, DesktopWidget::CardKind::Battery, true, "tray-live-material", 0);
+        owner.setLiveBackdropEnabled(false, false);
         QVERIFY(!owner.liveBackdropEnabled());
         DesktopWidget::initializeDesktopServices();
         QVERIFY(owner.m_trayIcon);
@@ -17419,7 +20477,7 @@ private slots:
         background.color = QColor(190, 40, 30);
         background.update();
         QTRY_VERIFY_WITH_TIMEOUT(color().red() > color().blue() + 80, 2500);
-        QVERIFY(menu->grab().save("artifacts/tray-glass-menu.png"));
+        QVERIFY(surface->frameRevision() > 0);
         QTest::keyClick(menu, Qt::Key_Escape);
         QVERIFY(!menu->isVisible());
         QPointer<QWidget> closing;
@@ -17461,7 +20519,7 @@ private slots:
                 if (auto* popup = QApplication::activePopupWidget()) popup->close();
             });
             QApplication::sendEvent(&owner, &request);
-            QVERIFY(menuWorked);
+            QTRY_VERIFY(menuWorked);
             QVERIFY(dialog->isVisible());
             // Repeated settings commands focus the same window instead of nesting.
             owner.showSettingsDialog();
@@ -17602,8 +20660,7 @@ private slots:
             QVERIFY(!gallery.isVisible());
             QVERIFY(!gallery.m_renderTimer.isActive());
             QVERIFY(!gallery.m_liveBackdropTimer.isActive());
-            QVERIFY(gallery.m_hiddenApplicationWindows.isEmpty());
-            QVERIFY(!gallery.m_desktopPrepared);
+            QVERIFY(!gallery.m_windowHiding);
         } else {
             QVERIFY(gallery.isVisible());
             QTRY_COMPARE(gallery.windowOpacity(), 1.0);
@@ -17679,11 +20736,9 @@ private slots:
         const qreal progress = (lowered.y() - gallery.y()) / qreal(lowered.y() - rest.y());
         QVERIFY(qAbs(progress - .46) < .025);
 
-        ShellPreferences::instance()->setValue("shell/motion", false);
-        gallery.animateGallery(false);
+        slide->setCurrentTime(slide->duration());
         QTRY_VERIFY(!gallery.m_renderTimer.isActive());
         QVERIFY(gallery.isVisible());
-        ShellPreferences::instance()->setValue("shell/motion", true);
 
         gallery.closeGallery();
         QVERIFY(gallery.m_renderTimer.isActive());
@@ -18058,8 +21113,6 @@ private slots:
     }
 
     void settingsAndPopupFadesIgnoreNativeMenuEffectSwitch() {
-        qApp->setProperty("windowMotionDisabled", false);
-        auto restore = qScopeGuard([] { qApp->setProperty("windowMotionDisabled", true); });
         QApplication::setEffectEnabled(Qt::UI_AnimateMenu, false);
         SettingsDialog settings(false);
         settings.show();
@@ -18102,11 +21155,19 @@ private slots:
             menu->actions().last()->trigger();
             menu->close();
         });
-        QTimer::singleShot(1500, &input, [] { if (auto* popup = QApplication::activePopupWidget()) popup->close(); });
+        QTimer closeEditingMenu;
+        closeEditingMenu.setSingleShot(true);
+        connect(&closeEditingMenu, &QTimer::timeout, &input, [] {
+            if (auto* popup = QApplication::activePopupWidget())
+                popup->close();
+        });
+        closeEditingMenu.start(1500);
         QContextMenuEvent request(QContextMenuEvent::Mouse, QPoint(30, 20), input.mapToGlobal(QPoint(30, 20)));
         QApplication::sendEvent(&input, &request);
+        closeEditingMenu.stop();
         QVERIFY(sawGlass);
         QCOMPARE(input.selectedText(), input.text());
+        QTRY_VERIFY(!QApplication::activePopupWidget());
         LiquidGlassMenu trayStyle(input.font(), &input);
         auto* checked = trayStyle.addAction(QStringLiteral("开机自启动"));
         checked->setCheckable(true);
@@ -18125,74 +21186,10 @@ private slots:
         trayStyle.hide();
     }
 
-    void windowFadesSettleWhenMotionIsDisabled_data() {
-        QTest::addColumn<int>("phase");
-        QTest::addColumn<QByteArray>("preference");
-        const QStringList phases{"opening", "closing", "hidden-reopen", "held-cover"};
-        const QByteArray preference("windowMotionDisabled");
-        for (int phase = 0; phase < phases.size(); ++phase)
-            QTest::newRow(qPrintable(phases[phase])) << phase << preference;
-    }
-
-    void windowFadesSettleWhenMotionIsDisabled() {
-        QFETCH(int, phase);
-        QFETCH(QByteArray, preference);
-        const auto oldDisabled = qApp->property("windowMotionDisabled");
-        auto restore = qScopeGuard([&] {
-            qApp->setProperty("windowMotionDisabled", oldDisabled);
-        });
-        qApp->setProperty("windowMotionDisabled", false);
-        const auto ghosts = [] {
-            QList<QWidget*> result;
-            for (auto *window : QApplication::topLevelWidgets())
-                if (window->objectName() == "windowClosingFrame") result.append(window);
-            return result;
-        };
-        QTRY_VERIFY(ghosts().isEmpty());
-        QDialog dialog;
-        dialog.resize(220, 120);
-        dialog.show();
-        QVERIFY(QTest::qWaitForWindowExposed(&dialog));
-        auto *fade = dialog.findChild<QPropertyAnimation*>("windowOpeningFade");
-        QVERIFY(fade);
-        QTRY_COMPARE(fade->state(), QAbstractAnimation::Running);
-        fade->pause();
-        fade->setCurrentTime(fade->duration() / 3);
-        QVERIFY(dialog.windowOpacity() > .1 && dialog.windowOpacity() < .99);
-        if (phase == 1) {
-            fade->setCurrentTime(fade->duration());
-            dialog.setWindowOpacity(1);
-        }
-        if (phase != 0) {
-            dialog.hide();
-            QVERIFY(!dialog.isVisible());
-            QCOMPARE(ghosts().size(), 1);
-        }
-        if (phase == 2) QTRY_VERIFY(ghosts().isEmpty());
-        if (phase == 3) dialog.show(); // hold cover until replacement's first paint
-        qApp->setProperty(preference.constData(), true);
-        // A synchronous preference change must settle without another fade or idle timeout.
-        QVERIFY2(ghosts().isEmpty(), "Disabling motion left a fading or held snapshot visible");
-        if (phase == 2) dialog.show();
-        if (dialog.isVisible()) QCOMPARE(dialog.windowOpacity(), 1.0);
-        QVERIFY(!dialog.findChild<QPropertyAnimation*>("windowOpeningFade"));
-        dialog.show();
-        QCOMPARE(dialog.windowOpacity(), 1.0);
-        dialog.hide();
-        QVERIFY(ghosts().isEmpty());
-        qApp->setProperty(preference.constData(), false);
-        dialog.show();
-        QVERIFY(dialog.windowOpacity() < 1);
-        QTRY_VERIFY(dialog.windowOpacity() > .99);
-        dialog.hide();
-        QTRY_VERIFY(ghosts().isEmpty());
-    }
-
     void windowFadesKeepHideImmediateAndCancelOldGhosts() {
-        qApp->setProperty("windowMotionDisabled", false);
-        auto restore = qScopeGuard([] { qApp->setProperty("windowMotionDisabled", true); });
         QApplication::setEffectEnabled(Qt::UI_AnimateMenu, false);
         QDialog dialog;
+        dialog.setProperty("settingsTheme", QVariantMap{{"motionSpeed", 0}});
         dialog.resize(220, 120);
         dialog.show();
         QVERIFY(dialog.windowOpacity() < 1);
@@ -18204,6 +21201,7 @@ private slots:
                 if (w->objectName() == QStringLiteral("windowClosingFrame")) result.append(w);
             return result;
         };
+        QTRY_VERIFY(ghosts().isEmpty());
         dialog.hide();
         QVERIFY(!dialog.isVisible());
         QCOMPARE(ghosts().size(), 1);
@@ -18232,7 +21230,6 @@ private slots:
         QCOMPARE(library.geometry(), target);
         qInfo() << "gallery_prepare_ms" << preparedMs << "gallery_show_ms" << shownMs
                 << "gallery_ready_ms" << opening.nsecsElapsed() / 1e6;
-        QVERIFY(library.grab().save("artifacts/gallery-no-imprints.png"));
         if (qEnvironmentVariableIsSet("WIDGET_PROFILE_GALLERY")) {
             const QFont font = AppFonts::displayFont(13, QFont::Normal);
             QTextLayout shaped(QStringLiteral("/ˌserənˈdɪpəti/"), font);
@@ -18247,24 +21244,40 @@ private slots:
         QTRY_VERIFY(ghosts().isEmpty());
         DesktopWidget card(nullptr, DesktopWidget::CardKind::Battery, false, "fade-card", 0, false);
         card.setDesktopLayerEnabled(false);
+        card.setProperty("settingsTheme", QVariantMap{{"motionSpeed", 4}});
+        const QPoint origin = QGuiApplication::primaryScreen()->availableGeometry().center();
+        ColorWindow cardBackdrop;
+        cardBackdrop.setWindowFlag(Qt::WindowStaysOnTopHint, false);
+        cardBackdrop.setGeometry(QRect(origin - QPoint(240, 180), QSize(700, 540)));
+        cardBackdrop.show();
+        cardBackdrop.raise();
+        QVERIFY(QTest::qWaitForWindowExposed(&cardBackdrop));
+        card.move(origin);
         card.show();
+        card.raise();
         QVERIFY(QTest::qWaitForWindowExposed(&card));
         QTRY_VERIFY(card.windowOpacity() > .99);
         QTRY_VERIFY(card.frameRevision() > 0);
+        const auto sample = [&] {
+            const QImage& image = card.m_lastCompositedBackdrop;
+            return image.isNull() ? QColor{} : image.pixelColor(image.rect().center());
+        };
+        QTRY_VERIFY_WITH_TIMEOUT(sample().red() > 160 && sample().green() < 70, 2000);
         const QImage cardFrame = card.grab().toImage();
-        QVERIFY(cardFrame.save("artifacts/widget-before-hide.png"));
         card.hide();
         QVERIFY(!card.isVisible());
         QCOMPARE(ghosts().size(), 1);
-        const QImage closingFrame = ghosts().first()->grab().toImage();
-        QVERIFY(closingFrame.save("artifacts/widget-closing-frame.png"));
+        QPointer<QWidget> ghost(ghosts().first());
+        QPointer<QtGlassFlowScene> glass(ghost->findChild<QtGlassFlowScene*>());
+        QVERIFY(glass);
+        QTRY_VERIFY_WITH_TIMEOUT(glass && glass->hasCompleteFrame(), 400);
+        const QImage closingFrame = ghost->grab().toImage();
         QCOMPARE(closingFrame.size(), cardFrame.size());
-        // The fading image must retain actual widget content, including the GPU surface.
-        const QPoint center(closingFrame.width() / 2, closingFrame.height() / 2);
-        const QColor before = cardFrame.pixelColor(center), after = closingFrame.pixelColor(center);
-        QVERIFY(qAbs(before.red() - after.red()) <= 2);
-        QVERIFY(qAbs(before.green() - after.green()) <= 2);
-        QVERIFY(qAbs(before.blue() - after.blue()) <= 2);
+        const QImage initialGlass = glass->grabFramebuffer();
+        QVERIFY(!initialGlass.isNull());
+        cardBackdrop.color = QColor(30, 180, 60);
+        cardBackdrop.repaint();
+        QTRY_VERIFY_WITH_TIMEOUT(glass && glass->grabFramebuffer() != initialGlass, 400);
         QTRY_VERIFY(ghosts().isEmpty());
         auto* disposed = new QDialog;
         disposed->setAttribute(Qt::WA_DeleteOnClose);
@@ -18286,12 +21299,85 @@ private slots:
         early->show();
         delete early;
         QTRY_VERIFY(ghosts().isEmpty());
-        // Only the explicit app motion preference disables these effects.
-        dialog.setProperty("settingsTheme", QVariantMap{{"motionSpeed", 0}});
-        dialog.show();
-        QCOMPARE(dialog.windowOpacity(), 1.0);
-        dialog.hide();
-        QVERIFY(ghosts().isEmpty());
+    }
+
+    void desktopContextMenuUsesNativeRowAndSubmenuGeometry() {
+        const auto *screen = QGuiApplication::primaryScreen();
+        QVERIFY(screen);
+        const QPoint origin = screen->availableGeometry().center() - QPoint(170, 90);
+        QFont hostFont = QApplication::font();
+        hostFont.setPixelSize(20);
+        hostFont.setBold(true);
+        LiquidGlassMenu root(hostFont);
+        auto *first = root.addAction(QStringLiteral("Open"));
+        auto *separator = root.addSeparator();
+        auto *child = new LiquidGlassMenu(hostFont, &root);
+        child->setTitle(QStringLiteral("Open With"));
+        auto *childFirst = child->addAction(QStringLiteral("Default Application"));
+        child->addAction(QStringLiteral("Choose Application…"));
+        auto *cascade = root.addMenu(child);
+        root.addAction(QStringLiteral("Copy"));
+        root.popup(origin);
+        QVERIFY(QTest::qWaitForWindowExposed(&root));
+        const int gutter = qRound(ShellAppearance::number("menu.panelInset"));
+        QCOMPARE(root.font().pixelSize(), 13);
+        QCOMPARE(root.font().weight(), QFont::Normal);
+        QCOMPARE(root.font().families().mid(0, 2),
+                 (QStringList{QStringLiteral("SF NS Menu"), QStringLiteral("PingFang UI SC Menu")}));
+        const QFontMetricsF text(root.font());
+        QVERIFY(qAbs(text.horizontalAdvance(QStringLiteral("Open With")) - 64.111) < 2.);
+        const QString chineseLabel = QStringLiteral("显示简介");
+        QTextLayout shaped(chineseLabel, root.font());
+        shaped.beginLayout();
+        const auto line = shaped.createLine();
+        shaped.endLayout();
+        QVERIFY(line.isValid());
+        const auto runs = shaped.glyphRuns();
+        QCOMPARE(runs.size(), 1);
+        QCOMPARE(runs.constFirst().rawFont().familyName(), QStringLiteral("PingFang UI SC Menu"));
+        const auto chineseWidth = text.horizontalAdvance(chineseLabel);
+        QVERIFY2(qAbs(chineseWidth - 51.595) < 1., qPrintable(QString::number(chineseWidth)));
+        QCOMPARE(root.actionGeometry(first).height(), 24);
+        QCOMPARE(root.actionGeometry(first).top() - gutter, 5);
+        QCOMPARE(root.actionGeometry(separator).height(), 11);
+        QCOMPARE(root.actionGeometry(cascade).top(), root.actionGeometry(separator).bottom() + 1);
+        QCOMPARE(root.mapToGlobal(QPoint(gutter, gutter)), origin);
+        root.setActiveAction(cascade);
+        QTest::keyClick(&root, Qt::Key_Right);
+        QTRY_VERIFY(child->isVisible());
+        QCOMPARE(child->font().pixelSize(), 13);
+        QCOMPARE(child->actionGeometry(childFirst).height(), 24);
+        QCOMPARE(child->mapToGlobal(child->actionGeometry(childFirst).topLeft()).y(),
+                 root.mapToGlobal(root.actionGeometry(cascade).topLeft()).y());
+        QCOMPARE(child->geometry().left() + gutter, root.geometry().right() + 1 - gutter - 5);
+        root.close();
+    }
+
+    void desktopMenusUseAppKitGlassAndExplicitGroups() {
+        AppSettings config;
+        config.setValue("material/style", int(LiquidGlassStyle::Style::Ios18Blur));
+        QVERIFY(config.sync());
+        ColorWindow backdrop;
+        backdrop.setGeometry(QRect(QGuiApplication::primaryScreen()->availableGeometry().center()
+            - QPoint(180, 140), QSize(360, 280)));
+        backdrop.color = QColor(42, 85, 128);
+        backdrop.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&backdrop));
+        LiquidGlassMenu menu(QApplication::font(), &backdrop);
+        auto *first = menu.addAction(QStringLiteral("First command"));
+        auto *second = menu.addAction(QStringLiteral("Second command"));
+        auto *group = menu.addSeparator();
+        auto *third = menu.addAction(QStringLiteral("Third command"));
+        menu.popup(backdrop.pos() + QPoint(45, 40));
+        QVERIFY(QTest::qWaitForWindowExposed(&menu));
+        auto *scene = menu.findChild<QtGlassFlowScene *>();
+        QVERIFY(scene);
+        QCOMPARE(scene->materialStyle(), LiquidGlassStyle::Style::LiquidGlass);
+        QCOMPARE(menu.actionGeometry(first).bottom() + 1, menu.actionGeometry(second).top());
+        QCOMPARE(menu.actionGeometry(group).height(), 11);
+        QCOMPARE(menu.actionGeometry(group).bottom() + 1, menu.actionGeometry(third).top());
+        QTRY_VERIFY(scene->frameRevision() > 0);
+        QTRY_COMPARE(scene->glassPresentationOpacity(), 1.f);
     }
 
     void glassMenuAppearanceAndInput() {
@@ -18319,11 +21405,14 @@ private slots:
             const QPoint local = probe - output->geometry().topLeft();
             return output->grabWindow(0, local.x(), local.y(), 3, 3).toImage();
         };
-        const QImage beforeMenu = outsideMenu();
-        QVERIFY(!beforeMenu.isNull());
+        const auto probeShowsBackdrop = [&] {
+            const QImage frame = outsideMenu();
+            return !frame.isNull() && frame.pixelColor(frame.rect().center()).rgb() == backdrop.color.rgb();
+        };
+        QTRY_VERIFY(probeShowsBackdrop());
         LiquidGlassMenu menu(font, &backdrop);
         QAction* add = menu.addGlassAction(QStringLiteral("添加小组件…"), LiquidGlassMenu::Icon::Add);
-        menu.addSeparator();
+        QAction* separator = menu.addSeparator();
         QAction* search = menu.addGlassAction(QStringLiteral("搜索城市…"), LiquidGlassMenu::Icon::Search);
         menu.addSeparator();
         QAction* remove = menu.addGlassAction(QStringLiteral("删除此组件"), LiquidGlassMenu::Icon::Remove);
@@ -18343,8 +21432,11 @@ private slots:
         QCOMPARE(surface->glassOpacity(), 1.0f);
         QTRY_COMPARE(surface->glassPresentationOpacity(), 1.0f);
         QVERIFY(!menu.geometry().contains(probe));
-        QCOMPARE(outsideMenu(), beforeMenu);
+        QTRY_VERIFY(probeShowsBackdrop());
         QCOMPARE(surface->renderScale(), 1.5f);
+        QCOMPARE(surface->backdropRenderScale(), LiquidGlassStyle::kMenuBackdropScale);
+        QCOMPARE(menu.actionGeometry(add).height(), qMax(24, QFontMetrics(menu.font()).height() + 4));
+        QCOMPARE(menu.actionGeometry(separator).height(), 11);
         QVERIFY(NativeWindows::isGlassWindow(menu.winId()));
         QTest::keyClick(&menu, Qt::Key_Down);
         QCOMPARE(menu.activeAction(), add);
@@ -18380,9 +21472,9 @@ private slots:
 
         menu.popup(available.bottomRight() - QPoint(1, 1));
         QVERIFY(QTest::qWaitForWindowExposed(&menu));
-        QVERIFY2(available.contains(menu.geometry()), qPrintable(QStringLiteral("screen %1,%2 %3x%4 menu %5,%6 %7x%8")
-            .arg(available.x()).arg(available.y()).arg(available.width()).arg(available.height())
-            .arg(menu.x()).arg(menu.y()).arg(menu.width()).arg(menu.height())));
+        const int shadow = qRound(ShellAppearance::number("menu.panelInset"));
+        const QRect panel = menu.geometry().adjusted(shadow, shadow, -shadow, -shadow);
+        QVERIFY(available.contains(panel));
         QTest::keyClick(&menu, Qt::Key_Escape);
         QVERIFY(!menu.isVisible());
         QCOMPARE(triggered.count(), 1);
@@ -18782,6 +21874,73 @@ private slots:
         QTest::qWait(150);
     }
 
+    void partialBackdropPublishesVerifiedPixelsWithoutCachingFallback() {
+        const QSize size(4, 2);
+        const auto frame = [&](const QColor &color, QRect valid) {
+            DesktopCapture::Frame result;
+            result.image = QImage(size, QImage::Format_RGB32);
+            result.image.fill(color);
+            result.area = QRect(QPoint(), size);
+            result.scene = 1;
+            result.valid = QRegion(valid);
+            result.validated = true;
+            return result;
+        };
+        DesktopCapture::Cache cache;
+        const auto fallback = [size] {
+            QImage image(size, QImage::Format_RGB32);
+            image.fill(Qt::green);
+            return image;
+        };
+        const auto partial = cache.merge(frame(Qt::red, QRect(0, 0, 3, 2)), fallback);
+        QCOMPARE(partial.pixelColor(0, 0), QColor(Qt::red));
+        QCOMPARE(partial.pixelColor(3, 0), QColor(Qt::green));
+        auto complete = cache.merge(frame(Qt::blue, QRect(0, 0, 4, 2)), fallback);
+        QCOMPARE(complete.pixelColor(0, 0), QColor(Qt::blue));
+        QCOMPARE(complete.pixelColor(3, 0), QColor(Qt::blue));
+        const auto changed = cache.merge(frame(Qt::yellow, QRect(0, 0, 3, 2)), fallback);
+        QCOMPARE(changed.pixelColor(0, 0), QColor(Qt::yellow));
+        QCOMPARE(changed.pixelColor(3, 0), QColor(Qt::green));
+        QCOMPARE(cache.merge(frame(Qt::red, {}), fallback), fallback());
+    }
+
+    void glassMenuDiscardsBackdropOnRelocationAndReopen() {
+        const QPoint origin = QGuiApplication::primaryScreen()->availableGeometry().center() - QPoint(290, 100);
+        ColorWindow firstBackdrop, secondBackdrop;
+        firstBackdrop.color = QColor(210, 30, 20);
+        secondBackdrop.color = QColor(20, 30, 210);
+        firstBackdrop.setGeometry(QRect(origin, QSize(280, 210)));
+        secondBackdrop.setGeometry(QRect(origin + QPoint(300, 0), QSize(280, 210)));
+        firstBackdrop.show();
+        secondBackdrop.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&firstBackdrop));
+        QVERIFY(QTest::qWaitForWindowExposed(&secondBackdrop));
+
+        LiquidGlassMenu menu(QApplication::font());
+        menu.addAction(QStringLiteral("打开"));
+        menu.popup(origin + QPoint(24, 42));
+        QVERIFY(QTest::qWaitForWindowExposed(&menu));
+        auto *surface = menu.findChild<QtGlassFlowScene *>();
+        QVERIFY(surface);
+        const auto center = [surface] {
+            const auto &image = surface->m_bgImage;
+            return image.isNull() ? QColor{} : image.pixelColor(image.rect().center());
+        };
+        const auto isRedBackdrop = [&] { return center().red() > 175 && center().red() > center().blue() + 100; };
+        QTRY_VERIFY_WITH_TIMEOUT(isRedBackdrop(), 3000);
+
+        menu.move(menu.pos() + QPoint(300, 0));
+        const QColor placeholder = center();
+        QVERIFY(!placeholder.isValid() || !isRedBackdrop());
+        QTRY_VERIFY_WITH_TIMEOUT(center().blue() > 175 && center().blue() > center().red() + 100, 3000);
+
+        menu.close();
+        QVERIFY(surface->m_bgImage.isNull());
+        menu.popup(origin + QPoint(24, 42));
+        QTRY_VERIFY_WITH_TIMEOUT(isRedBackdrop(), 3000);
+        menu.close();
+    }
+
     void contextMenuAddsWidgetsAndCancellationDoesNotOpenDialogs() {
         DesktopWidget lifetimeAnchor(nullptr, DesktopWidget::CardKind::Clock, false);
         QPointer<QtGlassFlowScene> sharedMenuSurface;
@@ -18802,40 +21961,34 @@ private slots:
                     }
             });
             dialogGuard.start();
-            for (bool selectAdd : {false, true}) {
-                bool foundAdd = false;
-                QTimer selection;
-                selection.setSingleShot(false);
-                connect(&selection, &QTimer::timeout, &card, [&]() {
-                    for (QWidget* popup : QApplication::topLevelWidgets()) {
-                        auto* menu = dynamic_cast<LiquidGlassMenu*>(popup);
-                        if (!menu || !menu->isVisible()) continue;
-                        selection.stop();
-                        auto* surface = menu->findChild<QtGlassFlowScene*>();
-                        QVERIFY(surface);
-                        if (sharedMenuSurface) QCOMPARE(surface, sharedMenuSurface.data());
-                        sharedMenuSurface = surface;
-                        QAction* add = nullptr;
-                        for (QAction* action : menu->actions())
-                            if (action->text() == QStringLiteral("添加小组件…"))
-                                add = action;
-                        foundAdd = add != nullptr;
-                        if (selectAdd && add) {
-                            menu->setActiveAction(add);
-                            QTest::keyClick(menu, Qt::Key_Return);
-                        } else {
-                            menu->close();
-                        }
-                        break;
-                    }
-                });
-                selection.start(50);
+            for (bool openLibrary : {false, true}) {
                 QContextMenuEvent event(QContextMenuEvent::Mouse, QPoint(20, 20),
                                         card.mapToGlobal(QPoint(20, 20)));
                 QApplication::sendEvent(&card, &event);
-                QVERIFY(foundAdd);
+                auto* menu = dynamic_cast<LiquidGlassMenu*>(QApplication::activePopupWidget());
+                QVERIFY(menu);
+                const auto closePopup = qScopeGuard([menu] { menu->hide(); });
+                QVERIFY(QTest::qWaitForWindowExposed(menu));
+                auto* surface = menu->findChild<QtGlassFlowScene*>();
+                QVERIFY(surface);
+                if (sharedMenuSurface)
+                    QCOMPARE(surface, sharedMenuSurface.data());
+                sharedMenuSurface = surface;
+                const auto actions = menu->actions();
+                const auto editWidgets = std::find_if(actions.cbegin(), actions.cend(), [](const QAction* action) {
+                    return action->text() == QStringLiteral("编辑小组件…");
+                });
+                QVERIFY(editWidgets != actions.cend());
+                if (openLibrary) {
+                    menu->setActiveAction(*editWidgets);
+                    QTest::keyClick(menu, Qt::Key_Return);
+                } else {
+                    QTest::keyClick(menu, Qt::Key_Escape);
+                }
+                QTRY_VERIFY(!menu->isVisible());
+                QCoreApplication::processEvents();
+                QTRY_COMPARE(bool(card.m_library && card.m_library->isVisible()), openLibrary);
                 QVERIFY(!unexpectedDialog);
-                QCOMPARE(bool(card.m_library && card.m_library->isVisible()), selectAdd);
                 QVERIFY(!NativeWindows::isTopmost(card.winId()));
             }
             card.m_library->hide();
@@ -19002,7 +22155,7 @@ private slots:
         QCOMPARE(shared->size(), expectedSize(1.25));
         QCOMPARE(shared->m_interfaceScale,
                  WidgetLibraryDialog::fittedScaleForArea(screen->availableGeometry(), 1.25));
-        owner.syncGroupSettings(.7, false, false, false, 1.25, 2);
+        owner.syncGroupSettings(.7, false, false, 1.25, 2);
         QCOMPARE(shared->m_blurRadius, LiquidGlassStyle::kBlurRadius);
         QCOMPARE(shared->glassOpacity(), 1.0f);
         QCOMPARE(shared->renderScale(), 1.25f);
@@ -19497,6 +22650,9 @@ private slots:
         const auto cleanup = qScopeGuard([]() { RenderDiagnostics::shutdown(); });
         TestGlass glass;
         glass.setDesktopCaptureEnabled(false);
+        QImage backdrop(glass.size(), QImage::Format_RGB32);
+        backdrop.fill(QColor(42, 78, 110));
+        glass.setBackgroundImage(backdrop);
         glass.overlay = QColor(25, 220, 50);
         glass.setAnimationEnabled(true);
         glass.show();
@@ -19566,6 +22722,9 @@ private slots:
     void snapshotIgnoresForeignPixelPackBuffer() {
         TestGlass glass;
         glass.setDesktopCaptureEnabled(false);
+        QImage backdrop(glass.size(), QImage::Format_RGB32);
+        backdrop.fill(QColor(42, 78, 110));
+        glass.setBackgroundImage(backdrop);
         glass.overlay = QColor(25, 220, 50);
         glass.show();
         QVERIFY(QTest::qWaitForWindowExposed(&glass));
@@ -19815,6 +22974,10 @@ private slots:
         QCOMPARE(partial.pixelColor(60, 20), QColor(Qt::red));
         QVERIFY(cache.merge(frame(changed, 2, half)).isNull());
         QCOMPARE(cache.merge(frame(changed, 2, full)), changed);
+        QVERIFY(cache.merge(frame(source, 3, half)).isNull());
+        const auto assembled = cache.merge(frame(changed, 3, full - half));
+        QCOMPARE(assembled.pixelColor(20, 20), QColor(Qt::red));
+        QCOMPARE(assembled.pixelColor(60, 20), QColor(Qt::green));
     }
 
     void popupRecompositionPreservesMultipleGlassWindows() {

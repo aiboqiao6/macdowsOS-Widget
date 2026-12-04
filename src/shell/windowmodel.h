@@ -1,4 +1,6 @@
 #pragma once
+#include "windowmotion.h"
+#include <QDeadlineTimer>
 #include <QFutureWatcher>
 #include <QHash>
 #include <QImage>
@@ -6,17 +8,25 @@
 #include <QRect>
 #include <QSet>
 #include <QTimer>
+#include <QUuid>
 #include <functional>
+#include <optional>
 #include <QVector>
+
+class QScreen;
 
 struct DesktopWindow {
     quintptr id = 0;
     quint32 process = 0;
     QString title, executable;
     QRect bounds, lastVisibleBounds;
+    QRect visibleFrame; // Physical compositor bounds retained while minimized.
     QImage icon;
     bool minimized = false, active = false;
     qint64 activated = 0;
+    QString display;
+    QString userModelId;
+    bool fullscreen = false;
 };
 class WindowModel final : public QObject {
     Q_OBJECT
@@ -28,9 +38,13 @@ class WindowModel final : public QObject {
     QVector<DesktopWindow> forApplication(const QString &executable) const;
     static QVector<DesktopWindow> enumerate(const QSet<quintptr> &ownedWindows = {});
     static bool exists(quintptr id);
+    static QString stageDisplay(const QScreen *screen);
     void refresh();
     bool activate(quintptr id);
     bool activateFromDock(quintptr id, const QRect &dockItem, int dockPosition);
+    bool activateFromStage(quintptr id, const QList<DesktopWindowMotion::StagePreviewSlice> &preview,
+                           const QHash<quintptr, DesktopWindowMotion::StagePreviewSlices> &exitTargets = {},
+                           const QRect &restoreBounds = {});
     bool minimize(quintptr id);
     bool closeWindow(quintptr id);
     bool forceQuit(quintptr id);
@@ -47,27 +61,80 @@ class WindowModel final : public QObject {
         QVector<quintptr> restore, minimize;
     };
     StagePlan stagePlan(quintptr selected) const;
-    void applyStage(quintptr selected);
-    void setMinimizeTarget(std::function<QRect(const QString &)> resolver, bool nativeTakeover = false);
+    QSet<quintptr> stageGroup(quintptr selected) const;
+    QVector<QVector<DesktopWindow>> recentStageGroupsForDisplay(const QString &display,
+                                                               std::optional<quintptr> incoming = std::nullopt) const;
+    QVector<quintptr> stageWindowCycle(quintptr id) const;
+    quintptr stageSelection(const QString &display) const;
+    bool stageWindowMinimized(const DesktopWindow &window) const;
+    bool stageFullscreen(const QString &display) const;
+    bool stageContentVisible(const QString &display) const;
+    QRect stageCycleBounds(quintptr id, quintptr outgoing) const;
+    bool stageDesktopVisible() const;
+    bool stageDesktopVisible(const QString &display) const;
+    void toggleStageDesktop(const QString &display,
+                            const QHash<quintptr, DesktopWindowMotion::StagePreviewSlices> &exitTargets = {});
+    bool addToStageGroup(quintptr id, std::optional<QPoint> drop = std::nullopt);
+    bool removeFromStageGroup(quintptr id);
+    bool sendToStageStrip(quintptr id, const QString &display, const QRect &originalBounds = {});
+    void applyStage(quintptr selected, const QHash<quintptr, DesktopWindowMotion::StagePreviewSlices> &exitTargets = {});
+    void setMinimizeTarget(std::function<QRect(const DesktopWindow &)> resolver, bool nativeTakeover = false);
     static void showDesktop();
     static bool desktopIconsVisible();
     static void setDesktopIconsVisible(bool visible);
   signals:
     void changed();
+    void dockMinimizeStarted();
     void activeChanged(quintptr id);
+    void stageDesktopChanged();
+    void stageWorkspaceChanged();
     void failed(const QString &reason);
 
   protected:
     bool eventFilter(QObject *, QEvent *) override;
 
   private:
+    bool activateWindow(quintptr id, const QHash<quintptr, DesktopWindowMotion::StagePreviewSlices> &exitTargets,
+                        const QRect &restoreBounds = {});
     friend class WidgetRegression;
     bool nativeMinimizeEnabled() const;
     void updateNativeMinimizeWindows();
     bool nativeMinimizeStarted(quintptr id);
-    void acceptSnapshot(QVector<DesktopWindow> windows, bool shellForeground);
+    struct WindowSnapshot {
+        QVector<DesktopWindow> windows;
+        QUuid workspace;
+    };
+    struct TrackedWindow {
+        quint32 process;
+        QRect lastVisibleBounds;
+        QRect visibleFrame;
+        QString display;
+        QDeadlineTimer stageAdmission;
+    };
+    struct StageWorkspace {
+        QHash<quintptr, qint64> recency;
+        QVector<QSet<quintptr>> groups;
+        QHash<QString, quintptr> selections;
+        QSet<QString> desktopDisplays;
+    };
+    static QVector<DesktopWindow> enumerateCurrent(const QSet<quintptr> &ownedWindows, bool checkWorkspaces);
+    void acceptSnapshot(QVector<DesktopWindow> windows, bool shellForeground,
+                        const QUuid &workspace = {}, const QSet<QUuid> &availableWorkspaces = {});
+    StageWorkspace &stageWorkspace();
+    const StageWorkspace &stageWorkspace() const;
+    bool stageWorkspaceIsCurrent();
     static void resolveActiveWindow(QVector<DesktopWindow> &windows, quintptr foreground);
     void restoreManagedWindow(quintptr id);
+    const DesktopWindow *windowById(quintptr id) const;
+    bool explicitStage(quintptr id) const;
+    bool stageWindowAvailable(const DesktopWindow &window) const;
+    StagePlan stagePlanForDisplay(const QString &display, quintptr selected) const;
+    void applyStagePlan(const StagePlan &plan,
+                        const QHash<quintptr, DesktopWindowMotion::StagePreviewSlices> &exitTargets = {});
+    bool minimizeStageWindow(quintptr id, const DesktopWindowMotion::StagePreviewSlices &target,
+                             bool allowWithoutPreview);
+    void reconcileStages();
+    void positionStageDrop(quintptr id, quint32 process, QPoint drop, int attempts = 0);
     void positionTile(quintptr id, quint32 process, int layout, quint64 request, int attempts = 0);
     static QRect tileRectangle(const QRect &workArea, int layout, int gap, const QSize &currentSize = {});
     struct SavedPlacement {
@@ -75,14 +142,17 @@ class WindowModel final : public QObject {
         QByteArray bytes;
     };
     QVector<DesktopWindow> m_windows;
-    QFutureWatcher<QVector<DesktopWindow>> m_scan;
-    QTimer m_debounce, m_verify;
-    QHash<quintptr, qint64> m_recency;
+    QFutureWatcher<WindowSnapshot> m_scan;
+    QTimer m_debounce, m_verify, m_stageAdmission;
+    QUuid m_stageWorkspaceId;
+    QHash<QUuid, StageWorkspace> m_stageWorkspaces;
+    QHash<quintptr, TrackedWindow> m_trackedWindows;
     QHash<quintptr, SavedPlacement> m_restore;
     QHash<quintptr, quint64> m_tileRequests;
     quint64 m_tileSerial = 0;
     QSet<quintptr> m_hidden, m_stageHidden, m_pendingMinimize;
-    std::function<QRect(const QString &)> m_minimizeTarget;
+    std::function<QRect(const DesktopWindow &)> m_minimizeTarget;
     quintptr m_active = 0;
+    quintptr m_stageIncoming = 0;
     bool m_stage = false, m_again = false, m_nativeTakeover = false;
 };

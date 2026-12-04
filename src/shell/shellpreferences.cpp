@@ -22,6 +22,14 @@ QVariant normalizedShellValue(const ShellSetting& row, const QVariant& requested
             return folder.toString(QUrl::FullyEncoded);
     }
     if (row.kind == ShellSetting::Choice || row.kind == ShellSetting::FolderChoice) {
+        if (row.key == NotificationStore::relayBannerSetting) {
+            // Older preferences stored this choice as a boolean toggle.
+            const auto text = requested.toString();
+            if (text == QStringLiteral("true"))
+                return NotificationStore::RelayAlways;
+            if (text == QStringLiteral("false"))
+                return NotificationStore::RelayOff;
+        }
         bool valid = false;
         const int index = requested.toInt(&valid);
         return valid && index >= 0 && index < row.choices.size() ? QVariant(index) : row.initial;
@@ -56,7 +64,9 @@ const QList<ShellSetting> &ShellPreferences::schema() {
         add("shell/dock/position", "置于屏幕上的位置", "Desktop", "程序坞", S::Choice, 0,
             {"底部", "左侧", "右侧"});
         add("shell/display", "显示器", "Desktop", "程序坞", S::Text, QString(), {}, 0, 0,
-            "留空跟随主显示器，或填写系统显示器名称。");
+            "留空可将指针推向另一屏的程序坞边缘来切换。填写系统显示器名称可固定显示位置。");
+        add("shell/dock/reserve", "为程序坞保留工作区", "Desktop", "程序坞", S::Toggle, true,
+            {}, 0, 0, "程序坞常驻时让最大化和贴靠的窗口避开程序坞。自动隐藏时释放这块区域。");
         add("shell/dock/autoHide", "自动隐藏和显示程序坞", "Desktop", "程序坞", S::Toggle, false);
         add("shell/dock/bounce", "弹跳打开应用程序", "Desktop", "程序坞", S::Toggle, true);
         add("shell/dock/indicators", "为打开的应用程序显示指示灯", "Desktop", "程序坞", S::Toggle,
@@ -77,8 +87,10 @@ const QList<ShellSetting> &ShellPreferences::schema() {
         add("shell/dock/minimizeIntoApp", "最小化至应用图标", "Desktop", "程序坞", S::Toggle, true);
         add("shell/desktop/icons", "显示桌面图标", "Desktop", "桌面与台前调度", S::Toggle, true);
         add("shell/desktop/clickWallpaper", "点按壁纸显示桌面", "Desktop", "桌面与台前调度",
-            S::Choice, 0, {"关闭", "始终", "仅台前调度"});
+            S::Choice, 2, {"关闭", "始终", "仅台前调度"});
         add("shell/stage/enabled", "台前调度", "Desktop", "桌面与台前调度", S::Toggle, false);
+        add("shell/stage/desktopItems", "在台前调度中显示桌面项目", "Desktop", "桌面与台前调度",
+            S::Toggle, true);
         add("shell/stage/recent", "显示最近使用的应用程序", "Desktop", "桌面与台前调度", S::Toggle,
             true);
         add("shell/stage/allWindows", "显示应用程序窗口", "Desktop", "桌面与台前调度", S::Choice, 0,
@@ -162,7 +174,6 @@ const QList<ShellSetting> &ShellPreferences::schema() {
                 qPrintable((QStringList{"左上角", "右上角", "左下角", "右下角"}[corner])),
                 "Windows", "触发角", S::Choice, 0,
                 {"无", "聚焦", "控制中心", "通知中心", "显示桌面", "调度中心", "锁屏"});
-        add("shell/motion", "动态效果", "Appearance", "主题", S::Toggle, true);
         add("shell/theme", "外壳外观", "Appearance", "主题", S::Choice, 2,
             {"浅色", "深色", "自动"});
         add("shell/accent", "主题颜色", "Appearance", "主题", S::Choice, 0,
@@ -181,9 +192,13 @@ const QList<ShellSetting> &ShellPreferences::schema() {
         add("shell/scrollClick", "在滚动条中点按", "Appearance", "窗口", S::Choice, 0,
             {"跳至下一页", "跳到点按位置"});
         add("shell/notifications/enabled", "允许通知", "Notifications", "通知", S::Toggle, true);
+        add(NotificationStore::takeOverSetting, "使用 macdowsOS 通知中心 (Win+N)", "Notifications", "通知", S::Toggle, true);
         add("shell/focus", "专注模式", "Notifications", "通知", S::Toggle, false);
         add("shell/notifications/banner", "显示本项目通知横幅", "Notifications", "通知", S::Toggle,
             true);
+        add(NotificationStore::relayBannerSetting, "由 macdowsOS 显示 Windows 通知", "Notifications", "通知", S::Choice,
+            NotificationStore::defaultBannerRelayMode, {"关闭", "始终", "随 Finder 启用"}, 0, 0,
+            "默认独立于 Finder 接管普通 Windows 通知横幅。授权后将 Windows 勿扰切换到「仅闹钟」，停止时恢复原配置。");
         add("shell/notifications/sound", "播放本项目通知声音", "Notifications", "通知", S::Toggle,
             false);
         add(NotificationStore::previewSetting, "显示预览", "Notifications", "通知", S::Choice,
@@ -259,6 +274,8 @@ void ShellPreferences::reload() {
               QString("shell/controls/energyModeVisible"), QString("shell/controls/sizes"),
               QString("shell/controls/positions"), QString("shell/controls/added"),
               QString("shell/search/categories"), QString("shell/search/clearedClipboardIds"),
+              QString("shell/search/appsListView"), QString("shell/search/filesListView"),
+              QString("shell/search/windowPlacements"),
               QString("shell/sidebar/customized"), QString("shell/sidebar/instances"),
               QString("shell/notifications/systemConnected"), QString("shell/notifications/grouping"),
               QString(NotificationStore::muteUntilSetting)}) {
@@ -297,7 +314,6 @@ bool ShellPreferences::dark() const {
     const int theme = value("shell/theme", 2).toInt();
     return theme == 2 ? qApp->styleHints()->colorScheme() == Qt::ColorScheme::Dark : theme == 1;
 }
-bool ShellPreferences::motion() const { return value("shell/motion", true).toBool(); }
 void ShellPreferences::restoreGroup(const QString &prefix) {
     for (const auto &row : schema())
         if (row.key.startsWith(prefix) && row.kind != ShellSetting::Action)

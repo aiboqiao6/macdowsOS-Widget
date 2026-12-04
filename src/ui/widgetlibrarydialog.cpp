@@ -600,7 +600,7 @@ public:
 WidgetLibraryDialog::~WidgetLibraryDialog()
 {
     stopGalleryAnimation();
-    NativeWindows::restoreApplicationWindows(m_hiddenApplicationWindows);
+    m_windowHiding.reset();
 }
 
 void WidgetLibraryDialog::refreshCustomWidgets()
@@ -691,8 +691,7 @@ WidgetLibraryDialog::WidgetLibraryDialog(QWidget* parent)
     setDesktopLayerEnabled(false);
     setDesktopCaptureEnabled(false);
     const AppSettings settings;
-    setLiveBackdropEnabled(
-        settings.value(QStringLiteral("appearance/liveBackdrop"), true).toBool());
+    setLiveBackdropEnabled(true, false);
     setGlassMargins(0);
     setGlassRadius(ShellAppearance::number("widget.galleryRadius") * m_interfaceScale);
     setGalleryBottomRadius(ShellAppearance::number("widget.galleryBottomRadius") * m_interfaceScale);
@@ -710,9 +709,14 @@ WidgetLibraryDialog::WidgetLibraryDialog(QWidget* parent)
     m_renderTimer.setInterval(activeDisplayInterval());
     m_liveBackdropTimer.setTimerType(Qt::PreciseTimer);
     m_liveBackdropTimer.setSingleShot(false);
+    connect(this, &QtGlassFlowScene::displayCadenceChanged, this, [this] {
+        const int interval = activeDisplayInterval();
+        m_renderTimer.setInterval(interval);
+        m_liveBackdropTimer.setInterval(displayFrameInterval(screen()));
+    });
     // 实时捕获独立于短暂的面板动画，显示时按实际显示器更新间隔。
-    m_liveBackdropTimer.setInterval(activeDisplayInterval());
-    connect(&m_liveBackdropTimer, &QTimer::timeout,
+    m_liveBackdropTimer.setInterval(displayFrameInterval(screen()));
+    connect(&m_liveBackdropTimer, &QChronoTimer::timeout,
             this, &WidgetLibraryDialog::refreshBackdrop);
     setAttribute(Qt::WA_TranslucentBackground, true);
     setAttribute(Qt::WA_NoSystemBackground, true);
@@ -911,7 +915,7 @@ QScreen* WidgetLibraryDialog::galleryScreen() const
 {
     if (m_sidebarTarget)
         return m_sidebarTarget->screen();
-    auto* screen = QGuiApplication::screenAt(isVisible() && m_desktopPrepared
+    auto* screen = QGuiApplication::screenAt(isVisible() && m_windowHiding
         ? geometry().center() : QCursor::pos());
     return screen ? screen : QGuiApplication::primaryScreen();
 }
@@ -992,7 +996,7 @@ void WidgetLibraryDialog::updateScreenLayout() {
         if (!completingOpen) {
             refreshBackdrop();
             if (liveBackdropEnabled()) {
-                m_liveBackdropTimer.setInterval(activeDisplayInterval());
+                m_liveBackdropTimer.setInterval(displayFrameInterval(screen));
                 m_liveBackdropTimer.start();
             }
         }
@@ -1215,16 +1219,8 @@ void WidgetLibraryDialog::prepareBackdrop()
     updateScreenLayout();
     timing.stage("layout");
     m_initialBackdropPending = true;
-    if (!m_desktopPrepared) {
-        QSet<WId> preserved;
-        // 保留桌面卡片及本应用面板，其他应用在整个添加会话内保持隐藏。
-        for (QWidget* widget : QApplication::topLevelWidgets())
-            if (dynamic_cast<LiquidGlassWidget*>(widget) && widget->isVisible())
-                if (const WId id = widget->internalWinId()) preserved.insert(id);
-        timing.stage("preserved-handles");
-        m_hiddenApplicationWindows = NativeWindows::hideApplicationWindows(preserved);
-        m_desktopPrepared = true;
-    }
+    if (!m_windowHiding)
+        m_windowHiding = NativeWindows::hideExternalApplicationWindows();
     timing.stage("native-hide");
     selectCategory(0);
     preparePanelOpening();
@@ -1301,7 +1297,7 @@ void WidgetLibraryDialog::refreshBackdrop()
 {
     const bool sliding = m_renderTimer.isActive();
     if ((!liveBackdropEnabled() && (sliding || !m_initialBackdropPending)) ||
-        desktopDragActive() || !isVisible() || m_backdropCaptureRect.isEmpty() ||
+        !isVisible() || m_backdropCaptureRect.isEmpty() ||
         m_liveCapturesInFlight >= (sliding ? 1 : 2))
         return;
     // Include the path to the screen edge so dismissal can reuse this capture.
@@ -1310,27 +1306,18 @@ void WidgetLibraryDialog::refreshBackdrop()
     ++m_liveCapturesInFlight;
     requestDesktopComposite(area, [this, generation](QImage image) {
         m_liveCapturesInFlight = qMax(0, m_liveCapturesInFlight - 1);
-        if (!isVisible() || desktopDragActive() || generation != m_backdropGeneration)
+        if (!isVisible() || generation != m_backdropGeneration)
             return;
         if (!image.isNull()) {
             m_initialBackdropPending = false;
             ++m_liveBackdropSamples;
         }
         if (!image.isNull() && image != m_backdropCanvas) {
-            m_unchangedBackdropSamples = 0;
             m_backdropCanvas = std::move(image);
             ++m_liveBackdropFrames;
             m_lastBackdropGeometry = QRect();
             updateBackdropFrame();
-        } else if (!image.isNull()) {
-            m_unchangedBackdropSamples = qMin(512, m_unchangedBackdropSamples + 1);
         }
-        // 变化背景维持显示器节奏，静止时仅每百毫秒探测一次。
-        const int pollInterval = qMax(1, activeDisplayInterval() / 2);
-        const int interval = m_unchangedBackdropSamples >= qMax(3, 350 / pollInterval)
-            ? qMax(100, activeDisplayInterval()) : pollInterval;
-        if (m_liveBackdropTimer.interval() != interval)
-            m_liveBackdropTimer.setInterval(interval);
     }, sliding);
 }
 
@@ -1348,9 +1335,7 @@ void WidgetLibraryDialog::hideEvent(QHideEvent* event)
     m_renderTimer.stop();
     m_liveBackdropTimer.stop();
     LiquidGlassWidget::hideEvent(event);
-    NativeWindows::restoreApplicationWindows(m_hiddenApplicationWindows);
-    m_hiddenApplicationWindows.clear();
-    m_desktopPrepared = false;
+    m_windowHiding.reset();
     m_initialBackdropPending = false;
     m_sidebarTarget.clear();
     m_addToSidebar = {};
@@ -1361,7 +1346,7 @@ void WidgetLibraryDialog::showEvent(QShowEvent *event) {
     GalleryOpeningTiming timing("show");
     reloadCustomWidgets();
     timing.stage("catalog");
-    if (!m_desktopPrepared)
+    if (!m_windowHiding)
         prepareBackdrop();
     LiquidGlassWidget::showEvent(event);
 #ifdef Q_OS_WIN
@@ -1372,7 +1357,6 @@ void WidgetLibraryDialog::showEvent(QShowEvent *event) {
     timing.stage("base");
     m_search->setFocus(Qt::OtherFocusReason);
     m_closing = false;
-    m_unchangedBackdropSamples = 0;
     ++m_backdropGeneration;
     m_renderTimer.stop();
     raise();
@@ -1485,8 +1469,10 @@ void WidgetLibraryDialog::finishGalleryAnimation() {
     if (m_customReloadPending)
         reloadCustomWidgets();
     setAttribute(Qt::WA_TransparentForMouseEvents, false);
-    if (liveBackdropEnabled())
-        m_liveBackdropTimer.start(activeDisplayInterval());
+    if (liveBackdropEnabled()) {
+        m_liveBackdropTimer.setInterval(displayFrameInterval(screen()));
+        m_liveBackdropTimer.start();
+    }
     refreshBackdrop();
 }
 
@@ -1508,9 +1494,11 @@ void WidgetLibraryDialog::animateGallery(bool closing) {
         // Reveal the composed material and controls together on the first swap.
         disconnect(m_revealConnection);
         m_revealConnection = connect(this, &QOpenGLWidget::frameSwapped, this, [this] {
-            if (isVisible())
+            if (isVisible() && hasCompleteFrame()) {
+                disconnect(m_revealConnection);
                 setWindowOpacity(1);
-        }, Qt::SingleShotConnection);
+            }
+        });
     }
     if (!duration) {
         finishGalleryAnimation();
@@ -1533,11 +1521,11 @@ void WidgetLibraryDialog::animateGallery(bool closing) {
     m_slideAnimation->pause();
 
     m_renderTimer.disconnect(this);
-    m_renderTimer.setInterval(qMax(1, activeDisplayInterval() / 2));
+    m_renderTimer.setInterval(activeDisplayInterval());
     m_motionClock.restart();
     connect(&m_renderTimer, &QTimer::timeout, this, [this, duration] {
         const int time = int(m_motionClock.elapsed());
-        if (time >= duration || SettingsAppearance::motionSpeed(this) == 0) {
+        if (time >= duration) {
             finishGalleryAnimation();
             return;
         }
@@ -1545,7 +1533,8 @@ void WidgetLibraryDialog::animateGallery(bool closing) {
     });
     m_renderTimer.start();
     if (liveBackdropEnabled()) {
-        m_liveBackdropTimer.start(activeDisplayInterval());
+        m_liveBackdropTimer.setInterval(displayFrameInterval(screen()));
+        m_liveBackdropTimer.start();
         refreshBackdrop();
     }
     timing.stage("started");

@@ -15,6 +15,7 @@ struct Item {
 };
 
 bool hasForeground(quintptr window, quint32 process);
+QList<Item> readNative(quintptr window, quint32 process);
 QList<Item> read(quintptr window, quint32 process);
 void trigger(quintptr window, quint32 process, const Item &item);
 }

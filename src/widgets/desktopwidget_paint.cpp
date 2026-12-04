@@ -8,7 +8,7 @@
 
 void DesktopWidget::paintOverlay(QPainter& painter)
 {
-    const qreal scale = qMax<qreal>(0.1, m_widgetScale);
+    const qreal scale = cardPaintScale();
     painter.save();
     GraphicsQuality::Scope imageQuality(imageAntialiasingEnabled());
     // 桌面液态玻璃在两种外观下均使用浅色文字和刻度，独立缩略图沿用自身底色。
@@ -50,7 +50,7 @@ void DesktopWidget::paintOverlay(QPainter& painter)
         applyFontSmoothing(font); painter.setFont(font);
         painter.setPen(CardInk::chrome("widget.custom.titleInk"));
         const QString name = m_custom.name.isEmpty() ? QStringLiteral("自定义组件") : m_custom.name;
-        const auto physical = WidgetGeometry::customLayout(size(), m_widgetScale).header;
+        const auto physical = WidgetGeometry::customLayout(size(), scale).header;
         const QRectF title(physical.topLeft() / scale, physical.size() / scale);
         ResponsiveLayout::drawSingleLine(painter, title, Qt::AlignVCenter | Qt::AlignLeft,
             painter.fontMetrics().elidedText(name + QStringLiteral("  ···"), Qt::ElideRight, qRound(title.width())));

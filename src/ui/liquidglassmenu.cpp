@@ -1,11 +1,11 @@
 #include "liquidglassmenu.h"
+#include "windowtransitions.h"
 #include "rendering/liquidglasswidget.h"
 #include "rendering/nativewindows.h"
 #include "rendering/renderdiagnostics.h"
 #include "rendering/responsivelayout.h"
 #include "ui/settingsmotion.h"
 #include "shell/shellappearance.h"
-#include "shell/shellmotion.h"
 #include "shell/shellpreferences.h"
 
 #include <QAction>
@@ -19,10 +19,15 @@
 #include <QPlainTextEdit>
 #include <memory>
 #include <QApplication>
+#include <QMouseEvent>
+#include <QToolButton>
 #include <QElapsedTimer>
+#include <QFontDatabase>
 #include <QGuiApplication>
 #include <QPainter>
 #include <QPixmapCache>
+#include <QProxyStyle>
+#include <QStyleOptionMenuItem>
 #include <QScreen>
 #include <QVector>
 #include "app/appsettings.h"
@@ -31,7 +36,6 @@
 #include <algorithm>
 #include <cmath>
 #include <QtMath>
-#include <cstring>
 
 #ifdef Q_OS_WIN
 #include <qt_windows.h>
@@ -43,6 +47,25 @@ qreal menuMetric(const char* name) { return ShellAppearance::number(name); }
 int menuPixels(const char* name) { return qRound(menuMetric(name)); }
 constexpr auto kIconProperty = "liquidGlassMenuIcon";
 constexpr auto kRasterProperty = "liquidGlassMenuRaster";
+constexpr int menuFontSize = 13;
+constexpr int menuRowHeight = 24;
+constexpr int menuSubmenuOverlap = 5;
+constexpr int menuSubmenuColumn = 31;
+
+const QStringList &menuFontFamilies()
+{
+    static const auto families = [] {
+        QStringList result;
+        for (const auto &path : {QStringLiteral(":/fonts/sfns-menu.ttf"), QStringLiteral(":/fonts/pingfang-ui-menu.ttf")}) {
+            const int id = QFontDatabase::addApplicationFont(path);
+            if (id >= 0)
+                result.append(QFontDatabase::applicationFontFamilies(id));
+        }
+        return result;
+    }();
+    return families;
+}
+
 void disableNativePopupMotion(WId id)
 {
 #ifdef Q_OS_WIN
@@ -108,186 +131,59 @@ void drawIcon(QPainter& painter, const QRectF& box, LiquidGlassMenu::Icon icon)
 }
 }
 
-class MenuClosingGhost final : public QWidget
+class LiquidGlassMenuStyle final : public QProxyStyle
 {
 public:
-    MenuClosingGhost(const QImage& frame, const QRect& frameGeometry, int fadeDuration)
-        : QWidget(nullptr), m_frame(frame), m_fadeDuration(fadeDuration)
+    explicit LiquidGlassMenuStyle(LiquidGlassMenu* menu) : m_menu(menu) { setParent(menu); }
+
+    int pixelMetric(PixelMetric metric, const QStyleOption* option, const QWidget* widget) const override
     {
-        setObjectName(QStringLiteral("glassMenuClosingFrame"));
-        setWindowFlags(Qt::Tool | Qt::FramelessWindowHint | Qt::WindowStaysOnTopHint
-                       | Qt::WindowTransparentForInput | Qt::WindowDoesNotAcceptFocus | Qt::NoDropShadowWindowHint);
-        setAttribute(Qt::WA_TranslucentBackground);
-        setAttribute(Qt::WA_ShowWithoutActivating);
-        setAttribute(Qt::WA_TransparentForMouseEvents);
-        setFocusPolicy(Qt::NoFocus);
-        setGeometry(frameGeometry);
-        m_ticker = new QTimer(this);
-        m_ticker->setTimerType(Qt::PreciseTimer);
-        const auto* output = QGuiApplication::screenAt(frameGeometry.center());
-        const qreal hz = output ? output->refreshRate() : 60.;
-        m_ticker->setInterval(qMax(1, qRound(1000. / qMax(1., hz))));
-        connect(m_ticker, &QTimer::timeout, this, [this]() { tick(); });
-    }
-    ~MenuClosingGhost() override
-    {
-#ifdef Q_OS_WIN
-        if (m_layerDc) {
-            SelectObject(m_layerDc, m_oldBitmap);
-            DeleteObject(m_bitmap);
-            DeleteDC(m_layerDc);
+        switch (metric) {
+        case PM_MenuPanelWidth: return 0;
+        case PM_MenuHMargin: return m_menu->m_style.menuPadding;
+        case PM_MenuVMargin: return m_menu->m_style.menuPadding + menuPixels("menu.verticalInset");
+        case PM_SubMenuOverlap: return 1 - m_menu->m_style.menuPadding - menuSubmenuOverlap;
+        default: return QProxyStyle::pixelMetric(metric, option, widget);
         }
-#endif
-        NativeWindows::unregisterGlassWindow(internalWinId());
-    }
-    void setFrame(const QImage& frame, const QRect& frameGeometry)
-    {
-        m_frame = frame;
-        setGeometry(frameGeometry);
-#ifdef Q_OS_WIN
-        prepareLayer();
-#endif
-    }
-    void alignTo(const QPoint& logicalOrigin, WId popupWindow)
-    {
-        move(logicalOrigin);
-#ifdef Q_OS_WIN
-        // The prepared ghost is shown directly by Win32. Its hidden QWidget
-        // geometry does not always propagate to the layered native window.
-        m_nativeOrigin = {};
-        m_hasNativeOrigin = ClientToScreen(reinterpret_cast<HWND>(popupWindow), &m_nativeOrigin);
-#else
-        Q_UNUSED(popupWindow);
-#endif
-    }
-    void prime()
-    {
-#ifdef Q_OS_WIN
-        if (prepareLayer() && presentLayer(0.)) {
-            SetWindowPos(reinterpret_cast<HWND>(winId()), HWND_TOPMOST, 0, 0, 0, 0,
-                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
-            NativeWindows::registerGlassWindow(winId());
-        }
-#endif
-    }
-    void startFade()
-    {
-        NativeWindows::registerGlassWindow(winId());
-#ifdef Q_OS_WIN
-        // Publish the existing layered surface before Qt withdraws the popup.
-        if ((m_layerDc || prepareLayer()) && presentLayer(1.)) {
-            SetWindowPos(reinterpret_cast<HWND>(winId()), HWND_TOPMOST, 0, 0, 0, 0,
-                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
-            m_nativeFade = true;
-            m_clock.start();
-            m_ticker->start();
-            return;
-        }
-#endif
-        show();
-        NativeWindows::placeDragging(winId());
-        m_clock.start();
-        m_ticker->start();
-    }
-protected:
-    void tick()
-    {
-        const qreal remaining = qMax(0., 1 - m_clock.elapsed() / qreal(m_fadeDuration));
-        m_level = remaining * remaining;
-#ifdef Q_OS_WIN
-        if (m_nativeFade) {
-            if (m_level > 0. && presentLayer(m_level))
-                return;
-            ShowWindow(reinterpret_cast<HWND>(winId()), SW_HIDE);
-            m_level = 0.;
-        }
-#endif
-        if (m_level > 0.) {
-            update();
-            return;
-        }
-        m_ticker->stop();
-        close();
-        deleteLater();
-        RenderDiagnostics::write(QStringLiteral("menu.ghost"),
-            QStringLiteral("done frames=%1 elapsed=%2ms").arg(m_frames).arg(m_clock.elapsed()));
     }
 
-    void paintEvent(QPaintEvent*) override
+    int styleHint(StyleHint hint, const QStyleOption* option, const QWidget* widget,
+                  QStyleHintReturn* result) const override
     {
-        QPainter painter(this);
-        painter.setOpacity(m_level);
-        painter.setRenderHint(QPainter::SmoothPixmapTransform);
-        painter.drawImage(rect(), m_frame);
-        ++m_frames;
+        if (hint == SH_Menu_Scrollable)
+            return true;
+        return QProxyStyle::styleHint(hint, option, widget, result);
     }
+
+    QSize sizeFromContents(ContentsType type, const QStyleOption* option, const QSize& contents,
+                           const QWidget* widget) const override
+    {
+        if (type == CT_Menu)
+            return contents;
+        if (type != CT_MenuItem)
+            return QProxyStyle::sizeFromContents(type, option, contents, widget);
+        const auto* item = qstyleoption_cast<const QStyleOptionMenuItem*>(option);
+        if (!item)
+            return contents;
+        if (item->menuItemType == QStyleOptionMenuItem::Separator)
+            return {1, m_menu->m_style.separatorHeight};
+        int titleWidth = contents.width();
+        if (item->menuItemType == QStyleOptionMenuItem::DefaultItem) {
+            auto font = m_menu->font();
+            font.setBold(true);
+            const QString title = item->text.section(QLatin1Char('\t'), 0, 0);
+            titleWidth = QFontMetrics(font).boundingRect({}, Qt::TextSingleLine | Qt::TextShowMnemonic, title).width();
+        }
+        int width = titleWidth + m_menu->m_style.textInset + m_menu->m_style.textRightInset;
+        if (m_menu->m_style.hasShortcuts)
+            width += menuPixels("menu.shortcutGap");
+        if (item->menuItemType == QStyleOptionMenuItem::SubMenu)
+            width += menuSubmenuColumn;
+        return {width, menuRowHeight};
+    }
+
 private:
-#ifdef Q_OS_WIN
-    bool prepareLayer()
-    {
-        const auto id = winId();
-        disableNativePopupMotion(id);
-        const auto hwnd = reinterpret_cast<HWND>(id);
-        if (m_frame.isNull())
-            return false;
-        const QSize size = m_frame.size();
-        if (m_layerDc && size != m_layerSize) {
-            SelectObject(m_layerDc, m_oldBitmap);
-            DeleteObject(m_bitmap);
-            DeleteDC(m_layerDc);
-            m_layerDc = nullptr;
-        }
-        if (!m_layerDc) {
-            BITMAPINFO info{};
-            info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-            info.bmiHeader.biWidth = size.width();
-            info.bmiHeader.biHeight = -size.height();
-            info.bmiHeader.biPlanes = 1;
-            info.bmiHeader.biBitCount = 32;
-            info.bmiHeader.biCompression = BI_RGB;
-            m_layerDc = CreateCompatibleDC(nullptr);
-            if (!m_layerDc)
-                return false;
-            m_bitmap = CreateDIBSection(m_layerDc, &info, DIB_RGB_COLORS, &m_layerPixels, nullptr, 0);
-            if (!m_bitmap) {
-                DeleteDC(m_layerDc);
-                m_layerDc = nullptr;
-                return false;
-            }
-            m_oldBitmap = SelectObject(m_layerDc, m_bitmap);
-            m_layerSize = size;
-        }
-        const auto image = m_frame.convertToFormat(QImage::Format_ARGB32_Premultiplied);
-        std::memcpy(m_layerPixels, image.constBits(), image.sizeInBytes());
-        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, GetWindowLongPtrW(hwnd, GWL_EXSTYLE) | WS_EX_LAYERED);
-        return true;
-    }
-
-    bool presentLayer(qreal opacity)
-    {
-        const auto hwnd = reinterpret_cast<HWND>(winId());
-        SIZE extent{m_layerSize.width(), m_layerSize.height()};
-        POINT source{};
-        BLENDFUNCTION blend{AC_SRC_OVER, 0, BYTE(qRound(opacity * 255)), AC_SRC_ALPHA};
-        return UpdateLayeredWindow(hwnd, nullptr, m_hasNativeOrigin ? &m_nativeOrigin : nullptr,
-                                   &extent, m_layerDc, &source, 0, &blend, ULW_ALPHA);
-    }
-
-    HDC m_layerDc = nullptr;
-    HBITMAP m_bitmap = nullptr;
-    HGDIOBJ m_oldBitmap = nullptr;
-    void* m_layerPixels = nullptr;
-    QSize m_layerSize;
-    POINT m_nativeOrigin{};
-    bool m_hasNativeOrigin = false;
-    bool m_nativeFade = false;
-#endif
-    QImage m_frame;
-    qreal m_level = 1.0;
-    int m_fadeDuration;
-    QTimer* m_ticker = nullptr;
-    QElapsedTimer m_clock;
-    int m_frames = 0;
+    LiquidGlassMenu* m_menu;
 };
 
 class LiquidGlassMenuSurface final : public QtGlassFlowScene
@@ -311,12 +207,79 @@ public:
     }
     void synchronizeMaterial()
     {
-        const QVariant hostTheme = m_menu->m_hostWidget
-            ? m_menu->m_hostWidget->window()->property("settingsDark") : QVariant{};
-        reloadMaterialFromSettings(hostTheme.isValid() ? hostTheme.toBool()
-                                                       : ShellPreferences::instance()->dark(), true);
+        const QVariant hostTheme = m_menu->m_hostWindow
+            ? m_menu->m_hostWindow->property("settingsDark")
+            : m_menu->m_hostWidget ? m_menu->m_hostWidget->window()->property("settingsDark") : QVariant{};
+        setDarkModeEnabled(hostTheme.isValid() ? hostTheme.toBool() : ShellPreferences::instance()->dark());
+        setLightSurface(true);
+        setMaterialStyle(LiquidGlassStyle::Style::LiquidGlass);
+        setLiquidGlassTransparency(LiquidGlassStyle::kDefaultTransparency);
+        setMaterialParameters({});
+    }
+    LiquidGlassMenuSurface* beginClose(const QImage& backdrop, const QRect& sourceRect, int duration)
+    {
+        auto* closing = new LiquidGlassMenuSurface(m_menu);
+        closing->setParent(nullptr, Qt::Tool | Qt::FramelessWindowHint | Qt::WindowStaysOnTopHint
+            | Qt::WindowTransparentForInput | Qt::WindowDoesNotAcceptFocus | Qt::NoDropShadowWindowHint);
+        closing->setObjectName(QStringLiteral("glassMenuClosingFrame"));
+        closing->setAttribute(Qt::WA_TranslucentBackground);
+        closing->setAttribute(Qt::WA_OpaquePaintEvent, false);
+        closing->setAttribute(Qt::WA_ShowWithoutActivating);
+        closing->setProperty("windowTransitionsExcluded", true);
+        closing->setRenderScale(renderScale());
+        closing->setRadius(m_radius);
+        closing->fit(QRect(QPoint(), size()));
+        closing->move(mapToGlobal(QPoint()));
+        closing->m_fadeBackdropRect = backdropRect();
+        closing->m_fadeInk = QImage((QSizeF(size()) * devicePixelRatioF()).toSize(),
+                                    QImage::Format_ARGB32_Premultiplied);
+        closing->m_fadeInk.setDevicePixelRatio(devicePixelRatioF());
+        closing->m_fadeInk.fill(Qt::transparent);
+        {
+            QPainter painter(&closing->m_fadeInk);
+            drawInk(painter);
+        }
+        closing->updateSelection();
+        closing->m_menu = nullptr;
+        closing->setMenuBackdrop(backdrop, sourceRect);
+        closing->setSurfaceOpacity(m_surfaceOpacity);
+
+        closing->show();
+        closing->m_fadeWindow = closing->winId();
+        disableNativePopupMotion(closing->m_fadeWindow);
+        NativeWindows::registerGlassWindow(closing->m_fadeWindow);
+        auto* timer = new QChronoTimer(QtGlassFlowScene::displayFrameInterval(closing->screen()), closing);
+        timer->setTimerType(Qt::PreciseTimer);
+        connect(timer, &QChronoTimer::timeout, closing, &LiquidGlassMenuSurface::refreshClosingBackdrop);
+        timer->start();
+
+        auto* fade = new QVariantAnimation(closing);
+        connect(fade, &QVariantAnimation::valueChanged, closing,
+                [closing](const QVariant& value) { closing->setSurfaceOpacity(value.toReal()); });
+        connect(fade, &QVariantAnimation::finished, closing, &QObject::deleteLater);
+        QTimer::singleShot(duration + 500, closing, &QObject::deleteLater);
+        connect(closing, &QOpenGLWidget::frameSwapped, fade,
+            [closing, fade, from = m_surfaceOpacity, duration] {
+                if (closing->hasCompleteFrame() && !fade->startValue().isValid())
+                    WindowTransitions::startOpacity(*fade, from, 0., duration, QEasingCurve::OutQuad);
+            });
+        return closing;
+    }
+    ~LiquidGlassMenuSurface() override
+    {
+        NativeWindows::unregisterGlassWindow(m_fadeWindow);
     }
     float backdropCaptureScale() const { return backdropRenderScale(); }
+    QRect backdropRect() const
+    {
+        const QRect face = m_menu->m_anchored ? rect() : panelRect().toAlignedRect();
+        const int margin = 1 + backdropSamplingMargin();
+        return face.adjusted(-margin, -margin, margin, margin);
+    }
+    void setMenuBackdrop(const QImage& image, const QRect& localRect)
+    {
+        setBackgroundImage(image, localRect);
+    }
     void fit(const QRect& bounds)
     {
         setGeometry(bounds);
@@ -340,23 +303,55 @@ public:
     }
     bool drawsSelection(const QAction* action) const
     {
-        return materialStyle() == LiquidGlassStyle::Style::LiquidGlass
-            && m_menu->m_style.pillHighlight && action && action == m_menu->activeAction()
+        return action && action == m_menu->activeAction()
             && action->isVisible() && action->isEnabled() && !action->isSeparator()
-            && !QRectF(m_menu->actionGeometry(const_cast<QAction*>(action))).adjusted(
-                menuMetric("menu.highlightInset"), menuMetric("menu.highlightInset"),
-                -menuMetric("menu.highlightInset"), -menuMetric("menu.highlightInset")).isEmpty();
+            && !selectionRect(action).isEmpty();
     }
 protected:
     void paintGL() override
+    {
+        if (m_menu)
+            updateSelection();
+        QtGlassFlowScene::paintGL();
+    }
+    void paintOverlay(QPainter& painter) override
+    {
+        painter.save();
+        painter.setOpacity(m_surfaceOpacity);
+        if (m_menu)
+            drawInk(painter);
+        else
+            painter.drawImage(QPoint(), m_fadeInk);
+        painter.restore();
+    }
+private:
+    void refreshClosingBackdrop()
+    {
+        if (m_fadePending || !screen())
+            return;
+        const QPoint origin = mapToGlobal(QPoint());
+        const QRect area = m_fadeBackdropRect.translated(origin).intersected(screen()->geometry());
+        const qreal scale = devicePixelRatioF() * backdropCaptureScale();
+        m_fadePending = true;
+        DesktopCapture::request(area, scale, m_fadeWindow, this,
+            [this, area, origin, scale](DesktopCapture::Frame frame) {
+                m_fadePending = false;
+                QImage backdrop = m_fadeCache.merge(std::move(frame), [area, scale] {
+                    return LiquidGlassWidget::desktopWallpaper(area, scale);
+                });
+                if (!backdrop.isNull()) {
+                    LiquidGlassWidget::compositeDesktopGlass(backdrop, area, m_fadeWindow);
+                    setMenuBackdrop(backdrop, area.translated(-origin));
+                }
+            }, 1, true);
+    }
+    void updateSelection()
     {
         const QAction* action = m_menu->activeAction();
         const bool selected = drawsSelection(action);
         setGlassObjectVisible(m_selectionObject, selected);
         if (selected) {
-            const qreal inset = menuMetric("menu.highlightInset");
-            const QRectF row = QRectF(m_menu->actionGeometry(const_cast<QAction*>(action)))
-                .adjusted(inset, inset, -inset, -inset);
+            const QRectF row = selectionRect(action);
             setGlassObjectGeometry(m_selectionObject, row.topLeft(), row.size());
             setGlassObjectCornerRadius(m_selectionObject, float(menuMetric("menu.highlightRadius")));
             const bool dark = darkModeEnabled();
@@ -366,12 +361,10 @@ protected:
             setGlassObjectFill(m_selectionObject, accent, accent, Qt::transparent, 0.0f,
                 panelRect(), float(m_radius));
         }
-        QtGlassFlowScene::paintGL();
     }
-    void paintOverlay(QPainter& painter) override
+    void drawInk(QPainter& painter)
     {
         painter.save();
-        painter.setOpacity(m_surfaceOpacity);
         painter.translate(panelRect().topLeft());
         QPainterPath panelPath;
         panelPath.addRoundedRect(QRectF(QPointF(0, 0), panelRect().size()), m_radius, m_radius);
@@ -379,7 +372,12 @@ protected:
         m_menu->paintContents(painter);
         painter.restore();
     }
-private:
+    QRectF selectionRect(const QAction* action) const {
+        const qreal horizontal = menuMetric("menu.highlightHorizontalInset");
+        const qreal vertical = menuMetric("menu.highlightInset");
+        return QRectF(m_menu->actionGeometry(const_cast<QAction*>(action)))
+            .adjusted(horizontal, vertical, -horizontal, -vertical);
+    }
     // 面板就是窗口去掉四周配置内边距的部分；行底顶到面板边缘（由菜单圆角裁形）。
     QRectF panelRect() const
     {
@@ -410,6 +408,11 @@ private:
         setGlassObjectGeometry(m_object, panel.topLeft(), panel.size());
     }
     LiquidGlassMenu* m_menu;
+    QImage m_fadeInk;
+    QRect m_fadeBackdropRect;
+    DesktopCapture::Cache m_fadeCache;
+    WId m_fadeWindow = 0;
+    bool m_fadePending = false;
     int m_object = -1;
     int m_selectionObject = -1;
     QSize m_bounds;
@@ -431,23 +434,19 @@ LiquidGlassMenu::LiquidGlassMenu(const QFont& textFont, QWidget* parent, Present
     setWindowFlags(Qt::Popup | Qt::FramelessWindowHint | Qt::NoDropShadowWindowHint);
     setAttribute(Qt::WA_TranslucentBackground);
     setAttribute(Qt::WA_OpaquePaintEvent, false);
-    QFont menuFont = textFont;
-    if (m_presentation == Presentation::Dock)
-        menuFont.setPixelSize(menuPixels("dock.menuFont"));
-    setFont(menuFont);
+    setSeparatorsCollapsible(true);
+    setFont(textFont);
+    setStyle(new LiquidGlassMenuStyle(this));
     // QMenu 只负责布局和命中区域，所有像素由透明玻璃子窗口绘制。
     applyMenuStyle();
-    AppSettings settings;
-    m_renderScale = qBound(.5f, settings.value(QStringLiteral("performance/renderScale"), 0.60).toFloat(), 1.5f);
+    connect(this, &QMenu::aboutToShow, this, &LiquidGlassMenu::applyMenuStyle);
     // QMenu::sizeHint can create the native raster window. Attach the GL child
     // first, so Qt selects texture composition before creating that handle.
     // No GL context/FBO is allocated until the menu is actually shown.
     createSurface();
-    m_captureTimer.setInterval(menuPixels("menu.captureActiveMs"));
-    connect(&m_captureTimer, &QTimer::timeout, this, &LiquidGlassMenu::refreshBackdrop);
+    m_captureTimer.setTimerType(Qt::PreciseTimer);
+    connect(&m_captureTimer, &QChronoTimer::timeout, this, &LiquidGlassMenu::refreshBackdrop);
     connect(this, &QMenu::hovered, this, [this]() {
-        if (m_openFade.state() != QAbstractAnimation::Running)
-            m_closingFrameDirty = true;
         if (m_surface)
             m_surface->update();
     });
@@ -493,6 +492,25 @@ void LiquidGlassMenu::setHostWindow(QWindow* host)
 
 bool LiquidGlassMenu::eventFilter(QObject* target, QEvent* event)
 {
+    if (m_toggleAnchor.isValid() && isVisible() && qobject_cast<QWidget*>(target)
+        && (event->type() == QEvent::MouseButtonPress || event->type() == QEvent::MouseButtonDblClick)) {
+        const auto* mouse = static_cast<QMouseEvent*>(event);
+        const auto global = mouse->globalPosition().toPoint();
+        if (mouse->button() == Qt::LeftButton && m_toggleAnchor.contains(global)
+            && !actionAt(mapFromGlobal(global))) {
+            const auto* popup = QApplication::activePopupWidget();
+            if (popup && (popup == this || !popup->geometry().contains(global))) {
+                // QWidget::isAncestorOf stops at a popup window. Follow its owners instead.
+                for (const auto* owner = popup; owner; owner = owner->parentWidget()) {
+                    if (owner == this) {
+                        event->accept();
+                        dismissFromAnchor();
+                        return true;
+                    }
+                }
+            }
+        }
+    }
     if (target == m_hostWindow && (event->type() == QEvent::Hide || event->type() == QEvent::Close))
         close();
     if (target == m_hostWindow && event->type() == QEvent::WindowStateChange
@@ -508,65 +526,58 @@ void LiquidGlassMenu::createSurface()
     if (m_surface)
         return;
     m_surface = new LiquidGlassMenuSurface(this);
-    m_surface->setRenderScale(m_renderScale);
-    m_surface->setRadius(m_style.radius);
-    connect(m_surface, &QOpenGLWidget::frameSwapped, this, [this] {
-        if (!m_closingFrameDirty || !isVisible() || !m_registeredWindow || closingFrameDuration() <= 0)
-            return;
-        const QImage frame = m_surface->surfaceSnapshot(true);
-        if (frame.isNull())
-            return;
-        m_closingFrameDirty = false;
-        const QRect globalRect(m_surface->mapToGlobal(QPoint()), m_surface->size());
-        if (auto* ghost = static_cast<MenuClosingGhost*>(m_preparedClosingGhost.data())) {
-            ghost->setFrame(frame, globalRect);
-        } else {
-            auto* prepared = new MenuClosingGhost(frame, globalRect, closingFrameDuration());
-            prepared->winId();
-            prepared->alignTo(globalRect.topLeft(), m_registeredWindow);
-            prepared->prime();
-            m_preparedClosingGhost = prepared;
-        }
+    connect(m_surface, &QtGlassFlowScene::displayCadenceChanged, this, [this] {
+        m_captureTimer.setInterval(QtGlassFlowScene::displayFrameInterval(screen()));
     });
+    m_surface->setRenderScale(qBound(.5f, AppSettings().value(QStringLiteral("performance/renderScale"), 0.60).toFloat(), 1.5f));
+    m_surface->setRadius(m_style.radius);
+
+}
+
+QString LiquidGlassMenu::shortcutText(const QAction* action) const
+{
+    const QString explicitText = action->text().section(QLatin1Char('\t'), 1);
+    if (!explicitText.isEmpty())
+        return explicitText;
+    return action->isShortcutVisibleInContextMenu() ? action->shortcut().toString(QKeySequence::NativeText)
+                                                    : QString();
 }
 
 void LiquidGlassMenu::applyMenuStyle()
 {
-    AppSettings settings;
-    const LiquidGlassStyle::Style material = LiquidGlassStyle::styleFromIndex(
-        settings.value(QStringLiteral("material/style"),
-                       LiquidGlassStyle::styleIndex(LiquidGlassStyle::kDefaultStyle)).toInt());
-    MenuStyle style;
-    const bool blur = material == LiquidGlassStyle::Style::Ios18Blur;
-    style.radius = menuMetric("menu.radius");
-    style.rowPadding = menuPixels(blur ? "menu.blurRowPadding" : "menu.liquidRowPadding");
-    style.minWidth = menuPixels(blur ? "menu.blurMinimumWidth" : "menu.liquidMinimumWidth");
-    style.textInset = menuPixels("menu.textInset");
-    style.textRightInset = menuPixels("menu.textRightInset");
-    style.menuPadding = menuPixels("menu.panelInset");
-    style.separatorHeight = menuPixels(blur ? "menu.blurSeparatorHeight" : "menu.liquidSeparatorHeight");
-    style.rowDividers = blur;
-    style.pillHighlight = !blur;
-    style.separatorLine = !blur;
+    auto menuFont = font();
+    auto families = menuFontFamilies();
+    for (const auto &family : menuFont.families())
+        if (!families.contains(family))
+            families.append(family);
+    menuFont.setFamilies(families);
+    menuFont.setHintingPreference(QFont::PreferNoHinting);
+    menuFont.setPixelSize(menuFontSize);
+    menuFont.setWeight(QFont::Normal);
+    menuFont.setLetterSpacing(QFont::PercentageSpacing, 100);
+    menuFont.setKerning(true);
     const auto menuActions = actions();
-    const bool hasLeadingGlyph = std::any_of(menuActions.cbegin(), menuActions.cend(), [](const QAction* action) {
-        return !action->isSeparator() &&
-            action->isVisible() && (action->isCheckable() || !action->icon().isNull() || action->property(kIconProperty).isValid());
+    const bool hasCheckmark = std::any_of(menuActions.cbegin(), menuActions.cend(), [](const QAction* action) {
+        return action->isVisible() && action->isCheckable();
     });
-    if (!hasLeadingGlyph)
-        style.textInset = menuPixels("menu.plainTextInset");
-    m_style = style;
-    const int verticalPadding = style.menuPadding + menuPixels("menu.verticalInset");
-    QString stylesheet = QStringLiteral(
-        "QMenu { background: transparent; border: none; padding: %8px %3px; }"
-        "QMenu::item { padding: %1px %6px %1px %5px; min-width: %2px; }"
-        "QMenu::separator { height: %4px; margin: 0px %7px; }")
-        .arg(style.rowPadding).arg(style.minWidth).arg(style.menuPadding)
-        .arg(style.separatorHeight).arg(style.textInset)
-        .arg(style.textRightInset)
-        .arg(menuMetric("menu.separatorLayoutInset")).arg(verticalPadding);
-    if (styleSheet() != stylesheet)
-        setStyleSheet(stylesheet);
+    const bool hasIcon = std::any_of(menuActions.cbegin(), menuActions.cend(), [](const QAction* action) {
+        return action->isVisible() && (!action->icon().isNull() || action->property(kIconProperty).isValid());
+    });
+    m_style.radius = menuMetric("menu.radius");
+    const int plainInset = menuPixels("menu.plainTextInset");
+    m_style.textInset = hasIcon ? menuPixels("menu.textInset") : plainInset;
+    if (hasCheckmark)
+        m_style.textInset = qMax(m_style.textInset, plainInset + 14);
+    m_style.textRightInset = plainInset;
+    m_style.menuPadding = menuPixels("menu.panelInset");
+    m_style.separatorHeight = menuPixels("menu.liquidSeparatorHeight");
+    m_style.hasShortcuts = std::any_of(menuActions.cbegin(), menuActions.cend(), [this](const QAction* action) {
+        return action->isVisible() && !shortcutText(action).isEmpty();
+    });
+    const int minimumPanelWidth = m_presentation == Presentation::MenuBar
+        ? (property("finderFileMenu").toBool() ? 244 : 142) : 0;
+    setMinimumWidth(minimumPanelWidth ? minimumPanelWidth + 2 * m_style.menuPadding : 0);
+    setFont(menuFont);
 }
 
 LiquidGlassMenu::~LiquidGlassMenu()
@@ -583,6 +594,8 @@ QAction* LiquidGlassMenu::addGlassAction(const QString& text, Icon icon)
 {
     QAction* action = addAction(text);
     action->setProperty(kIconProperty, int(icon));
+    if (isVisible())
+        applyMenuStyle();
     return action;
 }
 
@@ -610,15 +623,24 @@ QAction* LiquidGlassMenu::addRasterAction(const QString& accessibleName, const Q
 void LiquidGlassMenu::showEvent(QShowEvent* event)
 {
     if (!m_popupPrepared)
-        move(preparePopup(pos() + QPoint(menuPixels("menu.panelInset"), menuPixels("menu.panelInset"))));
+        preparePopup(pos() + QPoint(m_style.menuPadding, m_style.menuPadding));
     m_popupPrepared = false;
     QMenu::showEvent(event);
+    if (!m_toggleAnchor.isValid()) {
+        if (auto* button = qobject_cast<QToolButton*>(parentWidget()); button && button->menu() == this)
+            m_toggleAnchor = QRect(button->mapToGlobal(QPoint()), button->size());
+    }
+    if (m_toggleAnchor.isValid())
+        qApp->installEventFilter(this);
+    const auto* parent = dynamic_cast<const LiquidGlassMenu*>(parentWidget());
+    move(parent && parent->activeAction() && parent->activeAction()->menu() == this
+        ? submenuOrigin(*parent) : m_popupOrigin);
     createSurface();
     m_surface->setRadius(m_style.radius);
     m_surface->fit(rect());
     m_surface->synchronizeMaterial();
     m_ghostSpawned = false;
-    applyOpenProgress(menuFadeDuration("menu.fadeInMs") > 0 ? 0. : 1.);
+    applyOpenProgress(0.);
     m_surface->show();
     m_registeredWindow = winId();
     disableNativePopupMotion(m_registeredWindow);
@@ -636,9 +658,9 @@ void LiquidGlassMenu::showEvent(QShowEvent* event)
             .arg(m_hostWidget ? m_hostWidget->frameGeometry().y() : -1)
             .arg(m_hostWidget ? m_hostWidget->frameGeometry().width() : -1)
             .arg(m_hostWidget ? m_hostWidget->frameGeometry().height() : -1));
-    // 弹出后立刻补一次真实捕获：菜单这时还在淡入，替换背景不会被看见。
-    QTimer::singleShot(0, this, &LiquidGlassMenu::refreshBackdrop);
+    showInitialBackdrop();
     startOpenAnimation();
+    QTimer::singleShot(0, this, &LiquidGlassMenu::refreshBackdrop);
     m_frameNotificationsActive = true;
 #ifdef QT_TESTLIB_LIB
     m_frameNotificationsActive = !property("forcePopupPollingForTest").toBool();
@@ -649,38 +671,41 @@ void LiquidGlassMenu::showEvent(QShowEvent* event)
             m_frameAvailable = true;
             refreshBackdrop();
         });
-        m_captureTimer.setInterval(menuPixels("menu.captureIdleMs"));
     }
-    m_captureTimer.start(); // Independent of the desktop-card live setting.
+    m_captureTimer.setInterval(QtGlassFlowScene::displayFrameInterval(screen()));
+    m_captureTimer.start();
 }
 
 int LiquidGlassMenu::menuFadeDuration(const char* metric) const
 {
-    if (!ShellMotion::enabled())
-        return 0;
     return SettingsAppearance::motion(m_hostWidget ? m_hostWidget->window() : this, menuPixels(metric));
 }
 
 void LiquidGlassMenu::startOpenAnimation()
 {
     const int duration = menuFadeDuration("menu.fadeInMs");
+    disconnect(m_openFrame);
     m_openFade.stop();
-    applyOpenProgress(duration ? 0. : 1.);
-    if (!duration)
-        return;
-    m_openFade.setDuration(duration);
-    m_openFade.setEasingCurve(QEasingCurve::OutCubic);
-    m_openFade.setStartValue(0.);
-    m_openFade.setEndValue(1.);
-    m_openFade.start();
+    const auto start = [this, duration] {
+        WindowTransitions::startOpacity(m_openFade, m_surface->glassPresentationOpacity(), 1.,
+                                        duration, QEasingCurve::OutCubic);
+    };
+    if (m_surface->hasCompleteFrame()) {
+        start();
+    } else {
+        m_openFrame = connect(m_surface, &QOpenGLWidget::frameSwapped, this, [this, start] {
+            if (isVisible() && m_surface->hasCompleteFrame()) {
+                disconnect(m_openFrame);
+                start();
+            }
+        });
+    }
 }
 
 void LiquidGlassMenu::applyOpenProgress(qreal progress)
 {
     if (!m_surface)
         return;
-    if (progress >= 1.)
-        m_closingFrameDirty = true;
     m_surface->setSurfaceOpacity(progress);
     m_surface->update();
 }
@@ -723,22 +748,29 @@ LiquidGlassMenu* LiquidGlassMenu::reusable(QWidget* owner, const QString& role)
 
 void LiquidGlassMenu::setVisible(bool visible)
 {
-    if (!visible && isVisible())
+    if (visible && !isVisible()) {
+        const QSize extent = sizeHint();
+        m_surface->fit(QRect(QPoint(), extent));
+        const auto* parent = dynamic_cast<const LiquidGlassMenu*>(parentWidget());
+        const QPoint origin = parent && parent->activeAction() && parent->activeAction()->menu() == this
+            ? submenuOrigin(*parent) : (m_popupPrepared ? m_popupOrigin : pos());
+        auto* display = QGuiApplication::screenAt(QRect(origin, extent).center());
+        if (!display)
+            display = screen();
+        if (display) {
+            m_openingBackdropArea = m_surface->backdropRect().translated(origin).intersected(display->geometry());
+            m_openingBackdrop = DesktopCapture::grabVisibleBackdrop(m_openingBackdropArea,
+                display->devicePixelRatio() * m_surface->backdropCaptureScale());
+        }
+    } else if (!visible && isVisible()) {
         spawnClosingGhost();
+    }
     QMenu::setVisible(visible);
 }
 
-void LiquidGlassMenu::fadeCurrentContents()
+void LiquidGlassMenu::popup(const QPoint& position, const QRect& toggleAnchor)
 {
-    if (!isVisible())
-        return;
-    delete m_closingGhost.data();
-    spawnClosingGhost();
-    m_ghostSpawned = false;
-}
-
-void LiquidGlassMenu::popup(const QPoint& position)
-{
+    m_toggleAnchor = toggleAnchor;
     QElapsedTimer popupClock;
     popupClock.start();
     const QPoint origin = preparePopup(position);
@@ -747,21 +779,13 @@ void LiquidGlassMenu::popup(const QPoint& position)
         m_popupPrepared = false;
         setGeometry(QRect(origin, sizeHint()));
         m_surface->setRadius(m_style.radius);
-        if (m_presentation == Presentation::MenuBar) {
-            m_closingFrameDirty = true;
-            startOpenAnimation();
+        if (m_presentation == Presentation::MenuBar)
             raise();
-            m_surface->repaint();
-        } else {
-            m_surface->update();
-        }
+        m_surface->update();
         QTimer::singleShot(0, this, &LiquidGlassMenu::refreshBackdrop);
         update();
     } else {
         QMenu::popup(origin);
-        // The menu bar aligns the panel edge with its anchor, inside the outer inset.
-        if (m_presentation == Presentation::MenuBar && pos() != origin)
-            move(origin);
     }
     RenderDiagnostics::write("menu.popup.timing", QString("prepare_ms=%1 show_ms=%2")
         .arg(preparationMs).arg(popupClock.nsecsElapsed() / 1e6 - preparationMs));
@@ -769,6 +793,7 @@ void LiquidGlassMenu::popup(const QPoint& position)
 
 void LiquidGlassMenu::popupForControl(const QRect& control)
 {
+    m_toggleAnchor = control;
     QMenu::popup(preparePopup(control.center(), {}, Qt::TopEdge, menuPixels("menu.choiceGap"),
                               AnchorAlignment::Leading, control));
 }
@@ -791,15 +816,11 @@ QPoint LiquidGlassMenu::preparePopup(const QPoint& position, const QRect& anchor
     m_pointerOffset = 0;
     if (!isVisible())
         delete m_closingGhost.data();
-    AppSettings settings;
-    m_renderScale = qBound(.5f, settings.value(QStringLiteral("performance/renderScale"), 0.60).toFloat(), 1.5f);
-    if (m_surface)
-        m_surface->setRenderScale(m_renderScale);
     ++m_generation;
     m_cache.clear();
     m_capturePending = false;
-    m_unchangedCaptures = 0;
-    m_captureTimer.setInterval(menuPixels("menu.captureActiveMs"));
+    if (m_surface)
+        m_surface->setRenderScale(qBound(.5f, AppSettings().value(QStringLiteral("performance/renderScale"), 0.60).toFloat(), 1.5f));
     // 材质决定菜单外观，必须在算 sizeHint 之前应用。
     applyMenuStyle();
     QScreen* output = QGuiApplication::screenAt(position);
@@ -853,8 +874,11 @@ QPoint LiquidGlassMenu::preparePopup(const QPoint& position, const QRect& anchor
                 || control.center().y() <= available.center().y();
             origin = QPoint(control.left() - inset, placeBelow ? below : above);
         }
-        origin.setX(qBound(available.left(), origin.x(), qMax(available.left(), available.right() - extent.width() + 1)));
-        origin.setY(qBound(available.top(), origin.y(), qMax(available.top(), available.bottom() - extent.height() + 1)));
+        const int gutter = m_anchored ? 0 : m_style.menuPadding;
+        const int left = available.left() - gutter;
+        const int top = available.top() - gutter;
+        origin.setX(qBound(left, origin.x(), qMax(left, available.right() + gutter - extent.width() + 1)));
+        origin.setY(qBound(top, origin.y(), qMax(top, available.bottom() + gutter - extent.height() + 1)));
         const QRect captureArea(origin, extent);
         if (m_anchored) {
             const QPointF center = QRectF(captureArea).center();
@@ -871,27 +895,107 @@ QPoint LiquidGlassMenu::preparePopup(const QPoint& position, const QRect& anchor
                 .arg(available.width()).arg(available.height()));
         const double beforeSurfaceMs = preparationClock.nsecsElapsed() / 1e6;
         createSurface();
+        if (!isVisible()) {
+            m_surface->setRadius(m_style.radius);
+            m_surface->fit(QRect(QPoint(), extent));
+            m_surface->synchronizeMaterial();
+        }
         surfaceMs = preparationClock.nsecsElapsed() / 1e6 - beforeSurfaceMs;
     }
     RenderDiagnostics::write("menu.prepare.timing", QString("polished_ms=%1 layout_ms=%2 create_surface_ms=%3 total_ms=%4").arg(polishedMs).arg(layoutMs - polishedMs).arg(surfaceMs).arg(preparationClock.nsecsElapsed() / 1e6));
+    m_popupOrigin = origin;
     return origin;
+}
+
+QPoint LiquidGlassMenu::submenuOrigin(const LiquidGlassMenu& parent) const
+{
+    const auto* display = parent.screen();
+    if (!display)
+        return m_popupOrigin;
+    const int gutter = m_style.menuPadding;
+    const int parentGutter = parent.m_style.menuPadding;
+    const QRect panel = parent.geometry().adjusted(parentGutter, parentGutter, -parentGutter, -parentGutter);
+    const QRect available = display->availableGeometry();
+    const int right = panel.right() + 1 - menuSubmenuOverlap - gutter;
+    const int left = panel.left() + menuSubmenuOverlap - width() + gutter;
+    const bool fitsRight = right + width() - gutter <= available.right() + 1;
+    const bool fitsLeft = left + gutter >= available.left();
+    const bool opensRight = parent.isRightToLeft() ? !fitsLeft && fitsRight : fitsRight || !fitsLeft;
+    const int xmin = available.left() - gutter;
+    const int xmax = qMax(xmin, available.right() + 1 - width() + gutter);
+    const int x = qBound(xmin, opensRight ? right : left, xmax);
+    const auto row = parent.actionGeometry(parent.activeAction());
+    const int firstRowOffset = gutter + menuPixels("menu.verticalInset");
+    const int ymin = available.top() - gutter;
+    const int ymax = qMax(ymin, available.bottom() + 1 - height() + gutter);
+    const int y = qBound(ymin, parent.mapToGlobal(row.topLeft()).y() - firstRowOffset, ymax);
+    return QPoint(x, y);
+}
+
+void LiquidGlassMenu::invalidateBackdrop()
+{
+    // A relocated popup needs a fresh sample from underneath its new bounds.
+    ++m_generation;
+    m_capturePending = false;
+    m_frameAvailable = false;
+    m_cache.clear();
+    if (m_registeredWindow) {
+        showInitialBackdrop();
+    } else if (m_surface) {
+        m_lastBackdrop = {};
+        m_lastBackdropRect = {};
+        m_lastBackdropArea = {};
+        disconnect(m_openFrame);
+        m_openFade.stop();
+        applyOpenProgress(0.);
+        m_surface->setMenuBackdrop({}, {});
+    }
+}
+
+void LiquidGlassMenu::showInitialBackdrop()
+{
+    if (!screen())
+        return;
+    const QPoint origin = m_surface->mapToGlobal(QPoint());
+    const QRect area = m_surface->backdropRect().translated(origin).intersected(screen()->geometry());
+    const qreal scale = devicePixelRatioF() * m_surface->backdropCaptureScale();
+    QImage backdrop = area == m_openingBackdropArea ? m_openingBackdrop : QImage{};
+    m_openingBackdrop = {};
+    m_openingBackdropArea = {};
+    if (backdrop.isNull()) {
+        backdrop = LiquidGlassWidget::desktopWallpaper(area, scale);
+        const QRect overlap = area.intersected(m_lastBackdropArea);
+        if (!backdrop.isNull() && !m_lastBackdrop.isNull() && !overlap.isEmpty()) {
+            const auto project = [](const QRect &overlap, const QRect &area, const QImage &image) {
+                const qreal sx = image.width() / qreal(area.width());
+                const qreal sy = image.height() / qreal(area.height());
+                return QRectF((overlap.x() - area.x()) * sx, (overlap.y() - area.y()) * sy,
+                              overlap.width() * sx, overlap.height() * sy);
+            };
+            QPainter painter(&backdrop);
+            painter.resetTransform();
+            painter.scale(1. / backdrop.devicePixelRatio(), 1. / backdrop.devicePixelRatio());
+            painter.setRenderHint(QPainter::SmoothPixmapTransform);
+            painter.drawImage(project(overlap, area, backdrop), m_lastBackdrop,
+                              project(overlap, m_lastBackdropArea, m_lastBackdrop));
+        }
+    }
+    m_lastBackdrop = std::move(backdrop);
+    m_lastBackdropArea = area;
+    m_lastBackdropRect = area.translated(-origin);
+    m_surface->setMenuBackdrop(m_lastBackdrop, m_lastBackdropRect);
 }
 
 void LiquidGlassMenu::releaseBackdrop()
 {
-    delete m_preparedClosingGhost.data();
-    m_closingFrameDirty = false;
+    disconnect(m_openFrame);
+    m_openFade.stop();
     DesktopCapture::setFrameListener(this, {});
     m_frameNotificationsActive = false;
-    m_frameAvailable = false;
     m_captureTimer.stop();
-    m_openFade.stop();
-    ++m_generation;
-    m_capturePending = false;
     NativeWindows::unregisterGlassWindow(m_registeredWindow);
     m_registeredWindow = 0;
-    m_cache.clear();
-    m_lastBackdrop = {};
+    invalidateBackdrop();
 }
 
 int LiquidGlassMenu::closingFrameDuration() const
@@ -899,41 +1003,46 @@ int LiquidGlassMenu::closingFrameDuration() const
     return menuFadeDuration("menu.fadeOutMs");
 }
 
+void LiquidGlassMenu::dismissFromAnchor()
+{
+    // A click on the opener belongs to this popup, including when a submenu owns the grab.
+    const auto stopReplayAndFade = [](LiquidGlassMenu* menu) {
+        menu->setAttribute(Qt::WA_NoMouseReplay);
+        menu->m_ghostSpawned = true;
+        delete menu->m_closingGhost.data();
+    };
+    stopReplayAndFade(this);
+    QList<QPointer<LiquidGlassMenu>> visibleSubmenus;
+    for (auto* submenu : findChildren<QMenu*>()) {
+        if (auto* glass = dynamic_cast<LiquidGlassMenu*>(submenu)) {
+            stopReplayAndFade(glass);
+            if (glass->isVisible())
+                visibleSubmenus.prepend(glass);
+        }
+    }
+    for (const auto& submenu : visibleSubmenus)
+        if (submenu && submenu->isVisible())
+            submenu->hide();
+    hide();
+}
+
 void LiquidGlassMenu::spawnClosingGhost()
 {
-    const int fade = closingFrameDuration();
-    if (m_ghostSpawned || !m_registeredWindow || !m_surface || fade <= 0)
+    if (m_ghostSpawned || !m_registeredWindow || !m_surface || m_lastBackdrop.isNull()
+        || !m_surface->hasCompleteFrame() || m_surface->glassPresentationOpacity() <= 0.)
+        return;
+    const auto duration = closingFrameDuration();
+    if (duration <= 0)
         return;
     m_ghostSpawned = true;
-    if (m_preparedClosingGhost && !m_closingFrameDirty &&
-        m_openFade.state() != QAbstractAnimation::Running) {
-        auto* ghost = static_cast<MenuClosingGhost*>(m_preparedClosingGhost.data());
-        m_preparedClosingGhost = nullptr;
-        ghost->alignTo(m_surface->mapToGlobal(QPoint()), m_registeredWindow);
-        m_closingGhost = ghost;
-        ghost->startFade();
-        return;
-    }
-    const QImage frame = m_surface->surfaceSnapshot(true);
-    // 子控件的 geometry() 是相对父窗口的（永远是 0,0），必须映射成全局坐标，
-    // 否则回收动画会被放到屏幕左上角。
-    const QRect globalRect(m_surface->mapToGlobal(QPoint(0, 0)), m_surface->size());
-    RenderDiagnostics::write(QStringLiteral("menu.close"),
-        QStringLiteral("frame=%1x%2 geometry=%3,%4 %5x%6")
-            .arg(frame.width()).arg(frame.height())
-            .arg(globalRect.x()).arg(globalRect.y())
-            .arg(globalRect.width()).arg(globalRect.height()));
-    if (!frame.isNull()) {
-        auto* ghost = new MenuClosingGhost(frame, globalRect, fade);
-        ghost->alignTo(globalRect.topLeft(), m_registeredWindow);
-        m_closingGhost = ghost;
-        ghost->startFade();
-    }
+    m_closingGhost = m_surface->beginClose(m_lastBackdrop, m_lastBackdropRect, duration);
 }
 
 void LiquidGlassMenu::hideEvent(QHideEvent* event)
 {
     // 正常关闭路径。
+    qApp->removeEventFilter(this);
+    m_toggleAnchor = {};
     spawnClosingGhost();
     releaseBackdrop();
     QMenu::hideEvent(event);
@@ -942,59 +1051,67 @@ void LiquidGlassMenu::hideEvent(QHideEvent* event)
 void LiquidGlassMenu::resizeEvent(QResizeEvent* event)
 {
     QMenu::resizeEvent(event);
-    if (m_surface) {
+    if (m_surface)
         m_surface->fit(rect());
-        if (isVisible() && m_openFade.state() != QAbstractAnimation::Running)
-            m_closingFrameDirty = true;
+    if (isVisible() && m_registeredWindow && event->oldSize() != event->size()) {
+        invalidateBackdrop();
+        refreshBackdrop();
     }
 }
 
 void LiquidGlassMenu::moveEvent(QMoveEvent* event)
 {
     QMenu::moveEvent(event);
-    if (isVisible() && m_registeredWindow) {
-        m_unchangedCaptures = 0;
-        m_captureTimer.setInterval(menuPixels("menu.captureActiveMs"));
+    if (isVisible() && m_registeredWindow && event->oldPos() != event->pos()) {
+        invalidateBackdrop();
         refreshBackdrop();
     }
 }
 
 void LiquidGlassMenu::refreshBackdrop()
 {
-    if (!isVisible() || !m_registeredWindow || m_capturePending)
+    if (!isVisible() || !m_registeredWindow || m_capturePending || !screen())
+        return;
+    const QRect popupGeometry = geometry();
+    const QRect localRect = m_surface->backdropRect();
+    const QRect area = localRect.translated(popupGeometry.topLeft()).intersected(screen()->geometry());
+    if (area.isEmpty())
         return;
     m_capturePending = true;
     m_frameAvailable = false;
     const quint64 generation = m_generation;
-    const QRect area = geometry();
+    const QRect sourceRect = area.translated(-popupGeometry.topLeft());
     const qreal scale = devicePixelRatioF() * m_surface->backdropCaptureScale();
     DesktopCapture::request(area, scale, m_registeredWindow, this,
-        [this, generation, area](DesktopCapture::Frame frame) {
+        [this, generation, popupGeometry, area, sourceRect, scale](DesktopCapture::Frame frame) {
             if (generation != m_generation)
                 return;
             m_capturePending = false;
-            if (!isVisible())
+            if (!isVisible() || !screen())
                 return;
-            if (area != geometry()) {
+            if (scale != devicePixelRatioF() * m_surface->backdropCaptureScale()
+                || popupGeometry != geometry() || sourceRect != m_surface->backdropRect().intersected(
+                    screen()->geometry().translated(-popupGeometry.topLeft()))) {
                 refreshBackdrop();
                 return;
             }
-            QImage backdrop = m_cache.merge(std::move(frame));
-            if (backdrop.isNull())
+            QImage backdrop = m_cache.merge(std::move(frame), [area, scale] {
+                return LiquidGlassWidget::desktopWallpaper(area, scale);
+            });
+            if (backdrop.isNull()) {
+                RenderDiagnostics::write("menu.backdrop-incomplete",
+                    QString("pos=%1,%2 size=%3x%4").arg(area.x()).arg(area.y())
+                        .arg(area.width()).arg(area.height()), 1000);
                 return;
+            }
             LiquidGlassWidget::compositeDesktopGlass(backdrop, area, m_registeredWindow);
-            const bool changed = backdrop != m_lastBackdrop;
+            const bool changed = backdrop != m_lastBackdrop || sourceRect != m_lastBackdropRect;
             if (changed) {
                 m_lastBackdrop = backdrop;
-                if (m_openFade.state() != QAbstractAnimation::Running)
-                    m_closingFrameDirty = true;
-                m_surface->setBackgroundImage(backdrop);
+                m_lastBackdropArea = area;
+                m_lastBackdropRect = sourceRect;
+                m_surface->setMenuBackdrop(backdrop, sourceRect);
             }
-            m_unchangedCaptures = changed ? 0 : qMin(6, m_unchangedCaptures + 1);
-            const int interval = m_frameNotificationsActive || m_unchangedCaptures >= 6
-                                     ? menuPixels("menu.captureIdleMs") : menuPixels("menu.captureActiveMs");
-            if (m_captureTimer.isActive() && m_captureTimer.interval() != interval)
-                m_captureTimer.setInterval(interval);
             if (m_frameAvailable)
                 QTimer::singleShot(0, this, [this, generation] {
                     if (generation == m_generation && m_frameAvailable) refreshBackdrop();
@@ -1009,6 +1126,9 @@ void LiquidGlassMenu::paintEvent(QPaintEvent*)
 
 bool LiquidGlassMenu::event(QEvent* event)
 {
+    if (m_surface && isVisible() && (event->type() == QEvent::ActionAdded
+        || event->type() == QEvent::ActionChanged || event->type() == QEvent::ActionRemoved))
+        applyMenuStyle();
     const bool handled = QMenu::event(event);
     switch (event->type()) {
     case QEvent::WinIdChange:
@@ -1019,8 +1139,13 @@ bool LiquidGlassMenu::event(QEvent* event)
             NativeWindows::unregisterGlassWindow(m_registeredWindow);
             m_registeredWindow = internalWinId();
             NativeWindows::registerGlassWindow(m_registeredWindow);
-            ++m_generation;
-            m_capturePending = false;
+            invalidateBackdrop();
+        }
+        break;
+    case QEvent::DevicePixelRatioChange:
+        if (isVisible() && m_registeredWindow) {
+            invalidateBackdrop();
+            QTimer::singleShot(0, this, &LiquidGlassMenu::refreshBackdrop);
         }
         break;
     case QEvent::KeyPress:
@@ -1029,8 +1154,6 @@ bool LiquidGlassMenu::event(QEvent* event)
     case QEvent::ActionAdded:
     case QEvent::ActionRemoved:
         if (m_surface && isVisible()) {
-            if (m_openFade.state() != QAbstractAnimation::Running)
-                m_closingFrameDirty = true;
             m_surface->update();
         }
         break;
@@ -1056,36 +1179,17 @@ void LiquidGlassMenu::paintContents(QPainter& painter)
     const auto menuActions = actions();
     const qreal leading = m_style.textInset;
 
-    QVector<QRectF> itemRows;
-    QVector<QRectF> separatorRows;
+    const qreal inset = menuMetric("menu.separatorPaintInset");
+    const QPen separatorPen(ShellAppearance::color("menu.separator", dark),
+                            menuMetric("menu.separatorStroke"));
+    painter.setPen(separatorPen);
     for (const QAction* action : menuActions) {
-        if (!action->isVisible())
+        if (!action->isVisible() || !action->isSeparator())
             continue;
-        const QRectF geometry = actionGeometry(const_cast<QAction*>(action));
-        if (geometry.isEmpty())
-            continue;
-        if (action->isSeparator())
-            separatorRows.append(geometry);
-        else
-            itemRows.append(geometry);
-    }
-
-    if (m_style.rowDividers) {
-        // 磨砂玻璃按 iPadOS：整个菜单是同一种底色，行与行之间只有一条 1px 发丝线，
-        // 不再给「分隔带」铺底板、也不再给行铺亮底，否则线间会多出一条灰带。
-        painter.setPen(QPen(ShellAppearance::color("menu.separator", dark), menuMetric("menu.separatorStroke")));
-        for (int i = 0; i + 1 < itemRows.size(); ++i) {
-            const QRectF& geometry = itemRows.at(i);
-            painter.drawLine(QPointF(geometry.left(), geometry.bottom()),
-                             QPointF(geometry.right(), geometry.bottom()));
-        }
-    } else if (m_style.separatorLine) {
-        // 液态玻璃只在分组之间画一条内缩短线。
-        painter.setPen(QPen(ShellAppearance::color("menu.separator", dark), menuMetric("menu.separatorStroke")));
-        const qreal inset = m_style.menuPadding + m_style.textInset;
-        for (const QRectF& separator : separatorRows)
-            painter.drawLine(QPointF(inset, separator.center().y()),
-                             QPointF(width() - inset, separator.center().y()));
+        const QRectF row = actionGeometry(const_cast<QAction*>(action));
+        if (row.width() > 2 * inset)
+            painter.drawLine(QPointF(row.left() + inset, row.center().y()),
+                             QPointF(row.right() - inset, row.center().y()));
     }
 
     for (const QAction* action : menuActions) {
@@ -1096,26 +1200,7 @@ void LiquidGlassMenu::paintContents(QPainter& painter)
         if (action == defaultAction())
             rowFont.setBold(true);
         painter.setFont(rowFont);
-        const bool selected = action == activeAction() && action->isEnabled();
         const bool nativeSelection = m_surface->drawsSelection(action);
-        if (selected && !nativeSelection) {
-            if (m_style.pillHighlight) {
-                // Other material styles retain their existing painted highlight.
-                QLinearGradient highlight(item.topLeft(), item.bottomLeft());
-                highlight.setColorAt(0, ShellAppearance::color("menu.highlightTop", dark));
-                highlight.setColorAt(1, ShellAppearance::color("menu.highlightBottom", dark));
-                painter.setBrush(highlight);
-                painter.setPen(QPen(ShellAppearance::color("menu.highlightRim", dark), menuMetric("menu.highlightRimStroke")));
-                const qreal inset = menuMetric("menu.highlightInset");
-                const qreal radius = menuMetric("menu.highlightRadius");
-                painter.drawRoundedRect(item.adjusted(inset, inset, -inset, -inset), radius, radius);
-            } else {
-                // 磨砂玻璃：行底顶到菜单边缘，形状由菜单圆角裁出（没有内缩、没有每行圆角）。
-                painter.setPen(Qt::NoPen);
-                painter.setBrush(ShellAppearance::color("menu.highlightFlat", dark));
-                painter.drawRect(item);
-            }
-        }
         if (action->property(kRasterProperty).isValid()) {
             const QImage image = action->property(kRasterProperty).value<QImage>();
             const qreal inset = menuMetric("menu.rasterInset");
@@ -1148,14 +1233,13 @@ void LiquidGlassMenu::paintContents(QPainter& painter)
             drawIcon(painter, iconBox, icon);
         }
         const QString label = action->text().section(QLatin1Char('\t'), 0, 0);
-        QString shortcut = action->text().section(QLatin1Char('\t'), 1);
-        if (shortcut.isEmpty()) shortcut = action->shortcut().toString(QKeySequence::NativeText);
+        const QString shortcut = shortcutText(action);
         const qreal shortcutWidth = shortcut.isEmpty() ? 0 : painter.fontMetrics().horizontalAdvance(shortcut) + menuMetric("menu.shortcutGap");
         const qreal trailing = m_style.textRightInset;
-        const qreal submenuReserve = action->menu() ? menuMetric("menu.submenuReserve") : 0;
+        const qreal submenuReserve = action->menu() ? menuSubmenuColumn : 0;
         const QRectF titleRect = item.adjusted(leading, 0, -trailing - shortcutWidth - submenuReserve, 0);
         painter.drawText(titleRect, Qt::AlignLeft | Qt::AlignVCenter | Qt::TextShowMnemonic,
-                         painter.fontMetrics().elidedText(label, Qt::ElideRight,
+                         painter.fontMetrics().elidedText(label, Qt::ElideMiddle,
                              qMax(0, qFloor(titleRect.width())), Qt::TextShowMnemonic));
         if (!shortcut.isEmpty()) {
             painter.setPen(action->isEnabled() && !nativeSelection ? ShellAppearance::color("menu.shortcut", dark) : color);

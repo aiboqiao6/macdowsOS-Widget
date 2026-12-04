@@ -20,7 +20,6 @@ FocusScope {
     visible: opened || opacity > 0
     opacity: opened ? 1 : 0
     Behavior on opacity {
-        enabled: FinderAppearance.motion
         NumberAnimation { duration: overview.transitionDuration }
     }
 

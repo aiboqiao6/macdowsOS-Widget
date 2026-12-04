@@ -203,7 +203,7 @@ bool ApplicationMenu::hasForeground(quintptr id, quint32 process) {
     return GetForegroundWindow() == window && belongsToProcess(window, process);
 }
 
-QList<ApplicationMenu::Item> ApplicationMenu::read(quintptr id, quint32 process) {
+QList<ApplicationMenu::Item> ApplicationMenu::readNative(quintptr id, quint32 process) {
     const auto window = reinterpret_cast<HWND>(id);
     if (!belongsToProcess(window, process))
         return {};
@@ -215,9 +215,17 @@ QList<ApplicationMenu::Item> ApplicationMenu::read(quintptr id, quint32 process)
         if (!item.title.isEmpty())
             items.append(item);
     }
+    return items;
+}
+
+QList<ApplicationMenu::Item> ApplicationMenu::read(quintptr id, quint32 process) {
+    const auto window = reinterpret_cast<HWND>(id);
+    if (!belongsToProcess(window, process))
+        return {};
+    auto items = readNative(id, process);
     const AutomationThread thread;
     if (SUCCEEDED(thread.initialized))
-        items.append(automationItems(window, process, count > 0));
+        items.append(automationItems(window, process, GetMenuItemCount(GetMenu(window)) > 0));
     return items;
 }
 
@@ -255,6 +263,7 @@ void ApplicationMenu::trigger(quintptr id, quint32 process, const Item &item) {
 
 #else
 bool ApplicationMenu::hasForeground(quintptr, quint32) { return false; }
+QList<ApplicationMenu::Item> ApplicationMenu::readNative(quintptr, quint32) { return {}; }
 QList<ApplicationMenu::Item> ApplicationMenu::read(quintptr, quint32) { return {}; }
 void ApplicationMenu::trigger(quintptr, quint32, const Item &) {}
 #endif

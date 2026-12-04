@@ -2,6 +2,7 @@
 
 #include "rendering/desktopcapture.h"
 #include <QDialog>
+#include <QChronoTimer>
 #include <QPixmap>
 #include <QPointer>
 #include <QVector>
@@ -12,7 +13,6 @@ class QLineEdit;
 class QPushButton;
 class QStackedWidget;
 class UpdateChecker;
-class SettingsFrameClock;
 class SettingsPageCurtain;
 
 class SettingsDialog final : public QDialog
@@ -38,7 +38,9 @@ protected:
     bool eventFilter(QObject* object, QEvent* event) override;
     bool nativeEvent(const QByteArray& eventType, void* message, qintptr* result) override;
 private:
+    friend class WidgetRegression;
     void refreshBackdrop();
+    void updateBackdropCadence();
     void presentBackdrop(DesktopCapture::Frame frame);
     void refreshLayout();
     void updateInterfaceScale();
@@ -77,7 +79,7 @@ private:
     qreal m_effectiveScale = 1;
     QFont m_baseFont;
     QSizeF m_unscaledWindowSize;
-    QMetaObject::Connection m_screenConnection;
+    QMetaObject::Connection m_screenConnection, m_refreshRateConnection;
     QFont m_layoutFont;
     qreal m_layoutDpi = 0, m_layoutDpr = 0;
     int m_layoutWidth = -1;
@@ -85,8 +87,6 @@ private:
     QPoint m_dragOffset;
     quint64 m_generation = 0;
     WId m_registeredWindow = 0;
-    SettingsFrameClock* m_frameClock = nullptr;
+    QChronoTimer m_backdropTimer;
     QImage m_lastBackdrop;
-    int m_unchangedBackdropSamples = 0;
-    QElapsedTimer m_captureCadence;
 };

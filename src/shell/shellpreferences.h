@@ -26,7 +26,6 @@ class ShellPreferences final : public QObject {
     void reload();
     QColor accent() const;
     bool dark() const;
-    bool motion() const;
     void restoreGroup(const QString &prefix);
   signals:
     void changed(const QString &key);

@@ -109,7 +109,12 @@
     ],
     "weightSum": 0.9999969899654388
   },
-  "controlProfile": {
+  "macProviderProfile": {
+    "source": "native-control-center-provider-accessibility.json, standard contrast",
+    "opacities": [1, 0.1, 0.5, 1],
+    "distances": [-100, -1, 0, 0]
+  },
+  "swiftUIHostProfile": {
     "opacities": [
       1,
       1,

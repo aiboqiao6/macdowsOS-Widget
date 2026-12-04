@@ -68,6 +68,11 @@ void logCaptureFailure(const char *stage, quintptr target = 0, quint32 error = 0
         error = quint32(winrt::to_hresult());
     if (error)
         details += QString(" HRESULT=0x%1").arg(error, 8, 16, QLatin1Char('0'));
+    if (target) {
+        wchar_t name[128]{};
+        if (GetClassNameW(reinterpret_cast<HWND>(target), name, int(std::size(name))))
+            details += QStringLiteral(" class=") + QString::fromWCharArray(name);
+    }
 #endif
     RenderDiagnostics::write(QString("capture.failure/%1").arg(stage), details, 1000);
 }
@@ -114,9 +119,9 @@ struct CapturePart {
 };
 
 #ifdef Q_OS_WIN
-class MonitorOrigins final : public QObject {
+class MonitorBounds final : public QObject {
   public:
-    explicit MonitorOrigins(QObject *parent) : QObject(parent) {
+    explicit MonitorBounds(QObject *parent) : QObject(parent) {
         const auto watch = [this](QScreen *screen) {
             connect(screen, &QScreen::geometryChanged, this, [this]() { dirty = true; });
             dirty = true;
@@ -126,54 +131,70 @@ class MonitorOrigins final : public QObject {
         connect(qApp, &QGuiApplication::screenAdded, this, watch);
         connect(qApp, &QGuiApplication::screenRemoved, this, [this]() { dirty = true; });
     }
-    QPoint get(QScreen *screen) {
+    QRect get(QScreen *screen) {
         if (dirty) {
-            positions.clear();
+            bounds.clear();
             EnumDisplayMonitors(
                 nullptr, nullptr,
                 [](HMONITOR monitor, HDC, LPRECT, LPARAM data) -> BOOL {
-                    auto *origins = reinterpret_cast<MonitorOrigins *>(data);
+                    auto *monitors = reinterpret_cast<MonitorBounds *>(data);
                     MONITORINFOEXW info{};
                     info.cbSize = sizeof(info);
                     if (GetMonitorInfoW(monitor, &info))
-                        origins->positions.insert(QString::fromWCharArray(info.szDevice),
-                                                  QPoint(info.rcMonitor.left, info.rcMonitor.top));
+                        monitors->bounds.insert(QString::fromWCharArray(info.szDevice),
+                            QRect(info.rcMonitor.left, info.rcMonitor.top,
+                                  info.rcMonitor.right - info.rcMonitor.left,
+                                  info.rcMonitor.bottom - info.rcMonitor.top));
                     return TRUE;
                 },
                 reinterpret_cast<LPARAM>(this));
             dirty = false;
         }
-        return positions.value(screen->name(), screen->geometry().topLeft());
+        return bounds.value(screen->name());
     }
 
   private:
     bool dirty = true;
-    QHash<QString, QPoint> positions;
+    QHash<QString, QRect> bounds;
 };
 #endif
 
 QVector<CapturePart> captureParts(const QRect &area, qreal scale) {
     QVector<CapturePart> parts;
     for (QScreen *screen : QGuiApplication::screens()) {
-        const QRect intersection = area.intersected(screen->geometry());
+        const QRect display = screen->geometry();
+        const QRect intersection = area.intersected(display);
         if (intersection.isEmpty())
             continue;
-        QPoint nativeOrigin = screen->geometry().topLeft();
-#ifdef Q_OS_WIN
-        static QPointer<MonitorOrigins> origins;
-        if (!origins)
-            origins = new MonitorOrigins(qApp);
-        nativeOrigin = origins->get(screen);
-#endif
         const qreal dpr = screen->devicePixelRatio();
-        const QPoint local = intersection.topLeft() - screen->geometry().topLeft();
-        const QPoint offset = intersection.topLeft() - area.topLeft();
-        parts.append(
-            {QRect(nativeOrigin + QPoint(qRound(local.x() * dpr), qRound(local.y() * dpr)),
-                   QSize(qRound(intersection.width() * dpr), qRound(intersection.height() * dpr))),
-             QRect(QPoint(qRound(offset.x() * scale), qRound(offset.y() * scale)),
-                   QPoint(qRound((offset.x() + intersection.width()) * scale) - 1,
-                          qRound((offset.y() + intersection.height()) * scale) - 1))});
+        QRect nativeDisplay(display.topLeft(), (QSizeF(display.size()) * dpr).toSize());
+#ifdef Q_OS_WIN
+        static QPointer<MonitorBounds> monitors;
+        if (!monitors)
+            monitors = new MonitorBounds(qApp);
+        const QRect physical = monitors->get(screen);
+        if (!physical.isEmpty())
+            nativeDisplay = physical;
+#endif
+        const auto scaledEdges = [](const QRect &rect, QPoint origin, qreal factor) {
+            const QPoint first = rect.topLeft() - origin;
+            const QPoint end = first + QPoint(rect.width(), rect.height());
+            return QRect(qRound(first.x() * factor), qRound(first.y() * factor),
+                         qRound(end.x() * factor) - qRound(first.x() * factor),
+                         qRound(end.y() * factor) - qRound(first.y() * factor));
+        };
+        // Round both edges in the same display coordinate space. At the far edge
+        // the native monitor bounds absorb any rounding of Qt's logical size.
+        QRect source = scaledEdges(intersection, display.topLeft(), dpr);
+        source.translate(nativeDisplay.topLeft());
+        if (intersection.right() == display.right())
+            source.setRight(nativeDisplay.right());
+        if (intersection.bottom() == display.bottom())
+            source.setBottom(nativeDisplay.bottom());
+        source = source.intersected(nativeDisplay);
+        const QRect destination = scaledEdges(intersection, area.topLeft(), scale);
+        if (!source.isEmpty() && !destination.isEmpty())
+            parts.append({source, destination});
     }
     return parts;
 }
@@ -300,6 +321,17 @@ namespace wdx = winrt::Windows::Graphics::DirectX;
 namespace wdx11 = winrt::Windows::Graphics::DirectX::Direct3D11;
 using Microsoft::WRL::ComPtr;
 
+template <typename Interface>
+auto captureAbi(const Interface &object) {
+    using Abi = winrt::impl::abi_t<winrt::default_interface<Interface>>;
+    return reinterpret_cast<Abi *>(winrt::get_abi(object));
+}
+
+void closeCaptureObject(const winrt::Windows::Foundation::IInspectable &object) noexcept {
+    if (auto closable = object.try_as<winrt::Windows::Foundation::IClosable>())
+        captureAbi(closable)->Close();
+}
+
 bool graphicsCaptureReady() {
     struct Apartment {
         bool ready = false;
@@ -317,11 +349,12 @@ bool graphicsCaptureReady() {
     };
     static thread_local Apartment apartment;
     static thread_local const bool supported = [] {
-        try {
-            return apartment.ready && wgc::GraphicsCaptureSession::IsSupported();
-        } catch (...) {
+        if (!apartment.ready)
             return false;
-        }
+        const auto statics = winrt::try_get_activation_factory<
+            wgc::GraphicsCaptureSession, wgc::IGraphicsCaptureSessionStatics>();
+        bool available = false;
+        return statics && SUCCEEDED(captureAbi(statics)->IsSupported(&available)) && available;
     }();
     return supported;
 }
@@ -330,13 +363,7 @@ bool graphicsCaptureReady() {
 class WindowCaptureStream final {
     struct CapturedFrame {
         explicit CapturedFrame(wgc::Direct3D11CaptureFrame value) : frame(std::move(value)) {}
-        ~CapturedFrame() {
-            try {
-                if (frame)
-                    frame.Close();
-            } catch (...) {
-            }
-        }
+        ~CapturedFrame() { closeCaptureObject(frame); }
         wgc::Direct3D11CaptureFrame frame{nullptr};
     };
     // 撤销事件后仍可能收到已派发回调；委托只持有邮箱，不持有捕获流或 D3D 资源。
@@ -345,8 +372,20 @@ class WindowCaptureStream final {
         std::condition_variable arrived;
         bool stopping = false;
         bool recreating = false;
+        bool failed = false;
         winrt::Windows::Graphics::SizeInt32 contentSize{};
         std::shared_ptr<CapturedFrame> latest;
+
+        void stop(bool failure = false) {
+            std::shared_ptr<CapturedFrame> retired;
+            {
+                std::lock_guard<std::mutex> lock(mutex);
+                failed |= failure;
+                stopping = true;
+                retired = std::move(latest);
+            }
+            arrived.notify_all();
+        }
     };
 
   public:
@@ -364,42 +403,33 @@ class WindowCaptureStream final {
 
     void close() noexcept {
         m_valid = false;
-        {
-            std::lock_guard<std::mutex> lock(m_state->mutex);
-            m_state->stopping = true;
-            m_state->latest.reset();
-        }
-        m_state->arrived.notify_all();
-        // 设备丢失时仍要分别尝试释放每项资源。
-        try {
-            if (m_item && m_closedToken.value)
-                m_item.Closed(m_closedToken);
-        } catch (...) {
-        }
-        try {
-            if (m_pool && m_token.value)
-                m_pool.FrameArrived(m_token);
-        } catch (...) {
-        }
-        try {
-            if (m_session)
-                m_session.Close();
-        } catch (...) {
-        }
-        try {
-            if (m_pool)
-                m_pool.Close();
-        } catch (...) {
-        }
+        m_state->stop();
+        if (m_item && m_closedToken.value)
+            m_item.Closed(m_closedToken);
+        if (m_pool && m_token.value)
+            m_pool.FrameArrived(m_token);
+        closeCaptureObject(m_session);
+        closeCaptureObject(m_pool);
         m_closedToken = {};
         m_token = {};
+        m_session = nullptr;
+        m_pool = nullptr;
+        m_item = nullptr;
     }
 
     bool valid() const {
+        if (!m_valid || !validWindow())
+            return false;
         std::lock_guard<std::mutex> lock(m_state->mutex);
-        return m_valid && !m_state->stopping && validWindow();
+        return !m_state->stopping;
     }
 
+    bool failed() const {
+        std::lock_guard<std::mutex> lock(m_state->mutex);
+        return m_state->failed;
+    }
+
+    bool hasFrame() const { return !m_lastImage.pixels.isNull(); }
     std::chrono::steady_clock::time_point lastUsed() const { return m_lastUsed; }
 
     struct Image {
@@ -413,7 +443,8 @@ class WindowCaptureStream final {
         if (!valid())
             return {};
         try {
-            ensureSize();
+            if (!ensureSize())
+                return {};
             std::shared_ptr<CapturedFrame> frame;
             {
                 std::unique_lock<std::mutex> lock(m_state->mutex);
@@ -439,11 +470,17 @@ class WindowCaptureStream final {
                 m_lastRequestedBounds = requestedBounds;
                 m_lastOutputSize = outputSize;
                 m_lastImage = image;
+            } else {
+                const HRESULT removed = m_d3dDevice->GetDeviceRemovedReason();
+                if (FAILED(removed)) {
+                    logCaptureFailure("readback-device", reinterpret_cast<WId>(m_window), quint32(removed));
+                    m_state->stop(true);
+                }
             }
             return image;
         } catch (...) {
             logCaptureFailure("copy-frame", reinterpret_cast<quintptr>(m_window));
-            m_valid = false;
+            m_state->stop(true);
             return {};
         }
     }
@@ -451,6 +488,36 @@ class WindowCaptureStream final {
   private:
     void initialize() {
         if (!graphicsCaptureReady() || !validWindow())
+            return;
+
+        const auto interop =
+            winrt::try_get_activation_factory<wgc::GraphicsCaptureItem, IGraphicsCaptureItemInterop>();
+        const WId id = reinterpret_cast<WId>(m_window);
+        if (!interop) {
+            logCaptureFailure("item-factory", id);
+            return;
+        }
+        // The window can disappear between the final check and Windows acquiring it.
+        if (!validWindow())
+            return;
+        HRESULT itemResult;
+        try {
+            itemResult = interop->CreateForWindow(
+                m_window, winrt::guid_of<wgc::GraphicsCaptureItem>(), winrt::put_abi(m_item));
+        } catch (const winrt::hresult_error &error) {
+            itemResult = error.code();
+        }
+        if (FAILED(itemResult) || !m_item) {
+            m_item = nullptr;
+            logCaptureFailure("create-item", id, quint32(itemResult));
+            return;
+        }
+        const HRESULT sizeResult = captureAbi(m_item)->get_Size(winrt::put_abi(m_size));
+        if (FAILED(sizeResult)) {
+            logCaptureFailure("item-size", id, quint32(sizeResult));
+            return;
+        }
+        if (m_size.Width <= 0 || m_size.Height <= 0)
             return;
 
         D3D_FEATURE_LEVEL featureLevel{};
@@ -477,74 +544,69 @@ class WindowCaptureStream final {
             return;
         m_device = inspectable.as<wdx11::IDirect3DDevice>();
 
-        auto interop =
-            winrt::get_activation_factory<wgc::GraphicsCaptureItem, IGraphicsCaptureItemInterop>();
-        // 设备初始化期间弹出窗口可能已消失，创建捕获项前再次验证句柄。
-        if (!validWindow())
-            return;
-        const HRESULT itemResult = interop->CreateForWindow(
-            m_window, winrt::guid_of<wgc::GraphicsCaptureItem>(), winrt::put_abi(m_item));
-        if (FAILED(itemResult)) {
-            m_item = nullptr;
-            wchar_t windowClass[128]{};
-            GetClassNameW(m_window, windowClass, int(std::size(windowClass)));
-            qWarning("Windows Graphics Capture cannot create an item for HWND %p class=%ls "
-                     "(HRESULT 0x%08lx)",
-                     static_cast<void *>(m_window), windowClass,
-                     static_cast<unsigned long>(itemResult));
-            return;
-        }
-        m_size = m_item.Size();
-        if (m_size.Width <= 0 || m_size.Height <= 0)
-            return;
         m_pool = wgc::Direct3D11CaptureFramePool::CreateFreeThreaded(
             m_device, wdx::DirectXPixelFormat::B8G8R8A8UIntNormalized, 3, m_size);
-        m_session = m_pool.CreateCaptureSession(m_item);
+        if (!validWindow())
+            return;
+        const HRESULT created = captureAbi(m_pool)->CreateCaptureSession(
+            winrt::get_abi(m_item), winrt::put_abi(m_session));
+        if (FAILED(created) || !m_session) {
+            logCaptureFailure("create-session", id, quint32(created));
+            return;
+        }
         m_state->contentSize = m_size;
         m_closedToken = m_item.Closed([state = m_state](auto const &, auto const &) {
-            {
-                std::lock_guard<std::mutex> lock(state->mutex);
-                state->stopping = true;
-                state->latest.reset();
-            }
-            state->arrived.notify_all();
+            state->stop();
         });
-        try {
-            m_session.IsCursorCaptureEnabled(false);
-        } catch (...) {
-        }
-        try {
-            m_session.IsBorderRequired(false);
-        } catch (...) {
-        }
-        // 支持时关闭系统捕获节流，以适配高刷新率显示器。
+        // Optional settings can be unavailable or denied. Retain the Windows
+        // defaults for those settings and start capture with the same session.
+        if (auto cursor = m_session.try_as<wgc::IGraphicsCaptureSession2>())
+            captureAbi(cursor)->put_IsCursorCaptureEnabled(false);
+        if (auto border = m_session.try_as<wgc::IGraphicsCaptureSession3>())
+            captureAbi(border)->put_IsBorderRequired(false);
         if (auto cadence = m_session.try_as<wgc::IGraphicsCaptureSession5>())
-            cadence.MinUpdateInterval(std::chrono::milliseconds(0));
+            captureAbi(cadence)->put_MinUpdateInterval(0);
         m_token = m_pool.FrameArrived(
             [state = m_state, notifications = m_notifications,
              source = reinterpret_cast<WId>(m_window)](auto const &sender, auto const &) {
                 bool fresh = false;
+                HRESULT result = S_OK;
                 try {
                     std::lock_guard<std::mutex> lock(state->mutex);
                     if (state->stopping || state->recreating)
                         return;
-                    // 排空队列，只保留最新帧，避免繁忙窗口的画面持续滞后。
-                    while (auto frame = sender.TryGetNextFrame()) {
-                        state->contentSize = frame.ContentSize();
+                    // Keep only the newest frame and handle a closed pool via HRESULT.
+                    for (;;) {
+                        wgc::Direct3D11CaptureFrame frame{nullptr};
+                        result = captureAbi(sender)->TryGetNextFrame(winrt::put_abi(frame));
+                        if (FAILED(result) || !frame)
+                            break;
+                        result = captureAbi(frame)->get_ContentSize(winrt::put_abi(state->contentSize));
+                        if (FAILED(result))
+                            break;
                         state->latest = std::make_shared<CapturedFrame>(std::move(frame));
                         fresh = true;
                     }
                 } catch (...) {
-                    std::lock_guard<std::mutex> lock(state->mutex);
-                    state->stopping = true;
-                    state->arrived.notify_all();
+                    result = winrt::to_hresult();
+                }
+                if (FAILED(result)) {
+                    if (result != RO_E_CLOSED)
+                        logCaptureFailure("next-frame", source, quint32(result));
+                    state->stop(true);
                     return;
                 }
                 state->arrived.notify_all();
                 if (fresh && notifications)
                     notifications->notify(source);
             });
-        m_session.StartCapture();
+        if (!validWindow())
+            return;
+        const HRESULT started = captureAbi(m_session)->StartCapture();
+        if (FAILED(started)) {
+            logCaptureFailure("start-session", id, quint32(started));
+            return;
+        }
         m_valid = true;
     }
 
@@ -552,23 +614,35 @@ class WindowCaptureStream final {
         return NativeWindows::isCaptureCandidate(reinterpret_cast<WId>(m_window));
     }
 
-    void ensureSize() {
+    bool ensureSize() {
         winrt::Windows::Graphics::SizeInt32 size{};
+        std::shared_ptr<CapturedFrame> retired;
         {
             std::lock_guard<std::mutex> lock(m_state->mutex);
+            if (m_state->stopping)
+                return false;
             size = m_state->contentSize;
             if (size.Width <= 0 || size.Height <= 0 ||
                 (size.Width == m_size.Width && size.Height == m_size.Height))
-                return;
+                return true;
             m_state->recreating = true;
-            m_state->latest.reset();
+            retired = std::move(m_state->latest);
         }
+        retired.reset();
         m_staging.Reset();
         // 重建帧池可能等待帧到达，此处不能持有邮箱锁。
-        m_pool.Recreate(m_device, wdx::DirectXPixelFormat::B8G8R8A8UIntNormalized, 3, size);
+        const HRESULT result = captureAbi(m_pool)->Recreate(winrt::get_abi(m_device),
+            int32_t(wdx::DirectXPixelFormat::B8G8R8A8UIntNormalized), 3, winrt::impl::bind_in(size));
+        if (FAILED(result)) {
+            if (result != RO_E_CLOSED)
+                logCaptureFailure("resize-pool", reinterpret_cast<WId>(m_window), quint32(result));
+            m_state->stop(true);
+            return false;
+        }
         m_size = size;
         std::lock_guard<std::mutex> lock(m_state->mutex);
         m_state->recreating = false;
+        return !m_state->stopping;
     }
 
     ComPtr<ID2D1Bitmap1> bitmapForTexture(const ComPtr<ID3D11Texture2D> &texture,
@@ -767,9 +841,42 @@ class WindowCaptureStream final {
 using CapturedWindowImage = WindowCaptureStream::Image;
 using WindowCaptureStreams = QHash<WId, std::shared_ptr<WindowCaptureStream>>;
 
-QCache<WId, std::chrono::steady_clock::time_point> &failedWindowCaptures() {
-    static thread_local QCache<WId, std::chrono::steady_clock::time_point> failures(64);
-    return failures;
+class CaptureRetryDelays {
+public:
+    bool allows(WId id) {
+        std::lock_guard lock(m_mutex);
+        const auto *failure = m_failures.object(id);
+        return !failure || std::chrono::steady_clock::now() >= failure->retryAfter;
+    }
+
+    void failed(WId id) {
+        if (!NativeWindows::isCaptureCandidate(id))
+            return;
+        std::lock_guard lock(m_mutex);
+        const auto *previous = m_failures.object(id);
+        const int seconds = previous ? std::min(previous->seconds * 2, 8) : 1;
+        m_failures.insert(id, new Failure{std::chrono::steady_clock::now()
+            + std::chrono::seconds(seconds), seconds});
+    }
+
+    void receivedFrame(WId id) {
+        std::lock_guard lock(m_mutex);
+        m_failures.remove(id);
+    }
+
+private:
+    struct Failure {
+        std::chrono::steady_clock::time_point retryAfter;
+        int seconds;
+    };
+    std::mutex m_mutex;
+    QCache<WId, Failure> m_failures{64};
+};
+
+// Synchronous opening captures and the background worker share failure delays.
+CaptureRetryDelays &captureRetryDelays() {
+    static CaptureRetryDelays delays;
+    return delays;
 }
 
 WindowCaptureStreams &windowCaptureStreams() {
@@ -781,18 +888,20 @@ WindowCaptureStreams &windowCaptureStreams() {
 
 void clearWindowCaptureStreams() {
     windowCaptureStreams().clear();
-    failedWindowCaptures().clear();
 }
 
 void pruneWindowCaptureStreams() {
     auto &streams = windowCaptureStreams();
     const auto now = std::chrono::steady_clock::now();
     for (auto it = streams.begin(); it != streams.end();) {
-        if (!it.value() || !it.value()->valid() ||
-            now - it.value()->lastUsed() > std::chrono::seconds(2))
+        const auto &stream = it.value();
+        if (!stream->valid() || now - stream->lastUsed() > std::chrono::seconds(2)) {
+            if (stream->failed())
+                captureRetryDelays().failed(it.key());
             it = streams.erase(it);
-        else
+        } else {
             ++it;
+        }
     }
 }
 
@@ -806,15 +915,10 @@ captureWindowGraphics(HWND window, const QRect &windowBounds, const QRect &reque
             return {};
         auto &streams = windowCaptureStreams();
         const WId id = reinterpret_cast<WId>(window);
-        auto &failures = failedWindowCaptures();
-        const auto now = std::chrono::steady_clock::now();
-        if (const auto *retryAfter = failures.object(id)) {
-            if (now < *retryAfter)
-                return {};
-            failures.remove(id);
-        }
         auto stream = streams.value(id);
         if (!stream) {
+            if (!captureRetryDelays().allows(id))
+                return {};
             if (streams.size() >= 8) {
                 auto oldest = streams.begin();
                 for (auto it = streams.begin(); it != streams.end(); ++it)
@@ -824,15 +928,18 @@ captureWindowGraphics(HWND window, const QRect &windowBounds, const QRect &reque
             }
             stream = std::make_shared<WindowCaptureStream>(window, notifications);
             if (!stream->valid()) {
-                // 短暂缓存失败窗口，避免每秒重复创建不支持或正在关闭的捕获源。
-                failures.insert(
-                    id, new std::chrono::steady_clock::time_point(now + std::chrono::seconds(1)));
+                captureRetryDelays().failed(id);
                 return {};
             }
             streams.insert(id, stream);
         }
-        return stream->latestImage(windowBounds, requestedBounds, outputSize);
+        const bool firstFrame = !stream->hasFrame();
+        auto image = stream->latestImage(windowBounds, requestedBounds, outputSize);
+        if (firstFrame && !image.pixels.isNull())
+            captureRetryDelays().receivedFrame(id);
+        return image;
     } catch (...) {
+        logCaptureFailure("window-stream", reinterpret_cast<WId>(window));
         return {};
     }
 }
@@ -931,10 +1038,10 @@ Plan capturePlan(const QVector<CapturePart> &parts, const QSize &size, WId targe
     };
     for (int i = targetIndex + 1; i < stack.size(); ++i) {
         const auto &window = stack.at(i);
-        // Targeted captures reconstruct the lower scene independently of
-        // windows above it. Exclude those only in a screen capture.
+        // A screen grab contains excluded windows. Reconstruction, on the
+        // other hand, never captures them and obtains the lower pixels directly.
         if (window.excluded) {
-            if (targetIndex < 0 || !NativeWindows::isGlassWindow(window.id))
+            if (targetIndex < 0)
                 for (const auto &part : parts)
                     plan.valid -= projectToCapture(window.bounds, part);
             continue;
@@ -1011,7 +1118,7 @@ DesktopCapture::Frame grabFrame(const QVector<CapturePart> &parts, const QSize &
     const QRegion valid = targeted
                               ? (reconstructed.valid & stable)
                               : ((stable - reconstructed.target) | (reconstructed.valid & stable));
-    // 缓存布局仍需比较几何位置，新增露出区域应由壁纸重建，不能沿用窗口残影。
+    // Only pixels captured and verified against the current stack are publishable.
     return {std::move(image),    valid,  area,
             before.scene,        target, scale,
             before.targetBounds, false,  targeted ? before.topology : 0,
@@ -1170,6 +1277,58 @@ QPointer<CaptureWorker> &captureWorkerInstance() {
     return worker;
 }
 } // namespace
+
+void DesktopCapture::requestWindowImage(WId source, const QRect &visibleBounds, QObject *context,
+                                        std::function<void(QImage)> completed) {
+#ifdef Q_OS_WIN
+    auto &worker = captureWorkerInstance();
+    if (!worker)
+        worker = new CaptureWorker(qApp);
+    worker->noteRequest();
+    const QPointer<QObject> receiver(context);
+    DWORD process = 0;
+    const auto window = reinterpret_cast<HWND>(source);
+    const DWORD thread = GetWindowThreadProcessId(window, &process);
+    auto *owner = worker.data();
+    owner->pool.start(QRunnable::create([owner, receiver, source, window, visibleBounds, thread, process,
+                                         notifications = worker->notifications,
+                                         completed = std::move(completed)] {
+        QImage pixels;
+        DWORD currentProcess = 0;
+        if (thread && GetWindowThreadProcessId(window, &currentProcess) == thread &&
+            currentProcess == process) {
+            // WGC pixels are aligned to DWM's visible frame rather than GetWindowRect.
+            const QRect frame = NativeWindows::visibleFrameBounds(source);
+            if (!visibleBounds.isEmpty() && frame.contains(visibleBounds)) {
+                auto image = captureWindowGraphics(window, frame, visibleBounds, {}, notifications);
+                if (image.desktopBounds == visibleBounds)
+                    pixels = std::move(image.pixels);
+            }
+        }
+        QMetaObject::invokeMethod(owner, [receiver, completed, pixels = std::move(pixels)]() mutable {
+            if (receiver)
+                completed(std::move(pixels));
+        }, Qt::QueuedConnection);
+    }), 1);
+#else
+    Q_UNUSED(source);
+    Q_UNUSED(visibleBounds);
+    Q_UNUSED(context);
+    completed({});
+#endif
+}
+
+QImage DesktopCapture::grabVisibleBackdrop(const QRect& area, qreal pixelScale) {
+    if (area.isEmpty() || pixelScale <= 0)
+        return {};
+    const QSize size(qMax(1, qRound(area.width() * pixelScale)),
+                     qMax(1, qRound(area.height() * pixelScale)));
+    const auto parts = captureParts(area, pixelScale);
+    QRegion coverage;
+    for (const auto& part : parts)
+        coverage += part.destination;
+    return coverage == QRegion(QRect(QPoint(), size)) ? grabParts(parts, size) : QImage{};
+}
 
 void DesktopCapture::request(const QRect &area, qreal pixelScale, WId target, QObject *context,
                              std::function<void(Frame)> completed, int priority, bool latestOnly,
@@ -1343,35 +1502,79 @@ void DesktopCapture::Cache::clear() {
     topology = 0;
     target = 0;
     recentlyCovered = {};
+    coverage = {};
+    assemblyClock.invalidate();
     coverageClock.invalidate();
 }
 
-bool DesktopCapture::Cache::current() const {
-    if (!scene)
+bool DesktopCapture::Cache::current(bool allowPartial) const {
+    if (!scene || image.isNull() || (!allowPartial && coverage != QRegion(image.rect())))
         return false;
     const Plan current =
         capturePlan(captureParts(area, scale), image.size(), target, NativeWindows::cachedStack());
     return current.scene && (topology ? topology == current.topology : scene == current.scene);
 }
 
-QImage DesktopCapture::Cache::merge(Frame frame) {
+QImage DesktopCapture::Cache::merge(Frame frame, const std::function<QImage()>& uncovered) {
     // 异步回调交付前已验证窗口层级，此处复用结果以减少每帧枚举开销。
     if (!frame.validated && !validate(frame))
         return {};
     if (frame.image.isNull())
         return {};
-    if (area != frame.area || image.size() != frame.image.size() || scene != frame.scene) {
-        if (frame.valid != QRegion(frame.image.rect()))
-            return {};
-        image = frame.image;
+    const QRegion full(frame.image.rect());
+    if (area != frame.area || image.size() != frame.image.size() || scene != frame.scene
+        || target != frame.target || topology != frame.topology || scale != frame.scale) {
+        image = {};
+        coverage = {};
         area = frame.area;
         scene = frame.scene;
         recentlyCovered = {};
         coverageClock.invalidate();
+        assemblyClock.invalidate();
     }
     target = frame.target;
     topology = frame.topology;
     scale = frame.scale;
+    if (uncovered && frame.valid != full) {
+        // A validated capture can have holes where Windows supplies no pixels.
+        // Publish this frame over wallpaper so holes cannot pin an older frame.
+        QImage backdrop = uncovered();
+        if (backdrop.isNull())
+            return {};
+        if (backdrop.size() != frame.image.size())
+            backdrop = backdrop.scaled(frame.image.size(), Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
+        if (!frame.valid.isEmpty()) {
+            QPainter painter(&backdrop);
+            painter.setClipRegion(frame.valid);
+            painter.drawImage(0, 0, frame.image);
+        }
+        image = std::move(frame.image);
+        coverage = std::move(frame.valid);
+        return backdrop;
+    }
+    if (coverage != full) {
+        if (frame.valid == full) {
+            image = frame.image;
+            coverage = full;
+            return image;
+        }
+        if (frame.valid.isEmpty())
+            return {};
+        // A cold capture may receive several source windows at different times.
+        // Accumulate only verified pixels for this geometry and topology.
+        if (!assemblyClock.isValid() || assemblyClock.elapsed() > 120) {
+            image = frame.image;
+            coverage = frame.valid;
+            assemblyClock.restart();
+        } else {
+            QPainter painter(&image);
+            painter.setCompositionMode(QPainter::CompositionMode_Source);
+            painter.setClipRegion(frame.valid);
+            painter.drawImage(0, 0, frame.image);
+            coverage |= frame.valid;
+        }
+        return coverage == full ? image : QImage{};
+    }
     // 原生窗口移动后 DWM 可能滞后一帧，短暂保护新增露出区域以避免残影。
     const QRegion covered = QRegion(frame.image.rect()) - frame.valid;
     if (!coverageClock.isValid() || coverageClock.elapsed() > 120) {

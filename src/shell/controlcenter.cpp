@@ -36,6 +36,7 @@
 #include <QCursor>
 #include <algorithm>
 #include <array>
+#include <utility>
 namespace {
 // The detail pages share a logical canvas that scales to the available work area.
 struct ControlGeometry {
@@ -381,6 +382,7 @@ ControlCenter::ControlCenter(SystemControls *system, std::function<void(const QS
       m_action(std::move(action)) {
     setAccessibleName(QStringLiteral("控制中心"));
     setProperty("windowTransitionsExcluded", true);
+    enableShapeInput();
     setDismissOnOutside(true);
     setAcceptDrops(true);
     if (m_bar)
@@ -420,7 +422,6 @@ ControlCenter::ControlCenter(SystemControls *system, std::function<void(const QS
     });
     connect(ShellPreferences::instance(), &ShellPreferences::changed, this,
             [this](const QString &key) {
-                if (key == "shell/motion") settleDisabledMotion();
                 if (key.startsWith("shell/controls/")
                     || key == "shell/controls/energyModeVisible") {
                     buildTiles();
@@ -480,7 +481,6 @@ ControlCenter::ControlCenter(SystemControls *system, std::function<void(const QS
         updateShapes();
         update();
     });
-    m_visibilityAnimation.setEasingCurve(ShellMotion::curve("standard"));
     connect(&m_visibilityAnimation, &QVariantAnimation::valueChanged, this,
             [this](const QVariant &opacity) { setWindowOpacity(opacity.toReal()); });
     connect(&m_visibilityAnimation, &QVariantAnimation::finished, this, [this] {
@@ -583,7 +583,7 @@ void ControlCenter::buildTiles() {
         moving |= source != tile.rect || velocity != QRectF();
         seconds = qMax(seconds, ControlMotion::settlingSecondsRect(source, velocity, tile.rect));
     }
-    if (moving && m_editing && isVisible() && ShellMotion::enabled()) {
+    if (moving && m_editing && isVisible()) {
         for (auto &tile : m_tiles) tile.rect = previousRects.value(tile.id, tile.rect);
         m_gridAnimation.setDuration(qMax(1, qRound(seconds * 1000)));
         m_gridAnimation.setStartValue(0.); m_gridAnimation.setEndValue(seconds); m_gridAnimation.start();
@@ -645,11 +645,16 @@ void ControlCenter::updateAnchorFromBar() {
 bool ControlCenter::hasPopupFocus() const {
     return isActiveWindow() || (m_editing && m_gallery && (m_gallery->isActiveWindow() || m_gallery->isDragging()));
 }
-bool ControlCenter::containsPopupPress(const QPoint &point) const {
-    const QPointF local = QPointF(mapFromGlobal(point)) / m_scale;
-    if (!m_detail.isEmpty()) return m_current.contains(local);
-    if (!m_editing && editorButtonRect().contains(local)) return true;
-    return std::any_of(m_tiles.cbegin(), m_tiles.cend(), [&local](const Tile &tile) { return tile.rect.contains(local); });
+bool ControlCenter::detailTransitionRunning() const {
+    return !m_detail.isEmpty() && m_animation.state() != QAbstractAnimation::Stopped;
+}
+QRegion ControlCenter::popupInkFootprint() const {
+    QRegion footprint;
+    if (detailTransitionRunning()) {
+        for (const auto &tile : m_tiles)
+            footprint |= QRectF(tile.rect.topLeft() * m_scale, tile.rect.size() * m_scale).toAlignedRect();
+    }
+    return footprint;
 }
 bool ControlCenter::isOutsidePressExempt(const QPoint &point) const {
     return (m_gallery && m_gallery->isVisible() && m_gallery->geometry().contains(point)) ||
@@ -689,7 +694,7 @@ void ControlCenter::open(const QString &control, const QRect &anchor, QScreen *t
     buildTiles();
     const QRect geometry = anchoredGeometry();
     if (opening)
-        setWindowOpacity(ShellMotion::enabled() ? 0 : 1);
+        setWindowOpacity(0);
     present(geometry, opening);
     m_system->setDetailsVisible(true, m_detail,
         m_targetScreen ? m_targetScreen->name() : QStringLiteral(""));
@@ -714,22 +719,8 @@ void ControlCenter::animateVisibility(bool show) {
     const qreal end = show ? 1. : 0.;
     const int duration = ShellMotion::duration(show ? "motion.controlShowMs" : "motion.controlHideMs",
                                                qAbs(end - start));
-    m_visibilityAnimation.stop();
-    if (!duration) {
-        if (show)
-            setWindowOpacity(1);
-        else
-            hide();
-        return;
-    }
-    {
-        const QSignalBlocker blocker(&m_visibilityAnimation);
-        m_visibilityAnimation.setDuration(duration);
-        m_visibilityAnimation.setStartValue(start);
-        m_visibilityAnimation.setEndValue(end);
-        m_visibilityAnimation.setCurrentTime(0);
-    }
-    m_visibilityAnimation.start();
+    m_visibilityAnimation.begin(this, end, duration,
+        ShellMotion::curve(show ? "controlShow" : "controlHide"));
 }
 qreal ControlCenter::detailHeight(const QString &id) {
     if (id == "edit") return m_rootHeight;
@@ -786,6 +777,12 @@ void ControlCenter::back() {
 void ControlCenter::animateDetail(qreal end) {
     if (m_animation.state() == QAbstractAnimation::Running && m_springTarget == end) return;
     m_animation.stop();
+    if (end > 0 && m_progress == 0) {
+        m_rootTransitionHits = m_hits;
+    } else if (end == 0) {
+        m_rootTransitionHits.clear();
+        m_pendingTransitionAction = {};
+    }
     m_hits.clear(); m_hover = m_keyboard = -1;
     const char *metric = end > m_progress ? "motion.controlExpandMs" : "motion.controlReturnMs";
     const qreal timingScale = ShellAppearance::number(metric) / (end > m_progress ? 270. : 230.);
@@ -793,7 +790,7 @@ void ControlCenter::animateDetail(qreal end) {
     m_springStart = m_progress;
     m_springInitialVelocity = m_springVelocity;
     m_springTarget = end;
-    if (qFuzzyCompare(m_springStart, end) || !ShellMotion::enabled() || timingScale <= 0) {
+    if (qFuzzyCompare(m_springStart, end) || timingScale <= 0) {
         m_progress = end; m_springVelocity = 0; finishSharedTransition(); return;
     }
     const qreal seconds = ControlMotion::settlingSeconds(m_springStart, m_springInitialVelocity, end, m_springResponse);
@@ -804,6 +801,7 @@ void ControlCenter::animateDetail(qreal end) {
         m_animation.setStartValue(0.); m_animation.setEndValue(seconds); m_animation.setCurrentTime(0);
     }
     m_animation.start();
+    synchronizeInputRegion();
 }
 void ControlCenter::finishSharedTransition() {
     if (m_progress <= .001) {
@@ -821,6 +819,10 @@ void ControlCenter::finishSharedTransition() {
     synchronizeDetailHeight();
     updateSliders();
     update();
+    m_rootTransitionHits.clear();
+    const auto action = std::exchange(m_pendingTransitionAction, {});
+    if (action && !m_dismissing)
+        action();
 }
 void ControlCenter::synchronizeDetailHeight() {
     if (!isVisible() || m_dismissing || m_detail.isEmpty()
@@ -834,7 +836,7 @@ void ControlCenter::synchronizeDetailHeight() {
     const qreal timingScale = ShellAppearance::number("motion.controlHeightMs") / 160.;
     m_heightResponse = ControlMotion::response * qMax(.01, timingScale);
     m_heightAnimation.stop();
-    if (!ShellMotion::enabled() || timingScale <= 0) {
+    if (timingScale <= 0) {
         m_destination.setHeight(target); m_heightVelocity = 0; updateShapes(); return;
     }
     const qreal seconds = ControlMotion::settlingSeconds(m_heightStart, m_heightInitialVelocity, target, m_heightResponse);
@@ -844,14 +846,6 @@ void ControlCenter::synchronizeDetailHeight() {
         m_heightAnimation.setStartValue(0.); m_heightAnimation.setEndValue(seconds); m_heightAnimation.setCurrentTime(0);
     }
     m_heightAnimation.start();
-}
-void ControlCenter::settleDisabledMotion() {
-    if (ShellMotion::enabled()) return;
-    if (m_animation.state() != QAbstractAnimation::Stopped) m_animation.setCurrentTime(m_animation.duration());
-    if (m_heightAnimation.state() != QAbstractAnimation::Stopped) m_heightAnimation.setCurrentTime(m_heightAnimation.duration());
-    if (m_gridAnimation.state() != QAbstractAnimation::Stopped) m_gridAnimation.setCurrentTime(m_gridAnimation.duration());
-    if (m_editAnimation.state() != QAbstractAnimation::Stopped) animateEditing(m_editing);
-    if (m_dismissing || m_visibilityAnimation.state() != QAbstractAnimation::Stopped) animateVisibility(!m_dismissing);
 }
 void ControlCenter::updateShapes() {
     const bool expanded = !m_detail.isEmpty();
@@ -881,6 +875,7 @@ void ControlCenter::updateShapes() {
         setGlassObjectCornerRadius(0, float(m_current.height() / 2 * m_scale));
     }
     updateSliders();
+    synchronizeInputRegion();
 }
 void ControlCenter::updateSliders() {
     const auto &state = m_system->snapshot();
@@ -1768,6 +1763,21 @@ void ControlCenter::paintEditorHandles(QPainter &p) {
     }
 }
 void ControlCenter::mousePressEvent(QMouseEvent *event) {
+    if (event->button() == Qt::LeftButton) {
+        m_transitionPress = detailTransitionRunning() && !m_current.contains(event->position() / m_scale);
+        m_transitionPressHit = {};
+        if (m_transitionPress) {
+            cancelPressedHit();
+            if (!m_dismissing && m_springTarget > 0) {
+                const auto hit = std::find_if(m_rootTransitionHits.crbegin(), m_rootTransitionHits.crend(),
+                    [event](const Hit &item) { return item.rect.contains(event->position()); });
+                if (hit != m_rootTransitionHits.crend() && hit->enabled)
+                    m_transitionPressHit = *hit;
+            }
+            event->accept();
+            return;
+        }
+    }
     m_editItem.clear();m_editDragging=m_editResizing=false;m_dropCell=QPoint(-1,-1);
     if (m_editing) m_gridAnimation.stop();
     if(m_editing&&event->button()==Qt::LeftButton) {
@@ -1800,6 +1810,17 @@ void ControlCenter::mouseMoveEvent(QMouseEvent *event) {
     ShellSurface::mouseMoveEvent(event);
 }
 void ControlCenter::mouseReleaseEvent(QMouseEvent *event) {
+    if (event->button() == Qt::LeftButton && std::exchange(m_transitionPress, false)) {
+        const auto hit = std::exchange(m_transitionPressHit, {});
+        event->accept();
+        if (hit.activate && hit.rect.contains(event->position()) && !m_dismissing && m_springTarget > 0) {
+            if (detailTransitionRunning())
+                m_pendingTransitionAction = hit.activate;
+            else
+                hit.activate();
+        }
+        return;
+    }
     if(m_editing&&m_editDragging&&!m_editItem.isEmpty()&&event->button()==Qt::LeftButton) {
         const QString id=m_editItem;const QPoint cell=m_dropCell;const QSize span=m_resizeSpan;const bool resize=m_editResizing;
         m_editItem.clear();m_editDragging=m_editResizing=false;m_dropCell=QPoint(-1,-1);
@@ -1834,13 +1855,16 @@ void ControlCenter::resizeEvent(QResizeEvent *e) {
     updateShapes();
 }
 void ControlCenter::hideEvent(QHideEvent *e) {
+    m_rootTransitionHits.clear();
+    m_transitionPress = false;
+    m_transitionPressHit = {};
+    m_pendingTransitionAction = {};
     finishEditing();
     m_editAnimation.stop();
     m_editProgress = 0;
     if (m_gallery) m_gallery->hide();
     m_visibilityAnimation.stop();
     m_dismissing = false;
-    setWindowOpacity(1);
     if (m_bar)
         m_bar->setControlPanelOpen(false);
     m_heightAnimation.stop();

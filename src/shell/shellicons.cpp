@@ -2,6 +2,8 @@
 #include "shellpreferences.h"
 #include "shellappearance.h"
 #include "applicationcatalog.h"
+#include "notificationstore.h"
+#include <algorithm>
 #include <QCache>
 #include <QFileInfo>
 #include <QPainter>
@@ -67,7 +69,54 @@ QImage maskedDockIcon(const QImage &original, bool fileIcon) {
 namespace ShellIcons {
 void clear() { images.clear(); }
 
+QImage dockTrashIcon(bool full) {
+    static const QImage empty(QStringLiteral(":/dock/trash.png"));
+    static const QImage filled(QStringLiteral(":/dock/trash-full.png"));
+    const int style = ShellPreferences::instance()->value("shell/iconStyle").toInt();
+    if (style == 1) {
+        static const QImage darkEmpty(QStringLiteral(":/dock/trash-dark.png"));
+        static const QImage darkFilled(QStringLiteral(":/dock/trash-full-dark.png"));
+        return full ? darkFilled : darkEmpty;
+    }
+    if (style == 2 && full) {
+        static const QImage clearFilled(QStringLiteral(":/dock/trash-full-clear.png"));
+        return clearFilled;
+    }
+    if (style == 3 && full) {
+        const QColor accent = ShellPreferences::instance()->accent();
+        static const QImage background(QStringLiteral(":/dock/trash-tint-background.png"));
+        static const QImage foreground(QStringLiteral(":/dock/trash-tint-foreground.png"));
+        const quint64 key = background.cacheKey() ^ (quint64(accent.rgba()) << 13);
+        if (const auto *cached = images.object(key))
+            return *cached;
+
+        // Dock's YCC matrices reduce to this transform for the grayscale trash asset.
+        const auto channel = [](qreal light, qreal tint) {
+            return qBound(0, qRound((light * (1 - tint) + tint) * 255), 255);
+        };
+        QImage result = background.convertToFormat(QImage::Format_ARGB32);
+        for (int y = 0; y < result.height(); ++y) {
+            auto *row = reinterpret_cast<QRgb *>(result.scanLine(y));
+            for (int x = 0; x < result.width(); ++x) {
+                const QRgb pixel = row[x];
+                const qreal light = 1.5 * qRed(pixel) / 255. - 1.;
+                row[x] = qRgba(channel(light, accent.redF()), channel(light, accent.greenF()),
+                              channel(light, accent.blueF()), qAlpha(pixel));
+            }
+        }
+        result = result.convertToFormat(QImage::Format_ARGB32_Premultiplied);
+        QPainter painter(&result);
+        painter.drawImage(QPoint(), foreground);
+        painter.end();
+        images.insert(key, new QImage(result), qMax(1, int(result.sizeInBytes() / 1024)));
+        return result;
+    }
+    return full ? filled : empty;
+}
+
 QImage dockIcon(const DesktopApplication &app) {
+    if (app.id == QStringLiteral("builtin:trash"))
+        return dockTrashIcon(false);
     static const QHash<QString, QString> assets = {
         {"builtin:finder", "finder"}, {"builtin:launchpad", "launchpad"},
         {"builtin:settings", "settings"},
@@ -94,20 +143,39 @@ QImage dockIcon(const DesktopApplication &app) {
         auto icon = bundled.constFind(asset);
         if (icon == bundled.cend()) {
             QImage artwork(":/dock/" + asset + ".png");
-            if (asset == "finder" && !artwork.isNull()) {
-                // Finder's source still has the menu icon's inset; Dock artwork
-                // uses the full tile. Keep a pixel around its antialiased edges.
-                artwork = artwork.copy(23, 24, 210, 210).scaled(256, 256,
-                    Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
-            }
             bundled.insert(asset, artwork);
             icon = bundled.constFind(asset);
         }
         if (!icon.value().isNull()) return icon.value();
     }
-    const auto &source = app.nativeIcon.isNull() ? app.icon : app.nativeIcon;
-    static const QImage generic(":/desktop/application.png");
-    return maskedDockIcon(source.isNull() ? generic : source, app.folder);
+    if (app.folder)
+        return maskedDockIcon(app.icon.isNull() ? QImage(":/desktop/folder.png") : app.icon, true);
+    const auto &source = ApplicationCatalog::isApplicationPlaceholder(app.nativeIcon) ? app.icon : app.nativeIcon;
+    return maskedDockIcon(ApplicationCatalog::isApplicationPlaceholder(source)
+                              ? ApplicationCatalog::applicationPlaceholder() : source, false);
+}
+
+QImage notificationIcon(const DesktopNotification &notice, const ApplicationCatalog *catalog) {
+    if (!notice.system)
+        return styled(dockIcon({QStringLiteral("builtin:finder")}));
+    DesktopApplication source{notice.appId, notice.app, {}, {}, notice.icon};
+    if (catalog && !notice.appId.isEmpty()) {
+        const auto matchesId = [&notice](const DesktopApplication &app) {
+            const QString prefix = QStringLiteral("shell:AppsFolder\\");
+            const auto matches = [&](const QString &identity) {
+                const auto id = identity.startsWith(prefix, Qt::CaseInsensitive)
+                    ? QStringView(identity).mid(prefix.size()) : QStringView(identity);
+                return id.compare(notice.appId, Qt::CaseInsensitive) == 0;
+            };
+            return matches(app.userModelId) || matches(app.id) || matches(app.target);
+        };
+        const auto &applications = catalog->applications();
+        const auto app = std::find_if(applications.cbegin(), applications.cend(), matchesId);
+        if (app != applications.cend() && (!ApplicationCatalog::isApplicationPlaceholder(app->nativeIcon)
+            || !ApplicationCatalog::isApplicationPlaceholder(app->icon)))
+            source = *app;
+    }
+    return styled(dockIcon(source));
 }
 
 QImage styled(const QImage &original, bool folder) {

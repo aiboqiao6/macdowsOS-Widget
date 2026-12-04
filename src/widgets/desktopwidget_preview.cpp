@@ -136,26 +136,35 @@ DesktopWidget* DesktopWidget::createSidebarWidget(QWidget* owner, CardKind kind,
     return widget;
 }
 
-QImage DesktopWidget::renderSidebar(int targetWidth, qreal dpr)
+QSize DesktopWidget::sidebarSize(int targetWidth) const
 {
-    if (width() <= 0 || height() <= 0) return {};
-    const qreal ratio = targetWidth / qreal(width());
-    const QSize logical(targetWidth, qMax(1, qRound(height() * ratio)));
-    QImage image(QSize(qRound(logical.width() * dpr), qRound(logical.height() * dpr)), QImage::Format_ARGB32_Premultiplied);
-    image.setDevicePixelRatio(dpr); image.fill(Qt::transparent);
-    QPainter painter(&image);
-    painter.scale(ratio, ratio);
+    return QSize(targetWidth, width() > 0 ? qMax(1, qRound(height() * targetWidth / qreal(width()))) : targetWidth);
+}
+
+void DesktopWidget::refreshSidebarContent()
+{
+    if (!m_customView)
+        return;
+    if (!m_sidebarCapturePending && m_customView->hasLoaded()) {
+        m_sidebarCapturePending = true;
+        QPointer<DesktopWidget> guard(this);
+        m_customView->capturePreview([guard](QImage preview) {
+            if (!guard) return;
+            guard->m_sidebarCapturePending = false;
+            if (!preview.isNull()) guard->m_sidebarCustomPreview = std::move(preview);
+        });
+    }
+}
+
+void DesktopWidget::paintSidebar(QPainter& painter, const QRectF& target)
+{
+    if (size().isEmpty() || target.isEmpty())
+        return;
+    painter.save();
+    painter.translate(target.topLeft());
+    painter.scale(target.width() / width(), target.height() / height());
     paintOverlay(painter);
     if (m_customView) {
-        if (!m_sidebarCapturePending && m_customView->hasLoaded()) {
-            m_sidebarCapturePending = true;
-            QPointer<DesktopWidget> guard(this);
-            m_customView->capturePreview([guard](QImage preview) {
-                if (!guard) return;
-                guard->m_sidebarCapturePending = false;
-                if (!preview.isNull()) guard->m_sidebarCustomPreview = std::move(preview);
-            });
-        }
         const QRect content = m_customView->geometry();
         if (!m_sidebarCustomPreview.isNull())
             painter.drawImage(content, m_sidebarCustomPreview);
@@ -170,13 +179,34 @@ QImage DesktopWidget::renderSidebar(int targetWidth, qreal dpr)
                     : m_customView->errorText());
         }
     }
+    painter.restore();
+}
+
+QImage DesktopWidget::renderSidebar(int targetWidth, qreal dpr)
+{
+    const QSize logical = sidebarSize(targetWidth);
+    QImage image((QSizeF(logical) * dpr).toSize(), QImage::Format_ARGB32_Premultiplied);
+    image.setDevicePixelRatio(dpr);
+    image.fill(Qt::transparent);
+    refreshSidebarContent();
+    QPainter painter(&image);
+    paintSidebar(painter, QRectF(QPointF(), QSizeF(logical)));
     return image;
 }
-void DesktopWidget::setShellVisibility(bool visible)
+
+void DesktopWidget::setShellVisibility(const std::function<bool(const QScreen*)>& visibleOnScreen)
 {
     for (auto* widget : desktopInstances()) {
-        if (!visible && !widget->m_shellHidden) { widget->m_beforeShellVisible = widget->isVisible(); widget->m_shellHidden = true; widget->hide(); }
-        else if (visible && widget->m_shellHidden) { widget->m_shellHidden = false; if (widget->m_beforeShellVisible) widget->show(); }
+        const bool visible = visibleOnScreen(widget->screen());
+        if (!visible && !widget->m_shellHidden) {
+            widget->m_beforeShellVisible = widget->isVisible();
+            widget->m_shellHidden = true;
+            widget->hide();
+        } else if (visible && widget->m_shellHidden) {
+            widget->m_shellHidden = false;
+            if (widget->m_beforeShellVisible)
+                widget->show();
+        }
     }
 }
 void DesktopWidget::setShellDimmed(bool dimmed)

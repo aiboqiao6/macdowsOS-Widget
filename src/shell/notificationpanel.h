@@ -7,11 +7,12 @@
 #include <QTimer>
 #include <QVariantAnimation>
 class DesktopWidget;
+class ApplicationCatalog;
 class MenuBarWindow;
 class NotificationPanel final : public ShellSurface {
   public:
     NotificationPanel(NotificationStore *, std::function<void(const QString &)>,
-                      MenuBarWindow *menuBar = nullptr);
+                      MenuBarWindow *menuBar = nullptr, const ApplicationCatalog *catalog = nullptr);
     void open(QScreen *screen, const QRect &clockAnchor = {});
     void dismiss() override;
     void addLibraryWidget(int encodedKind, const QString &definitionId, const QPoint &position);
@@ -19,6 +20,8 @@ class NotificationPanel final : public ShellSurface {
 
   protected:
     bool isOutsidePressExempt(const QPoint &) const override;
+    bool hasPopupFocus() const override;
+    QRegion popupInkFootprint() const override;
     void paintOverlay(QPainter &) override;
     void wheelEvent(QWheelEvent *) override;
     void contextMenuEvent(QContextMenuEvent *) override;
@@ -62,7 +65,6 @@ class NotificationPanel final : public ShellSurface {
     void animateGesturePresentation(qreal target);
     void startPresentationClock(qreal seconds);
     void applyPresentation(qreal progress);
-    void settleMotion();
     void updateDismissButtons();
     using WidgetPositions = QHash<QString, QPointF>;
     QVector<Row> widgetRows(qreal top, qsizetype from = -1, qsizetype to = -1) const;
@@ -134,11 +136,11 @@ class NotificationPanel final : public ShellSurface {
     void activateClearButton(ClearButton &button);
     struct WidgetCard {
         QString id, name;
-        QImage image;
         QPointer<DesktopWidget> source;
         int columns = 1;
     };
     NotificationStore *m_store;
+    const ApplicationCatalog *m_catalog;
     QPointer<MenuBarWindow> m_menuBar;
     std::function<void(const QString &)> m_action;
     QVector<WidgetCard> m_cards;
@@ -148,6 +150,7 @@ class NotificationPanel final : public ShellSurface {
     QStringList m_groupKeys;
     QHash<QString, QSet<QString>> m_groupMembers;
     QRect m_openGeometry;
+    quint64 m_openSequence = 0;
     bool m_closing = false;
     bool m_clearingAll = false;
     qreal m_presentation = 1;

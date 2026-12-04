@@ -2,7 +2,7 @@
 
 #include "rendering/qtglassflowscene.h"
 #include "rendering/desktopcapture.h"
-#include <QTimer>
+#include <QChronoTimer>
 #include <functional>
 
 // The Widget renderer and capture pipeline, hosted by Files' compositor/menu.
@@ -18,11 +18,13 @@ protected:
     void hideEvent(QHideEvent *event) override;
 private:
     void refresh();
-    QTimer m_timer;
+    QChronoTimer m_timer;
     DesktopCapture::Cache m_cache;
+    QImage m_backdrop;
     WId m_target = 0;
     WId m_registered = 0;
     int m_object = -1;
     bool m_pending = false;
+    bool m_frameAvailable = false;
     quint64 m_generation = 0;
 };

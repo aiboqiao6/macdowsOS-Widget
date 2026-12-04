@@ -322,7 +322,7 @@ Dialog {
             keyNavigationEnabled: false
             model: dialog.suggestions
             Behavior on height {
-                enabled: !dialog.compactResults && dialog.opened && FinderAppearance.motion
+                enabled: !dialog.compactResults && dialog.opened
                 NumberAnimation {
                     duration: FinderAppearance.metric("finder.goto.resizeMs")
                     easing.type: Easing.BezierSpline

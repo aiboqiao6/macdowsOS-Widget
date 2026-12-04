@@ -1,13 +1,15 @@
 #pragma once
 
 #include "finder/WindowsIntegration.h"
+#include "notificationstore.h"
+#include <QQueue>
+#include <optional>
 #include <QObject>
 #include <QPointer>
 class QWidget;
 class ApplicationCatalog;
 class WindowModel;
 class SystemControls;
-class NotificationStore;
 class DesktopInput;
 class DockWindow;
 class MenuBarWindow;
@@ -45,6 +47,12 @@ class DesktopController final : public QObject {
     void apply(const QString &key = {});
     void closePanels(QWidget *except = nullptr);
     void applyWidgets();
+    void applyStageScreens();
+    void applyDesktopItems();
+    void updateNotificationRouting();
+    bool allowsBanner(bool system) const;
+    void queueNotificationBanner(DesktopNotification notice);
+    void presentNextNotificationBanner();
     void editCommand(const QString &command);
     void power(const QString &command);
     FinderHost *m_finder = nullptr;
@@ -59,8 +67,11 @@ class DesktopController final : public QObject {
     ControlCenter *m_control = nullptr;
     NotificationPanel *m_notificationPanel = nullptr;
     WindowOverview *m_overview = nullptr;
-    WindowOverview *m_stage = nullptr;
+    QHash<QScreen *, WindowOverview *> m_stageStrips;
+    std::optional<bool> m_desktopIconsBeforeStage;
     QPointer<ShellSurface> m_about, m_toast;
+    QQueue<DesktopNotification> m_notificationBanners;
+    bool m_relayWindowsBanners = false;
     bool m_started = false, m_applying = false, m_widgetsPending = false;
 };
 
