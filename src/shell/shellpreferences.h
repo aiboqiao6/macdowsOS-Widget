@@ -7,7 +7,7 @@
 #include <QVariant>
 
 struct ShellSetting {
-    enum Kind { Toggle, Choice, Slider, Action, Text, FolderChoice };
+    enum Kind { Toggle, Choice, Slider, Action, Text };
     QString key, label, page, group;
     Kind kind = Toggle;
     QVariant initial;

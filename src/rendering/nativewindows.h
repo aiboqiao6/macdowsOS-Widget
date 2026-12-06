@@ -19,6 +19,7 @@ struct Window {
     bool opaque = false;
     bool excluded = false;
     bool topmost = false;
+    bool managedDesktopItems = false;
 };
 using Stack = QVector<Window>;
 struct HiddenWindow {
@@ -48,6 +49,7 @@ class ExternalWindowHiding;
 bool isApplicationWindowHidden(WId id);
 bool restoreApplicationWindow(WId id);
 void restoreApplicationWindows(const HiddenWindows& windows);
+void markDesktopItems(WId id);
 void placeDesktop(WId id);
 WId desktopInsertAfter(WId id);
 bool isAtDesktopLayer(WId id, const QSet<WId>& desktopWidgets);

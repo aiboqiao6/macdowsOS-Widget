@@ -271,20 +271,26 @@ class MacDatePicker final : public QWidget {
             const QDate first(year, m_cursor.month(), 1);
             moveCursor(QDate(year, m_cursor.month(), qMin(m_cursor.day(), first.daysInMonth())));
         });
-        connect(m_month, &QPushButton::clicked, this, [this] {
-            LiquidGlassMenu menu(font(), this);
-            menu.setHostWidget(this);
-            for (int month = 1; month <= 12; ++month) {
-                auto *action = menu.addAction(QLocale(QLocale::Chinese).monthName(month));
-                action->setData(month);
-                action->setCheckable(true);
-                action->setChecked(month == m_cursor.month());
-            }
-            if (auto *action = menu.exec(m_month->mapToGlobal(QPoint(0, m_month->height())))) {
-                const int month = action->data().toInt();
+        auto *months = new LiquidGlassMenu(font(), this);
+        months->setHostWidget(this);
+        for (int month = 1; month <= 12; ++month) {
+            auto *action = months->addAction(QLocale(QLocale::Chinese).monthName(month));
+            action->setCheckable(true);
+            connect(action, &QAction::triggered, this, [this, month] {
                 const QDate first(m_cursor.year(), month, 1);
                 moveCursor(QDate(first.year(), month, qMin(m_cursor.day(), first.daysInMonth())));
+            });
+        }
+        connect(m_month, &QPushButton::clicked, this, [this, months] {
+            if (months->isVisible()) {
+                months->dismissFromAnchor();
+                return;
             }
+            const auto actions = months->actions();
+            for (int month = 0; month < actions.size(); ++month)
+                actions.at(month)->setChecked(month + 1 == m_cursor.month());
+            const QRect anchor(m_month->mapToGlobal(QPoint()), m_month->size());
+            months->popup(anchor.bottomLeft() + QPoint(0, 1), anchor);
         });
         resize(336, 315);
         refresh();
@@ -602,11 +608,11 @@ MacDialog::MacDialog(QWidget *parent, Qt::WindowFlags type, Presentation present
             connect(button, &QPushButton::clicked, this, [this] { close(); });
         else if (i == 1) {
             m_minimize = button;
-            connect(button, &QPushButton::clicked, this, &QWidget::showMinimized);
+            connect(button, &QPushButton::clicked, this, [this] { MacUi::minimizeTitleWindow(this); });
         } else {
             m_zoom = button;
             connect(button, &QPushButton::clicked, this,
-                    [this] { isMaximized() ? showNormal() : showMaximized(); });
+                    [this] { MacUi::toggleTitleZoom(this); });
         }
     }
     m_title = new AppText::Label(m_toolbar);
@@ -897,18 +903,18 @@ void MacUi::showChoices(QComboBox *combo, QWidget *host) {
     menu->setHostWidget(combo);
     QAction* current = nullptr;
     for (int i = 0; i < combo->count(); ++i) {
+        const QPersistentModelIndex item(combo->model()->index(i, combo->modelColumn(), combo->rootModelIndex()));
         auto *action = menu->addAction(combo->itemIcon(i), combo->itemText(i));
         action->setCheckable(true);
         action->setChecked(i == combo->currentIndex());
-        action->setEnabled(
-            combo->model()
-                ->flags(combo->model()->index(i, combo->modelColumn(), combo->rootModelIndex()))
-                .testFlag(Qt::ItemIsEnabled));
+        action->setEnabled(item.flags().testFlag(Qt::ItemIsEnabled));
         if (i == combo->currentIndex() && action->isEnabled())
             current = action;
-        QObject::connect(action, &QAction::triggered, combo, [safe, i] {
-            if (!safe || i >= safe->count())
+        QObject::connect(action, &QAction::triggered, combo, [safe, item] {
+            // A screen change can rebuild the selector while its menu is open.
+            if (!safe || item.model() != safe->model() || !item.flags().testFlag(Qt::ItemIsEnabled))
                 return;
+            const int i = item.row();
             safe->setCurrentIndex(i);
             if (!safe)
                 return;

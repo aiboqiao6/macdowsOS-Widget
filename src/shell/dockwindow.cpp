@@ -1,4 +1,5 @@
 #include "dockwindow.h"
+#include "rendering/textpaintdevice.h"
 #include "desktopinput.h"
 #include "dockfolderstack.h"
 #include "shellappearance.h"
@@ -113,11 +114,10 @@ public:
             preview.process = process;
             preview.knownSize = knownSize;
         }
-        preview.inFrame = true;
         const bool covered = DesktopWindowMotion::dockTransitionVisible(window);
         m_handoff |= covered;
-        if (preview.failed || (!preview.handle && !registerSource(window, preview)))
-            return covered;
+        if (covered || preview.failed || (!preview.handle && !registerSource(window, preview)))
+            return false;
 
         const QRectF bounds = minimizedWindowContentRect(tile, preview.source);
         const qreal scale = m_dock->devicePixelRatioF();
@@ -133,14 +133,18 @@ public:
             const QRect crop = preview.pendingDestination.translated(-mapped.topLeft());
             preview.pendingSource = toSource.mapRect(crop).intersected(sourceBounds);
         }
-        preview.pendingOpacity = covered ? 0 : qBound(0, qRound(opacity * 255.), 255);
+        preview.pendingOpacity = qBound(0, qRound(opacity * 255.), 255);
+        if (preview.pendingDestination.isEmpty() || preview.pendingSource.isEmpty() || !preview.pendingOpacity)
+            return false;
+        preview.inFrame = true;
         const qreal badgeSide = tile.width() * kDockPreviewBadgeSide / kDockPreviewCanvas;
         preview.badge = {QRectF(tile.x() + tile.width() * kDockPreviewBadgeOrigin / kDockPreviewCanvas,
                                tile.y() + tile.height() * kDockPreviewBadgeOrigin / kDockPreviewCanvas,
                                badgeSide, badgeSide),
                          icon, preview.pendingOpacity / 255.};
         m_frameOrder.append(window);
-        return true;
+        // The raster icon backs the tile until the compositor accepts its thumbnail.
+        return preview.opacity > 0;
     }
 
     bool awaitingHandoff() const { return m_handoff; }
@@ -161,21 +165,22 @@ public:
         }
 
         QVector<Badge> badges;
-        QRectF bounds;
         for (const WId window : std::as_const(m_frameOrder)) {
             auto preview = m_previews.find(window);
             if (preview == m_previews.end() || !preview->handle)
                 continue;
+            const bool hadThumbnail = preview->opacity > 0;
             if (!commit(*preview)) {
                 release(*preview);
                 preview->failed = true;
                 m_dock->update();
                 continue;
             }
+            if (!hadThumbnail && preview->opacity > 0)
+                m_dock->update();
             const Badge &badge = preview->badge;
             if (!badge.icon.isNull() && badge.opacity > 0 && badge.rect.intersects(m_dock->rect())) {
                 badges.append(badge);
-                bounds = bounds.united(badge.rect);
             }
         }
 
@@ -184,10 +189,7 @@ public:
             hide();
             return;
         }
-        const QRect localBounds = bounds.toAlignedRect().intersected(m_dock->rect());
-        const QRect globalBounds(m_dock->mapToGlobal(localBounds.topLeft()), localBounds.size());
-        for (auto &badge : badges)
-            badge.rect.translate(-localBounds.topLeft());
+        const QRect globalBounds(m_dock->mapToGlobal(QPoint()), m_dock->size());
         const bool changed = geometry() != globalBounds || m_badges != badges;
         if (geometry() != globalBounds)
             setGeometry(globalBounds);
@@ -333,7 +335,7 @@ public:
             m_previews = std::make_unique<DockWindowPreviews>(this);
         m_window = winId();
         NativeWindows::registerGlassWindow(m_window);
-        connect(this, &QOpenGLWidget::frameSwapped, this, [this] {
+        connect(this, &QtGlassFlowScene::frameComposing, this, [this] {
             if (m_previews)
                 m_previews->presentFrame();
         });
@@ -400,7 +402,10 @@ public:
         m_fade.setEndValue(0.0);
         connect(&m_fade, &QVariantAnimation::valueChanged, this,
                 [this](const QVariant &alpha) { setWindowOpacity(alpha.toReal()); });
-        connect(&m_fade, &QVariantAnimation::finished, this, &QWidget::hide);
+        connect(&m_fade, &QVariantAnimation::finished, this, [this] {
+            if (m_fade.endValue().toReal() == 0.)
+                hide();
+        });
         setAttribute(Qt::WA_TransparentForMouseEvents);
         setWindowFlag(Qt::WindowTransparentForInput);
         setAnimationEnabled(false);
@@ -409,42 +414,49 @@ public:
         QFont textFont = font();
         textFont.setPixelSize(qRound(ShellAppearance::number("dock.tooltipFont")));
         textFont.setWeight(QFont::Normal);
+        if (m_text == text && m_textLayout.font() == textFont
+            && m_availableWidth == availableWidth && m_measuredCartouche == cartouche)
+            return m_labelSize;
+        m_text = text;
+        m_availableWidth = availableWidth;
+        m_measuredCartouche = cartouche;
+        QString singleLine = text;
+        for (qsizetype i = 0; i < singleLine.size(); ++i)
+            if (singleLine.at(i).isSpace())
+                singleLine[i] = QLatin1Char(' ');
+        const QFontMetricsF metrics(textFont);
         const int padding = qRound(ShellAppearance::number("dock.tooltipTextPadding"));
         const int minimumWidth = cartouche ? qCeil(2 * cartoucheShoulder()) : 1;
         const int width = qMin(qMax(1, availableWidth), qMax(minimumWidth,
-            qCeil(QFontMetricsF(textFont).horizontalAdvance(text)) + padding));
-        const int lineWidth = qMax(1, width - padding);
-        if (m_textLayout.text() != text || m_textLayout.font() != textFont || m_lineWidth != lineWidth) {
-            m_lineWidth = lineWidth;
-            m_textLayout.setFont(textFont);
-            m_textLayout.setText(text);
-            QTextOption option(Qt::AlignHCenter);
-            option.setWrapMode(QTextOption::WrapAtWordBoundaryOrAnywhere);
-            m_textLayout.setTextOption(option);
-            m_textLayout.beginLayout();
-            m_textHeight = 0;
-            for (auto line = m_textLayout.createLine(); line.isValid(); line = m_textLayout.createLine()) {
-                line.setLineWidth(lineWidth);
-                line.setPosition(QPointF(0, m_textHeight));
-                m_textHeight += line.height();
-            }
-            m_textLayout.endLayout();
-        }
+            qCeil(metrics.horizontalAdvance(singleLine)) + padding));
+        m_lineWidth = qMax(1, width - padding);
+        m_textLayout.setFont(textFont);
+        m_textLayout.setText(metrics.elidedText(singleLine, Qt::ElideRight, m_lineWidth));
+        QTextOption option(Qt::AlignHCenter);
+        option.setWrapMode(QTextOption::NoWrap);
+        m_textLayout.setTextOption(option);
+        m_textLayout.beginLayout();
+        auto line = m_textLayout.createLine();
+        if (line.isValid())
+            line.setLineWidth(m_lineWidth);
+        m_textLayout.endLayout();
+        m_textHeight = line.isValid() ? line.height() : metrics.height();
         const int height = qMax(qRound(ShellAppearance::number("dock.tooltipHeight")),
                                 qCeil(m_textHeight) + 8);
-        return {width, height + (cartouche ? LiquidGlassStyle::kDockLabelCartoucheReserve : 0)};
+        m_labelSize = {width, height + (cartouche ? LiquidGlassStyle::kDockLabelCartoucheReserve : 0)};
+        return m_labelSize;
     }
     static constexpr qreal cartoucheShoulder() {
         return LiquidGlassStyle::kDockLabelRadius + LiquidGlassStyle::kDockLabelCartoucheWidth / 2.;
     }
     void display(const QString& text, const QRect& bounds, bool cartouche, float anchorOffset) {
-        if (m_fade.state() == QAbstractAnimation::Running) {
-            m_fade.stop();
-            setWindowOpacity(1.);
+        if (m_fade.state() == QAbstractAnimation::Running && m_fade.endValue().toReal() == 0.) {
+            const int remaining = qRound(m_fade.duration() * (1. - windowOpacity()));
+            m_fade.begin(this, 1., remaining, ShellMotion::curve("out"));
         }
-        const bool changed = m_text != text;
-        m_text = text;
-        setAccessibleName(text);
+        const bool changed = accessibleName() != text;
+        if (changed)
+            setAccessibleName(text);
         m_cartouche = cartouche;
         setDockLabelGlass(cartouche, anchorOffset);
         const int margin = shadowMargin();
@@ -467,9 +479,9 @@ public:
             hide();
             return;
         }
-        if (m_fade.state() == QAbstractAnimation::Running)
+        if (m_fade.state() == QAbstractAnimation::Running && m_fade.endValue().toReal() == 0.)
             return;
-        m_fade.begin(this, 0., duration, ShellMotion::curve("out"));
+        m_fade.begin(this, 0., qRound(duration * windowOpacity()), ShellMotion::curve("out"));
     }
 protected:
     void hideEvent(QHideEvent *event) override {
@@ -478,7 +490,10 @@ protected:
     }
     void paintOverlay(QPainter& painter) override {
         painter.setPen(ink());
-        m_textLayout.draw(&painter, m_surfaceRect.center() - QPointF(m_lineWidth / 2., m_textHeight / 2.));
+        AppText::PaintDevice device(painter, ClearTypeText::FontSelection::Painter);
+        QPainter textPainter(&device);
+        textPainter.setPen(painter.pen());
+        m_textLayout.draw(&textPainter, m_surfaceRect.center() - QPointF(m_lineWidth / 2., m_textHeight / 2.));
     }
     void resizeEvent(QResizeEvent* event) override {
         ShellSurface::resizeEvent(event);
@@ -500,6 +515,9 @@ private:
     }
 
     QString m_text;
+    QSize m_labelSize;
+    int m_availableWidth = 0;
+    bool m_measuredCartouche = false;
     QTextLayout m_textLayout;
     int m_lineWidth = 0;
     qreal m_textHeight = 0;
@@ -654,8 +672,8 @@ constexpr int kLabelFadeMs = 300;
 constexpr qint64 kLaunchBouncePeriodMs = 700;
 constexpr qint64 kLaunchBounceTimeoutMs = 120000;
 
-qint64 nextLaunchLanding(qint64 elapsed) {
-    return (elapsed / kLaunchBouncePeriodMs + 1) * kLaunchBouncePeriodMs;
+qint64 nextLaunchLanding(qreal elapsed) {
+    return qint64(std::ceil(elapsed / kLaunchBouncePeriodMs)) * kLaunchBouncePeriodMs;
 }
 // DockGlobals defaults and the attention branch of Tile.updateBouncing.
 constexpr qint64 kAttentionInitialMs = 60000;
@@ -692,11 +710,15 @@ QRectF collapsedTile(const QRectF &bounds, int position, bool folder) {
     return QRectF(pivot, QSizeF(0, 0));
 }
 Qt::DropAction dockDropAction(const QDropEvent *event,const QString& folder = {}) {
+    if (!folder.isEmpty()) {
+        const auto transfer = DockFolderStack::folderDropAction(event, folder);
+        if (transfer != Qt::IgnoreAction || !event->mimeData()->hasFormat(DockFolderStack::dockIconMimeType))
+            return transfer;
+    }
     const auto actions = event->possibleActions();
-    if (event->mimeData()->hasFormat("application/x-macdows-dock") &&
+    if (event->mimeData()->hasFormat(DockFolderStack::dockIconMimeType) &&
         actions.testFlag(Qt::MoveAction))
         return Qt::MoveAction;
-    if (!folder.isEmpty()) return ShellFileOperations::dropAction(event,folder);
     // Pinning and opening never transfer ownership of external files. Returning
     // MoveAction would allow a source to remove its originals after the drop.
     if (actions.testFlag(Qt::CopyAction))
@@ -761,7 +783,14 @@ DockWindow::DockWindow(ApplicationCatalog *apps, WindowModel *windows,
     connect(this, &QtGlassFlowScene::frameRendered, this, [this] {
         m_renderedInputRegion = m_inputRegion;
     });
-    connect(this, &QOpenGLWidget::aboutToCompose, this, &DockWindow::coverComposedFrame);
+    connect(this, &QtGlassFlowScene::frameComposing, this, &DockWindow::coverComposedFrame);
+    connect(this, &QOpenGLWidget::frameSwapped, this, [this] {
+        if (!m_inputRegionSettle.isActive() && m_inputRegionWindow == internalWinId()
+            && m_nativeInputRegion != m_composedInputRegion
+            && m_composedInputRegion.subtracted(m_nativeInputRegion).isEmpty()) {
+            m_inputRegionSettle.start();
+        }
+    });
     connect(&m_inputRegionSettle, &QTimer::timeout, this, [this] {
         commitInputRegion(m_composedInputRegion);
     });
@@ -984,7 +1013,7 @@ void DockWindow::refreshItems() {
             }
         }
         if (item.running && item.launchBounce.isValid() && item.stopLaunchAt < 0)
-            item.stopLaunchAt = nextLaunchLanding(item.launchBounce.elapsed());
+            item.stopLaunchAt = nextLaunchLanding(item.launchBounce.nsecsElapsed() / 1.e6);
         next.append(std::move(item));
     };
     QStringList folderPins;
@@ -1039,7 +1068,9 @@ void DockWindow::refreshItems() {
     const int firstMinimized = int(next.size());
     if (!ShellPreferences::instance()->value("shell/dock/minimizeIntoApp", true).toBool()) {
         for (const auto &window : m_windows->windows()) {
-            if (window.minimized || DesktopWindowMotion::dockTransitionVisible(window.id, true)) {
+            const bool minimized = m_windows->stageEnabled()
+                ? m_windows->stageWindowMinimized(window) : window.minimized;
+            if (minimized || DesktopWindowMotion::dockTransitionVisible(window.id, true)) {
                 Item item;
                 item.app = m_apps->application(window.executable);
                 if (item.app.icon.isNull() && item.app.nativeIcon.isNull())
@@ -1324,8 +1355,8 @@ int DockWindow::indexAt(QPointF point) const {
             return i;
     return -1;
 }
-qreal DockWindow::launchBounceFraction(qint64 elapsedMs) {
-    const qreal phase = qreal(elapsedMs % kLaunchBouncePeriodMs) / kLaunchBouncePeriodMs;
+qreal DockWindow::launchBounceFraction(qreal elapsedMs) {
+    const qreal phase = std::fmod(elapsedMs, kLaunchBouncePeriodMs) / kLaunchBouncePeriodMs;
     return 4. * phase * (1. - phase);
 }
 
@@ -1333,11 +1364,12 @@ qreal DockWindow::launchBounceHeight(qreal tileSize) {
     return 6. + .2 * (tileSize - 8.);
 }
 
-qreal DockWindow::attentionBounceFraction(qint64 elapsedMs) {
-    const qint64 phase = attentionPhase(elapsedMs);
+qreal DockWindow::attentionBounceFraction(qreal elapsedMs) {
+    const qint64 wholeMs = qint64(elapsedMs);
+    const qint64 phase = attentionPhase(wholeMs);
     if (phase < 0)
         return 0.;
-    const qreal progress = qreal(phase % kAttentionCycleMs) / kAttentionCycleMs;
+    const qreal progress = (phase % kAttentionCycleMs + (elapsedMs - wholeMs)) / kAttentionCycleMs;
     const qreal distanceFromPeak = 2. * progress - 1.;
     return 1. - distanceFromPeak * distanceFromPeak;
 }
@@ -1515,9 +1547,9 @@ void DockWindow::layoutItems() {
         item.size = m_base + axis.displacement(slot + m_base) - offset;
         const qreal cursor = slot + offset + axis.offset;
         const qreal bounce = item.attentionBounce.isValid()
-            ? item.size * attentionBounceFraction(item.attentionBounce.elapsed())
+            ? item.size * attentionBounceFraction(item.attentionBounce.nsecsElapsed() / 1.e6)
             : item.launchBounce.isValid()
-                ? launchBounceHeight(item.size) * m_visible * launchBounceFraction(item.launchBounce.elapsed()) : 0.;
+                ? launchBounceHeight(item.size) * m_visible * launchBounceFraction(item.launchBounce.nsecsElapsed() / 1.e6) : 0.;
         const QRectF target = horizontal
             ? QRectF(cursor, baseline - item.size - bounce, item.size, item.size)
             : QRectF(m_position == 1 ? baseline + bounce : baseline - item.size - bounce,
@@ -1621,8 +1653,8 @@ void DockWindow::coverComposedFrame() {
         m_composedInputRegion = next;
         // DWM can still be showing the previous frame. Keep its pixels inside
         // the HWND region while allowing the upcoming frame to extend it.
+        m_inputRegionSettle.stop();
         commitInputRegion(m_nativeInputRegion | next);
-        m_inputRegionSettle.start();
     }
     m_windowPreviews->presentFrame();
 #endif
@@ -1850,7 +1882,7 @@ void DockWindow::paintOverlay(QPainter &p) {
         const QImage source = item.app.folder
             ? m_stack->previewIcon(item.app.target, item.dockIcon) : item.dockIcon;
         const QImage icon = !tintEmptyTrash && item.app.id == QStringLiteral("builtin:trash")
-            ? source : ShellIcons::styled(source, item.app.folder);
+            ? source : ShellIcons::styled(source, item.app.folder && source.cacheKey() == item.dockIcon.cacheKey());
 #ifdef Q_OS_WIN
         if (item.window && m_windowPreviews->stage(item.window, item.windowProcess, item.windowSize,
                                                   tile, p.opacity(), iconStyle == 2 ? QImage{} : icon))
@@ -2052,12 +2084,14 @@ void DockWindow::mouseMoveEvent(QMouseEvent *event) {
         if (m_pressed < m_items.size() && !m_items[m_pressed].special) {
             const auto &item = m_items[m_pressed];
             const QString draggedId = item.app.id;
-            const bool canRemove = item.pinned;
+            const bool systemIcon = draggedId.startsWith("builtin:");
+            const bool canRemove = item.pinned && !systemIcon;
             const qreal dpr = devicePixelRatioF();
             const int pixels = qMax(1, qRound(item.rect.width() * dpr));
             const auto icon = item.app.folder
                 ? m_stack->previewIcon(item.app.target, item.dockIcon) : item.dockIcon;
-            auto pixmap = QPixmap::fromImage(ShellIcons::styled(icon, item.app.folder)).scaled(
+            const bool useFolderTint = item.app.folder && icon.cacheKey() == item.dockIcon.cacheKey();
+            auto pixmap = QPixmap::fromImage(ShellIcons::styled(icon, useFolderTint)).scaled(
                 pixels, pixels, Qt::KeepAspectRatio, Qt::SmoothTransformation);
             pixmap.setDevicePixelRatio(dpr);
             m_dragging = true;
@@ -2065,8 +2099,8 @@ void DockWindow::mouseMoveEvent(QMouseEvent *event) {
             update();
             auto *drag = new QDrag(this);
             auto *mime = new QMimeData;
-            mime->setData("application/x-macdows-dock", draggedId.toUtf8());
-            if (!canRemove && !draggedId.startsWith("builtin:"))
+            mime->setData(DockFolderStack::dockIconMimeType, draggedId.toUtf8());
+            if (!item.pinned && !systemIcon)
                 mime->setUrls({QUrl::fromLocalFile(draggedId)});
             drag->setMimeData(mime);
             drag->setPixmap(pixmap);
@@ -2077,10 +2111,13 @@ void DockWindow::mouseMoveEvent(QMouseEvent *event) {
 #ifdef Q_OS_WIN
             DockDragRelease release;
 #endif
-            const auto action = drag->exec(Qt::CopyAction | Qt::MoveAction, Qt::MoveAction);
+            const auto actions = systemIcon ? Qt::DropActions(Qt::MoveAction)
+                                            : Qt::DropActions(Qt::CopyAction | Qt::MoveAction | Qt::LinkAction);
+            const auto action = drag->exec(actions, Qt::MoveAction);
             if (!alive)
                 return;
-            bool remove = false;
+            drag->deleteLater();
+            bool remove = canRemove && action == Qt::LinkAction;
 #ifdef Q_OS_WIN
             if (canRemove && action == Qt::IgnoreAction) {
                 if (auto pixel = release.releasedAt();
@@ -2092,11 +2129,11 @@ void DockWindow::mouseMoveEvent(QMouseEvent *event) {
 #endif
             m_dragging = false;
             m_pressed = -1;
+            m_draggedId.clear();
             endTouchInteraction();
             finishDrag();
             if (remove)
                 unpin(draggedId);
-            m_draggedId.clear();
         }
     }
     event->accept();
@@ -2175,9 +2212,12 @@ void DockWindow::leaveEvent(QEvent *) {
 }
 void DockWindow::contextMenuEvent(QContextMenuEvent *event) {
     menu(indexAt(event->pos()), event->globalPos());
+    event->accept();
 }
 void DockWindow::menu(int index, const QPoint &position) {
     m_holdMenu.stop();
+    if (m_menu && m_menu->isVisible())
+        return;
     if (m_touchInteraction) {
         m_pressed = -1;
         endTouchInteraction();
@@ -2231,10 +2271,15 @@ void DockWindow::menu(int index, const QPoint &position) {
         const QPoint point = mapFromGlobal(position);
         const QPointF edge = m_position == 0 ? QPointF(point.x(), m_shelf.top())
             : QPointF(m_position == 1 ? m_shelf.right() : m_shelf.left(), point.y());
-        popupMenu(QRect(mapToGlobal(edge.toPoint()), QSize(1, 1)));
+        popupMenu(QRect(mapToGlobal(edge.toPoint()), QSize(1, 1)),
+                  QRect(position - QPoint(4, 4), QSize(9, 9)));
         return;
     }
     const auto item = m_items[index];
+    const QRect anchor(mapToGlobal(item.rect.topLeft().toPoint()), item.rect.size().toSize());
+    const qreal hitX = scaledMetric("dock.hitX"), hitY = scaledMetric("dock.hitY");
+    const QRect hit = item.rect.adjusted(-hitX, -hitY, hitX, hitY).toAlignedRect();
+    const QRect contextAnchor(mapToGlobal(hit.topLeft()), hit.size());
     if (item.app.folder && !item.app.id.startsWith("builtin:")) {
         DockFolderStack::populatePreferences(m_menu, item.app.target, [this] { update(); });
         m_menu->addSeparator();
@@ -2247,11 +2292,11 @@ void DockWindow::menu(int index, const QPoint &position) {
                 options, [this, path = item.app.target] { m_action(QStringLiteral("finder:reveal:") + path); });
         m_menu->addSeparator();
         action(QStringLiteral("打开“%1”").arg(item.app.name), [this, path=item.app.target] { m_apps->launch("builtin:finder", {path}); });
-        popupMenu(QRect(mapToGlobal(item.rect.topLeft().toPoint()), item.rect.size().toSize()));
+        popupMenu(anchor, contextAnchor);
         return;
     }
     if (item.app.id == "builtin:finder") {
-        action(QStringLiteral("新建“访达”窗口"), [this] {
+        action(QStringLiteral("新建访达窗口"), [this] {
             startLaunchBounce(QStringLiteral("builtin:finder"));
             m_action("finder:new");
         });
@@ -2262,14 +2307,14 @@ void DockWindow::menu(int index, const QPoint &position) {
         action(QStringLiteral("个人"), [this] { m_action("location:home"); });
         m_menu->addSeparator();
         action(QStringLiteral("显示所有窗口"), [this, target = item.app.target] { m_action("overview:" + target); });
-        popupMenu(QRect(mapToGlobal(item.rect.topLeft().toPoint()), item.rect.size().toSize()));
+        popupMenu(anchor, contextAnchor);
         return;
     }
     if (item.app.id == "builtin:trash") {
         action(QStringLiteral("打开"), [this] { m_apps->launch("builtin:trash"); });
         m_menu->addSeparator();
         action(QStringLiteral("清倒废纸篓"), [this] { m_action("emptyTrash"); });
-        popupMenu(QRect(mapToGlobal(item.rect.topLeft().toPoint()), item.rect.size().toSize()));
+        popupMenu(anchor, contextAnchor);
         return;
     }
     if (item.window) {
@@ -2277,7 +2322,7 @@ void DockWindow::menu(int index, const QPoint &position) {
                [this, id = item.window, itemId = item.app.id] { activateWindow(id, itemId); });
         action(QStringLiteral("关闭窗口"),
                [this, id = item.window] { m_windows->closeWindow(id); });
-        popupMenu(QRect(mapToGlobal(item.rect.topLeft().toPoint()), item.rect.size().toSize()));
+        popupMenu(anchor, contextAnchor);
         return;
     }
     action(QStringLiteral("打开"), [this, id = item.app.id] {
@@ -2342,12 +2387,12 @@ void DockWindow::menu(int index, const QPoint &position) {
             });
         }
     }
-    popupMenu(QRect(mapToGlobal(item.rect.topLeft().toPoint()), item.rect.size().toSize()));
+    popupMenu(anchor, contextAnchor);
 }
-void DockWindow::popupMenu(const QRect &anchor) {
+void DockWindow::popupMenu(const QRect &anchor, const QRect &contextAnchor) {
     const int gap = qRound(ShellAppearance::number("dock.menuAnchorGap"));
     const auto facingEdge = m_position == 0 ? Qt::BottomEdge : m_position == 1 ? Qt::LeftEdge : Qt::RightEdge;
-    m_menu->popupAdjacent(anchor, facingEdge, gap);
+    m_menu->popupAdjacent(anchor, facingEdge, gap, LiquidGlassMenu::AnchorAlignment::Leading, contextAnchor);
 }
 QString DockWindow::reorderBefore(QPointF position, const QString &draggedId) const {
     const auto from = std::find_if(m_items.cbegin(), m_items.cend(),
@@ -2387,6 +2432,8 @@ void DockWindow::trackDrag(QPointF position, const QString &draggedId) {
     });
     if (moving != m_items.cend())
         updateReorderPreview(draggedId, reorderBefore(position, draggedId));
+    else if (!m_reorderId.isEmpty())
+        updateReorderPreview({}, {});
     m_dropActive = true;
     m_pointer = position;
     m_hovered = indexAt(position);
@@ -2439,7 +2486,7 @@ QString DockWindow::folderTargetAt(QPointF position) const {
         ?m_items[index].app.target:QString{};
 }
 bool DockWindow::isDockDragOutside(const QDropEvent *event) const {
-    return m_dragging && event->mimeData()->hasFormat("application/x-macdows-dock")
+    return m_dragging && event->mimeData()->hasFormat(DockFolderStack::dockIconMimeType)
         && isDragRemovalPoint(event->position());
 }
 void DockWindow::dragEnterEvent(QDragEnterEvent *e) {
@@ -2449,12 +2496,14 @@ void DockWindow::dragEnterEvent(QDragEnterEvent *e) {
     }
     const auto urls = e->mimeData()->urls();
     const auto action = dockDropAction(e,folderTargetAt(e->position()));
-    if (action != Qt::IgnoreAction && (e->mimeData()->hasFormat("application/x-macdows-dock") ||
+    if (action != Qt::IgnoreAction && (e->mimeData()->hasFormat(DockFolderStack::dockIconMimeType) ||
                                        std::any_of(urls.cbegin(), urls.cend(), [](const QUrl &url) {
                                            return url.isLocalFile();
                                        }))) {
-        trackDrag(e->position(), QString::fromUtf8(e->mimeData()->data("application/x-macdows-dock")));
-        scheduleFolderSpring(e->position(),!e->mimeData()->hasFormat("application/x-macdows-dock"));
+        trackDrag(e->position(), action == Qt::LinkAction ? QString{}
+            : QString::fromUtf8(e->mimeData()->data(DockFolderStack::dockIconMimeType)));
+        scheduleFolderSpring(e->position(), !e->mimeData()->hasFormat(DockFolderStack::dockIconMimeType)
+                             || action == Qt::LinkAction);
         e->setDropAction(action);
         e->accept();
     } else {
@@ -2473,8 +2522,10 @@ void DockWindow::dragMoveEvent(QDragMoveEvent *e) {
         e->ignore();
         return;
     }
-    trackDrag(e->position(), QString::fromUtf8(e->mimeData()->data("application/x-macdows-dock")));
-    scheduleFolderSpring(e->position(),!e->mimeData()->hasFormat("application/x-macdows-dock"));
+    trackDrag(e->position(), action == Qt::LinkAction ? QString{}
+        : QString::fromUtf8(e->mimeData()->data(DockFolderStack::dockIconMimeType)));
+    scheduleFolderSpring(e->position(), !e->mimeData()->hasFormat(DockFolderStack::dockIconMimeType)
+                         || action == Qt::LinkAction);
     e->setDropAction(action);
     e->accept();
 }
@@ -2491,11 +2542,28 @@ void DockWindow::dropEvent(QDropEvent *e) {
         return;
     }
     const QString folder=folderTargetAt(e->position());
-    if (!folder.isEmpty()&&!e->mimeData()->hasFormat("application/x-macdows-dock")) {
+    if (action == Qt::LinkAction && e->mimeData()->hasFormat(DockFolderStack::dockIconMimeType)) {
+        const auto source = QString::fromUtf8(e->mimeData()->data(DockFolderStack::dockIconMimeType));
+        if (!folder.isEmpty() && ApplicationCatalog::createDockShortcut(source, folder)) {
+            e->setDropAction(action);
+            e->accept();
+        } else {
+            e->ignore();
+            QToolTip::showText(QCursor::pos(), QStringLiteral("无法创建快捷方式"), this);
+        }
+        finishDrag();
+        return;
+    }
+    if (!folder.isEmpty() && !e->mimeData()->hasFormat(DockFolderStack::dockIconMimeType)) {
         QStringList paths; for (const auto& url:e->mimeData()->urls()) paths.append(url.toLocalFile());
         const QPointer<DockWindow> guard(this); m_dropOperationPending=true; m_dropActive=true;
         const auto result=ShellFileOperations::transfer(paths,folder,action,winId());
-        if (result.completed) { e->setDropAction(action); e->accept(); } else e->ignore();
+        if (result.completed && (action != Qt::MoveAction || !result.skipped)) {
+            e->setDropAction(action);
+            e->accept();
+        } else {
+            e->ignore();
+        }
         if (!guard) return;
         m_dropOperationPending=false; finishDrag();
         if (!result.error.isEmpty()) QToolTip::showText(QCursor::pos(),result.error,this);
@@ -2505,8 +2573,8 @@ void DockWindow::dropEvent(QDropEvent *e) {
     // recent list or Dock geometry. Drag-and-drop does not send mouse moves.
     const QString target = documentTargetAt(e->position());
     QStringList incoming, documents;
-    if (e->mimeData()->hasFormat("application/x-macdows-dock")) {
-        incoming.append(QString::fromUtf8(e->mimeData()->data("application/x-macdows-dock")));
+    if (e->mimeData()->hasFormat(DockFolderStack::dockIconMimeType)) {
+        incoming.append(QString::fromUtf8(e->mimeData()->data(DockFolderStack::dockIconMimeType)));
     } else {
         for (const auto &url : e->mimeData()->urls()) {
             if (!url.isLocalFile())
@@ -2515,7 +2583,8 @@ void DockWindow::dropEvent(QDropEvent *e) {
             const QFileInfo file(source);
             if (!file.exists())
                 continue;
-            if (file.isDir() || QStringList{"exe", "lnk", "url", "appref-ms"}.contains(
+            const bool fromStack = QString::fromUtf8(e->mimeData()->data(DockFolderStack::entryMimeType)) == source;
+            if (fromStack || file.isDir() || QStringList{"exe", "lnk", "url", "appref-ms"}.contains(
                                     file.suffix(), Qt::CaseInsensitive))
                 incoming.append(source);
             else if (!target.isEmpty())
@@ -2952,6 +3021,7 @@ void DockWindow::hideEvent(QHideEvent* event) {
 void DockWindow::updateTooltip() {
     if (!m_tooltip) return;
     if (!isVisible() || m_pressed >= 0 || m_resizeInitialSize || m_dragging || m_dropActive || m_touchInteraction
+        || (QApplication::mouseButtons() & Qt::LeftButton)
         || (m_menu && m_menu->isVisible()) || (m_stack && m_stack->isOpen())) {
         m_tooltip->hide();
         return;
@@ -2985,8 +3055,8 @@ void DockWindow::updateTooltip() {
                        float(cartouche ? qBound(-maximumOffset, anchorOffset, maximumOffset) : 0.));
 }
 
-void DockWindow::scheduleFolderSpring(QPointF position,bool external) {
-    const auto path=external?folderTargetAt(position):QString{};
+void DockWindow::scheduleFolderSpring(QPointF position,bool canBrowse) {
+    const auto path=canBrowse?folderTargetAt(position):QString{};
     if (path==m_dropFolder) return;
     m_dropFolder=path; m_folderSpring.stop();
     if (!path.isEmpty() && !(m_stack->isOpen()&&m_stack->rootPath()==path)) m_folderSpring.start();

@@ -1,3 +1,4 @@
+#include "applicationcatalog.h"
  #include "searchpanel.h"
 #include "menubarwindow.h"
 #include "shellmotion.h"
@@ -6,7 +7,6 @@
 #include "shellpreferences.h"
 #include "spotlightanswer.h"
 #include "searchquery.h"
-#include "finder/FileLocations.h"
 #include "rendering/nativewindows.h"
 #include "ui/liquidglassmenu.h"
 #include "ui/macdialog.h"
@@ -395,7 +395,13 @@ public:
         return m_state;
     }
 
-    void start(std::function<void()> finished = {}) {
+    void hold() {
+        m_firstFrame.cancel();
+        if (m_animation.state() == QAbstractAnimation::Running)
+            m_animation.pause();
+    }
+
+    void start(std::function<void()> finished, std::function<void()> composed) {
         connect(&m_animation, &QVariantAnimation::finished, this, [this, finished = std::move(finished)] {
             if (finished)
                 finished();
@@ -412,7 +418,11 @@ public:
             [this, bounds = area.translated(-origin)](const QImage& image) {
                 setBackgroundImage(image, bounds);
             });
-        m_animation.start();
+        m_firstFrame.wait(this, this, [this, composed = std::move(composed)] {
+            if (composed)
+                composed();
+            m_animation.start();
+        });
     }
 
 protected:
@@ -460,6 +470,7 @@ private:
     QGraphicsPixmapItem *m_layer = nullptr;
     QGraphicsBlurEffect *m_blur = nullptr;
     QVariantAnimation m_animation;
+    WindowTransitions::FrameGate m_firstFrame;
 };
 }
 
@@ -486,7 +497,8 @@ SearchPanel::SearchPanel(ApplicationCatalog *apps, std::function<void(const QStr
         const auto &spring = resultResizeSpring();
         const qreal seconds = value.toReal();
         if (seconds >= spring.duration) {
-            applyResultGeometry(m_resultResizeTarget);
+            if (geometry() != m_resultResizeTarget)
+                applyResultGeometry(m_resultResizeTarget);
             return;
         }
         const auto target = geometryComponents(m_resultResizeTarget);
@@ -496,7 +508,9 @@ SearchPanel::SearchPanel(ApplicationCatalog *apps, std::function<void(const QStr
             frame[axis] = qRound(target[axis] + displacement * spring.residual(seconds)
                 + m_resultResizeVelocity[axis] * spring.velocityResponse(seconds));
         }
-        applyResultGeometry(QRect(frame[0], frame[1], frame[2], frame[3]));
+        const QRect area(frame[0], frame[1], frame[2], frame[3]);
+        if (geometry() != area)
+            applyResultGeometry(area);
     });
     connect(&m_resultResize, &QVariantAnimation::finished, this, [this] {
         setSpotlightShapeSmoothness(0.f);
@@ -616,6 +630,7 @@ SearchPanel::SearchPanel(ApplicationCatalog *apps, std::function<void(const QStr
 SearchPanel::~SearchPanel() {
     clearClipboardHistory();
     delete m_transition.data();
+    delete m_transitionCover.data();
     m_fileCancel->store(true, std::memory_order_relaxed);
     disconnect(&m_fileWorker, nullptr, this, nullptr);
     m_fileWorker.cancel();
@@ -676,7 +691,7 @@ void SearchPanel::open(bool launchpad, QScreen *target) {
 }
 
 void SearchPanel::toggleFromShortcut(QScreen *target) {
-    if (isVisible() && !m_launchpad) {
+    if (isVisible() && !m_launchpad && !m_dismissing) {
         m_shortcutResume = scoped() || compact() ? SearchResume{}
             : SearchResume{m_search->text(), m_manualResultHeight};
         dismiss();
@@ -687,12 +702,20 @@ void SearchPanel::toggleFromShortcut(QScreen *target) {
 
 void SearchPanel::open(bool launchpad, QScreen *target, const SearchResume &resume) {
     const bool wasVisible = isVisible();
-    const bool animate = !wasVisible;
+    const bool animate = ShellMotion::duration("motion.windowOpenMs") > 0
+        && (!wasVisible || (m_dismissing && m_transitionCover));
     const QRect oldSource(mapToGlobal(QPoint()), size());
-    const auto previous = animate && m_transition
-        ? static_cast<SpotlightTransition *>(m_transition.data())->stateFor(oldSource)
-        : std::nullopt;
-    cancelTransition();
+    std::optional<SpotlightLayerState> previous;
+    if (animate) {
+        ++m_invocationGeneration;
+        disconnect(m_invocationFrame);
+        holdTransitionForReplacement();
+        if (m_transitionCover)
+            previous = static_cast<SpotlightTransition *>(m_transitionCover.data())->stateFor(oldSource);
+        m_dismissing = false;
+    } else {
+        cancelTransition();
+    }
     m_resultResize.stop();
     m_resultFade.stop();
     m_resultOpacity = 1;
@@ -760,6 +783,8 @@ void SearchPanel::open(bool launchpad, QScreen *target, const SearchResume &resu
                     m_transition.clear();
                     m_invoking = false;
                     setWindowOpacity(1.);
+                }, [this] {
+                    delete m_transitionCover.data();
                 });
             }, Qt::QueuedConnection);
     }
@@ -773,36 +798,60 @@ void SearchPanel::open(bool launchpad, QScreen *target, const SearchResume &resu
         ensureFileIndex();
     rebuild(false);
 }
+void SearchPanel::holdTransitionForReplacement() {
+    auto *transition = static_cast<SpotlightTransition *>(m_transition.data());
+    if (transition && transition->hasCompleteFrame()) {
+        delete m_transitionCover.data();
+        m_transitionCover = transition;
+        transition->hold();
+    } else {
+        delete transition;
+    }
+    m_transition.clear();
+}
+
 void SearchPanel::cancelTransition() {
     ++m_invocationGeneration;
     disconnect(m_invocationFrame);
     delete m_transition.data();
-    if (m_invoking) {
-        m_invoking = false;
+    delete m_transitionCover.data();
+    m_dismissing = false;
+    if (std::exchange(m_invoking, false) || windowOpacity() < 1.)
         setWindowOpacity(1.);
-    }
 }
-void SearchPanel::dismiss() {
-    if (!isVisible())
-        return;
 
+void SearchPanel::dismiss() {
+    if (!isVisible() || m_dismissing)
+        return;
+    m_dismissing = true;
+    LiquidGlassMenu::dismissHostedBy(this);
     m_resultResize.stop();
     m_resultFade.stop();
-    SpotlightTransition *animation = nullptr;
-    if (!clipboardMode()) {
-        const QRect source(mapToGlobal(QPoint()), size());
-        const auto previous = m_transition
-            ? static_cast<SpotlightTransition *>(m_transition.data())->stateFor(source)
-            : std::nullopt;
-        if (isValid() && frameRevision() > 0)
-            animation = new SpotlightTransition(*this, source, screen(), compact(),
-                                                SpotlightPhase::Dismiss, previous);
+
+    if (clipboardMode() || !ShellMotion::duration("motion.windowCloseMs") || !isValid() || !hasCompleteFrame()) {
+        hide();
+        return;
     }
-    if (animation)
-        animation->start();
-    hide();
-    cancelTransition();
+
+    ++m_invocationGeneration;
+    disconnect(m_invocationFrame);
+    const QRect source(mapToGlobal(QPoint()), size());
+    holdTransitionForReplacement();
+    const auto previous = m_transitionCover
+        ? static_cast<SpotlightTransition *>(m_transitionCover.data())->stateFor(source)
+        : std::nullopt;
+    auto *animation = new SpotlightTransition(*this, source, screen(), compact(), SpotlightPhase::Dismiss, previous);
     m_transition = animation;
+    animation->start({}, [this] {
+        delete m_transitionCover.data();
+        m_dismissing = false;
+        m_invoking = false;
+        hide();
+    });
+    QTimer::singleShot(350, this, [this, guard = QPointer<SpotlightTransition>(animation)] {
+        if (m_dismissing && guard && m_transition == guard.data())
+            hide();
+    });
 }
 void SearchPanel::hideEvent(QHideEvent *event) {
     m_windowDrag = WindowDrag::None;
@@ -816,7 +865,7 @@ void SearchPanel::hideEvent(QHideEvent *event) {
     m_resultFade.stop();
     setSpotlightShapeSmoothness(0.f);
     m_resultOpacity = 1.;
-    if (m_invoking)
+    if (m_invoking || m_dismissing)
         cancelTransition();
     if (clipboardMode()) {
         clearClipboardHistory();
@@ -1233,8 +1282,8 @@ void SearchPanel::rebuild(bool keepSelection) {
             const int byName = a.second->name.compare(b.second->name, Qt::CaseInsensitive);
             return byName == 0 ? a.second->path < b.second->path : byName < 0;
         });
-        const QImage folderIcon(":/desktop/folder.png");
-        const QImage fileIcon(":/desktop/application.png");
+        static const QImage folderIcon(":/desktop/folder.png");
+        static const QImage fileIcon(":/desktop/application.png");
         for (qsizetype i = 0; i < count; ++i) {
             const auto &file = *files[i].second;
             m_results.append({file.name, QFileInfo(file.path).absolutePath(), file.path,
@@ -1262,12 +1311,12 @@ void SearchPanel::rebuild(bool keepSelection) {
         const QString encoded = QString::fromLatin1(QUrl::toPercentEncoding(query));
         if (!scoped()) {
             m_firstRelatedResult = int(m_results.size());
-            const QString cloud = FileLocations::iCloudDriveFolder();
+            const bool cloudAvailable = !ApplicationCatalog::iCloudDriveFolder().isEmpty();
             m_results.append({QStringLiteral("搜索“iCloud云盘”"),
-                              cloud.isEmpty() ? QStringLiteral("iCloud 云盘不可用") : QString{},
+                              !cloudAvailable ? QStringLiteral("iCloud 云盘不可用") : QString{},
                               QStringLiteral("finder:search-icloud:") + query, {}, relatedSearchKind,
-                              false, false, !cloud.isEmpty() && bool(m_action)});
-            m_results.append({QStringLiteral("在访达中搜索"), {},
+                              false, false, cloudAvailable && bool(m_action)});
+            m_results.append({QStringLiteral("在文件资源管理器中搜索"), {},
                               QStringLiteral("finder:search:") + query,
                               QImage(":/desktop/finder.png"), relatedSearchKind,
                               false, false, bool(m_action)});
@@ -1420,9 +1469,17 @@ void SearchPanel::paintOverlay(QPainter &p) {
     p.save();
     p.setClipRect(clip);
     p.setOpacity(m_resultOpacity);
-    for (int i = 0; i < m_results.size(); ++i) {
+    const bool actionSections = showsActionSections();
+    int first = 0;
+    if (m_scroll > 0 && !actionSections && m_suggestionCount == 0 && m_firstRelatedResult < 0
+        && !m_results.isEmpty()) {
+        const int stride = resultHeight() + (gridMode() ? gridRowSpacing : 0);
+        const qreal distance = qMax(0., clip.top() - resultCell(0).top());
+        first = qFloor(distance / stride) * columnsFor(0);
+    }
+    for (int i = first; i < m_results.size(); ++i) {
         const QRectF cell = resultCell(i);
-        if (showsActionSections() && (i == 0 || i == suggestedActionCount)) {
+        if (actionSections && (i == 0 || i == suggestedActionCount)) {
             const QRectF header(resultSideMargin, cell.top() - actionSectionHeaderHeight,
                                 qMax(0, width() - 2 * resultSideMargin), actionSectionHeaderHeight);
             if (header.intersects(clip)) {
@@ -1717,20 +1774,23 @@ void SearchPanel::updatePresentation() {
     // The Spotlight coordinator arms a 100-point SDF union for mitosis.
     setSpotlightShapeSmoothness(100.f);
     m_resultResize.start();
-    m_resultFade.stop();
-    m_resultOpacity = 1;
-    const int fadeDuration = ShellMotion::duration("motion.searchResultsMs");
-    if (!compact() && fadeDuration) {
-        m_resultOpacity = 0;
-        m_resultFade.setDuration(fadeDuration);
-        m_resultFade.start();
+    if (compact() || hasInlineAnswer()) {
+        m_resultFade.stop();
+        m_resultOpacity = 1;
+    } else if (current.height() <= m_compactGeometry.height()
+               && m_resultFade.state() != QAbstractAnimation::Running) {
+        const int fadeDuration = ShellMotion::duration("motion.searchResultsMs");
+        if (fadeDuration) {
+            m_resultOpacity = 0;
+            WindowTransitions::startOpacity(m_resultFade, 0., 1., fadeDuration, ShellMotion::curve("out"));
+        }
     }
     layoutSurface();
 }
 void SearchPanel::applyResultGeometry(const QRect &area) {
     if (size() != area.size())
         setFixedSize(area.size());
-    else
+    else if (pos() == area.topLeft())
         layoutSurface();
     if (pos() != area.topLeft())
         move(area.topLeft());
@@ -1961,7 +2021,7 @@ bool SearchPanel::eventFilter(QObject *object, QEvent *event) {
             dismiss();
         return true;
     }
-    if (m_invoking && (event->type() == QEvent::KeyPress ||
+    if (m_invoking && !m_dismissing && (event->type() == QEvent::KeyPress ||
                        event->type() == QEvent::InputMethod ||
                        event->type() == QEvent::MouseButtonPress ||
                        event->type() == QEvent::Wheel ||
@@ -2197,5 +2257,5 @@ void SearchPanel::contextMenuEvent(QContextMenuEvent *e) {
             });
         }
     }
-    menu->popup(e->globalPos());
+    menu->popupContext(e);
 }

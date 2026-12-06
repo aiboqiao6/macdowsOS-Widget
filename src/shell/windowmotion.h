@@ -1,4 +1,6 @@
 #pragma once
+#include "dockminimizeprotocol.h"
+#include <QImage>
 #include <QList>
 #include <QRect>
 #include <QSet>
@@ -16,6 +18,8 @@ struct GenieRow {
 // The positive y axis points towards the Dock in both rectangles.
 QList<GenieRow> genieMesh(const QRectF &source, const QRectF &target, qreal progress);
 void primeGenieSource(WId source, const QRect &visibleBounds);
+bool maximize(WId source);
+void cancelMaximize(WId source);
 bool minimize(WId source, const QRect &target, int style, int dockPosition = 0);
 bool animateNativeMinimize(WId source, const QRect &lastNativeBounds, const QRect &target,
                            int style, int dockPosition, const QRect &lastVisibleFrame = {});
@@ -38,15 +42,21 @@ qreal stageRestoreProgress(qreal elapsed);
 StagePreviewSlice stageRestoreSlice(const StagePreviewSlice &preview, QSize sourceSize,
                                    const QRect &window, int index, int count, qreal progress);
 bool restoreFromStage(WId source, const QRect &lastNativeBounds, const QList<StagePreviewSlice> &preview,
-                      std::function<void()> restore);
+                      std::function<void()> restore, const QImage &icon = {}, bool finishOnCancel = false);
 bool stageRestorePreviewVisible(WId source);
-void cancelStageRestores(WId completingSource = 0);
-bool minimizeToStage(WId source, const StagePreviewSlices &target);
+QSet<WId> stageMotionPreviewSources();
+void raiseStageMotionBadges();
+void releaseLandedStageBadges(const QSet<WId> &sources);
+QRectF stageBadgeRect(const QRectF &preview, bool right);
+void cancelStageRestores(WId completingSource = 0, bool animateReturn = false);
+bool minimizeToStage(WId source, const StagePreviewSlices &target, const QImage &icon = {},
+                     const QRect &lastNativeBounds = {});
 bool setStageWindowMinimized(WId source, bool minimized, const QRect &restoreBounds = {});
 bool stageNativeRestorePending(WId source);
+bool stageNativeMinimizePending(WId source);
 QSet<WId> stageExitPreviewSources();
 void cancelStageExit(WId source);
 bool isNativeMinimizeAttached(WId source);
-void setNativeMinimizeWindows(std::function<bool(WId)> callback, const QSet<WId> &windows = {});
+void setNativeMinimizeWindows(std::function<DockMinimizeHook::Result(WId)> callback, const QSet<WId> &windows = {});
 void cancelAll();
 } // namespace DesktopWindowMotion

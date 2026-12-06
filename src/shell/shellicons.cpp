@@ -114,6 +114,11 @@ QImage dockTrashIcon(bool full) {
     return full ? filled : empty;
 }
 
+QImage stageWindowIcon(const QString &executable, const QImage &icon) {
+    const DesktopApplication application{executable, QFileInfo(executable).completeBaseName(), executable, {}, icon};
+    return styled(dockIcon(application));
+}
+
 QImage dockIcon(const DesktopApplication &app) {
     if (app.id == QStringLiteral("builtin:trash"))
         return dockTrashIcon(false);

@@ -1,6 +1,6 @@
 #pragma once
 #include "settingsmotion.h"
-#include "rendering/cleartypetext.h"
+#include "rendering/textpaintdevice.h"
 #include <QCheckBox>
 #include <QComboBox>
 #include <QAbstractSpinBox>
@@ -127,7 +127,7 @@ inline void paintControl(QWidget* window, QWidget* widget)
         painter.setFont(face);
         painter.setPen(c);
         const auto alignment = rightAligned ? Qt::AlignRight : Qt::AlignLeft;
-        painter.drawText(area, alignment | Qt::AlignVCenter | Qt::TextSingleLine, visible);
+        AppText::drawText(painter, area, alignment | Qt::AlignVCenter | Qt::TextSingleLine, visible);
         painter.restore();
     };
     if (kind == QStringLiteral("history")) {

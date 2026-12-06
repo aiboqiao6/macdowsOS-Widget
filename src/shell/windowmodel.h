@@ -1,5 +1,6 @@
 #pragma once
 #include "windowmotion.h"
+#include <QPointer>
 #include <QDeadlineTimer>
 #include <QFutureWatcher>
 #include <QHash>
@@ -14,6 +15,7 @@
 #include <QVector>
 
 class QScreen;
+class QVariantAnimation;
 
 struct DesktopWindow {
     quintptr id = 0;
@@ -44,7 +46,8 @@ class WindowModel final : public QObject {
     bool activateFromDock(quintptr id, const QRect &dockItem, int dockPosition);
     bool activateFromStage(quintptr id, const QList<DesktopWindowMotion::StagePreviewSlice> &preview,
                            const QHash<quintptr, DesktopWindowMotion::StagePreviewSlices> &exitTargets = {},
-                           const QRect &restoreBounds = {});
+                           const QRect &restoreBounds = {},
+                           const QList<QPair<quintptr, DesktopWindowMotion::StagePreviewSlices>> &companions = {});
     bool minimize(quintptr id);
     bool closeWindow(quintptr id);
     bool forceQuit(quintptr id);
@@ -72,14 +75,24 @@ class WindowModel final : public QObject {
     QRect stageCycleBounds(quintptr id, quintptr outgoing) const;
     bool stageDesktopVisible() const;
     bool stageDesktopVisible(const QString &display) const;
+    bool stageWallpaperVisible(const QString &display) const;
     void toggleStageDesktop(const QString &display,
                             const QHash<quintptr, DesktopWindowMotion::StagePreviewSlices> &exitTargets = {});
-    bool addToStageGroup(quintptr id, std::optional<QPoint> drop = std::nullopt);
+    bool addToStageGroup(quintptr id, std::optional<QPoint> drop = std::nullopt,
+                         const DesktopWindowMotion::StagePreviewSlices &preview = {});
     bool removeFromStageGroup(quintptr id);
+    bool mergeStageRows(quintptr source, quintptr target);
+    bool moveStageRow(quintptr source, quintptr target, bool after);
+    void setStageStripTarget(std::function<DesktopWindowMotion::StagePreviewSlices(const QString &, quintptr, quintptr)> resolver) {
+        m_stageStripTarget = std::move(resolver);
+    }
+    const DesktopWindow *stageDropCandidate(quintptr id, const QString &display) const;
     bool sendToStageStrip(quintptr id, const QString &display, const QRect &originalBounds = {});
     void applyStage(quintptr selected, const QHash<quintptr, DesktopWindowMotion::StagePreviewSlices> &exitTargets = {});
     void setMinimizeTarget(std::function<QRect(const DesktopWindow &)> resolver, bool nativeTakeover = false);
     static void showDesktop();
+    void toggleWallpaper(QScreen* screen);
+    void restoreWallpaperWindows(const QString& display = {}, bool animate = false);
     static bool desktopIconsVisible();
     static void setDesktopIconsVisible(bool visible);
   signals:
@@ -99,7 +112,7 @@ class WindowModel final : public QObject {
     friend class WidgetRegression;
     bool nativeMinimizeEnabled() const;
     void updateNativeMinimizeWindows();
-    bool nativeMinimizeStarted(quintptr id);
+    DockMinimizeHook::Result nativeMinimizeStarted(quintptr id);
     struct WindowSnapshot {
         QVector<DesktopWindow> windows;
         QUuid workspace;
@@ -111,11 +124,14 @@ class WindowModel final : public QObject {
         QString display;
         QDeadlineTimer stageAdmission;
     };
+    enum class StageDesktop { Wallpaper, Parked };
     struct StageWorkspace {
         QHash<quintptr, qint64> recency;
         QVector<QSet<quintptr>> groups;
         QHash<QString, quintptr> selections;
-        QSet<QString> desktopDisplays;
+        QHash<QString, StageDesktop> desktopDisplays;
+        QHash<QString, QVector<quintptr>> stripOrder;
+        QHash<quintptr, QRect> returnBounds;
     };
     static QVector<DesktopWindow> enumerateCurrent(const QSet<quintptr> &ownedWindows, bool checkWorkspaces);
     void acceptSnapshot(QVector<DesktopWindow> windows, bool shellForeground,
@@ -125,6 +141,8 @@ class WindowModel final : public QObject {
     bool stageWorkspaceIsCurrent();
     static void resolveActiveWindow(QVector<DesktopWindow> &windows, quintptr foreground);
     void restoreManagedWindow(quintptr id);
+    void restoreStageMember(quintptr id, bool disabling = false);
+    DesktopWindowMotion::StagePreviewSlices stageMotionTarget(const DesktopWindow &window, quintptr selected) const;
     const DesktopWindow *windowById(quintptr id) const;
     bool explicitStage(quintptr id) const;
     bool stageWindowAvailable(const DesktopWindow &window) const;
@@ -134,7 +152,8 @@ class WindowModel final : public QObject {
     bool minimizeStageWindow(quintptr id, const DesktopWindowMotion::StagePreviewSlices &target,
                              bool allowWithoutPreview);
     void reconcileStages();
-    void positionStageDrop(quintptr id, quint32 process, QPoint drop, int attempts = 0);
+    static QRect stageDropBounds(quintptr id, const QRect &bounds, QPoint drop);
+    void positionStageDrop(quintptr id, quint32 process, QPoint drop, int attempts = 0, quint64 sequence = 0);
     void positionTile(quintptr id, quint32 process, int layout, quint64 request, int attempts = 0);
     static QRect tileRectangle(const QRect &workArea, int layout, int gap, const QSize &currentSize = {});
     struct SavedPlacement {
@@ -142,6 +161,7 @@ class WindowModel final : public QObject {
         QByteArray bytes;
     };
     QVector<DesktopWindow> m_windows;
+    QHash<QString, QVector<DesktopWindow>> m_wallpaperWindows;
     QFutureWatcher<WindowSnapshot> m_scan;
     QTimer m_debounce, m_verify, m_stageAdmission;
     QUuid m_stageWorkspaceId;
@@ -149,9 +169,13 @@ class WindowModel final : public QObject {
     QHash<quintptr, TrackedWindow> m_trackedWindows;
     QHash<quintptr, SavedPlacement> m_restore;
     QHash<quintptr, quint64> m_tileRequests;
+    QHash<quintptr, QPointer<QVariantAnimation>> m_stageMoves;
+    QHash<quintptr, quint64> m_pendingStageDrops;
+    quint64 m_stageDropSequence = 0;
     quint64 m_tileSerial = 0;
     QSet<quintptr> m_hidden, m_stageHidden, m_pendingMinimize;
     std::function<QRect(const DesktopWindow &)> m_minimizeTarget;
+    std::function<DesktopWindowMotion::StagePreviewSlices(const QString &, quintptr, quintptr)> m_stageStripTarget;
     quintptr m_active = 0;
     quintptr m_stageIncoming = 0;
     bool m_stage = false, m_again = false, m_nativeTakeover = false;

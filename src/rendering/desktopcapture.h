@@ -5,6 +5,8 @@
 #include <QRect>
 #include <QRegion>
 #include <QtGui/qwindowdefs.h>
+#include <algorithm>
+#include <chrono>
 #include <functional>
 
 class QObject;
@@ -53,6 +55,20 @@ struct TimingForTest {
 void observeTimingsForTest(QObject* lifetime,
                           std::function<void(QObject*, const TimingForTest&)> observer);
 #endif
+
+// When notifications are available, polling only has to recover lost frames
+// and topology changes. Keep the display cadence while pixels are changing.
+class Cadence {
+public:
+    void changed() { activity.start(); }
+    std::chrono::nanoseconds interval(std::chrono::nanoseconds display, bool notifications) const {
+        using namespace std::chrono_literals;
+        return notifications && activity.isValid() && activity.hasExpired(450)
+            ? std::max(display, std::chrono::nanoseconds(125ms)) : display;
+    }
+private:
+    QElapsedTimer activity;
+};
 
 // 只缓存验证过的外部像素；玻璃合成结果不得写回此缓存，以免产生反馈。
 class Cache {

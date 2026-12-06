@@ -1,4 +1,5 @@
 #include <QDragEnterEvent>
+#include "rendering/textpaintdevice.h"
 #include <QDropEvent>
 #include <QMimeData>
 #include "menubarwindow.h"
@@ -6,8 +7,6 @@
 #include <QCursor>
 #include <QSignalBlocker>
 #include "applicationcatalog.h"
-#include "finder/FileLocations.h"
-#include "finder/NativeShell.h"
 #include "media/systemmediasession.h"
 #include "shellpreferences.h"
 #include "systemcontrols.h"
@@ -27,7 +26,6 @@
 #include <QSet>
 #include <QScreen>
 #include <QUrl>
-#include <QQuickWindow>
 #include <QJSValue>
 #include <QPointer>
 #include <algorithm>
@@ -129,84 +127,10 @@ void paintStatusSymbol(QPainter &p, const QRectF &box, const QString &symbol, co
 }
 
 const QStringList &menuOrder() {
-    static const QStringList order{"system", "app", "file", "edit", "view", "go", "window", "help"};
+    static const QStringList order{"system"};
     return order;
 }
 
-void populateFinderMenu(LiquidGlassMenu *menu, const QVariantList &entries, QWindow *host,
-                        const std::function<void(const QString &)> &dispatch, bool canRestoreTile) {
-    QStringList recentPaths;
-    QList<QPointer<QAction>> recentActions;
-    for (const auto &value : entries) {
-        const auto entry = value.toMap();
-        if (entry.value("separator").toBool()) {
-            menu->addSeparator();
-            continue;
-        }
-        const auto title = entry.value("text").toString();
-        const auto command = entry.value("command").toString();
-        const auto shortcut = entry.value("shortcut").toString();
-        const bool enabled = entry.value("enabled", true).toBool()
-            && (command != QStringLiteral("shell:window:restore") || canRestoreTile);
-        const auto children = entry.value("children").toList();
-        if (entry.contains("children")) {
-            auto *submenu = new LiquidGlassMenu(menu->font(), menu, LiquidGlassMenu::Presentation::MenuBar);
-            submenu->setTitle(title);
-            submenu->setHostWindow(host);
-            menu->addMenu(submenu)->setEnabled(enabled && !children.isEmpty());
-            populateFinderMenu(submenu, children, host, dispatch, canRestoreTile);
-            continue;
-        }
-        auto *action = menu->addAction(shortcut.isEmpty() ? title : title + QLatin1Char('\t') + shortcut);
-        action->setData(command);
-        action->setEnabled(enabled);
-        action->setCheckable(entry.value("checkable").toBool());
-        action->setChecked(entry.value("checked").toBool());
-        QObject::connect(action, &QAction::triggered, menu, [dispatch, command] { dispatch(command); });
-        const QString prefix = QStringLiteral("recentFolder:");
-        if (command.startsWith(prefix)) {
-            recentPaths.append(command.mid(prefix.size()));
-            recentActions.append(action);
-        }
-    }
-    if (recentPaths.isEmpty())
-        return;
-
-    menu->setToolTipsVisible(true);
-    auto *watcher = new QFutureWatcher<QString>(menu);
-    QObject::connect(watcher, &QFutureWatcher<QString>::finished, watcher, &QObject::deleteLater);
-    QObject::connect(menu, &QObject::destroyed, watcher, &QFutureWatcher<QString>::cancel);
-    if (auto *parentMenu = qobject_cast<QMenu *>(menu->parentWidget()))
-        QObject::connect(parentMenu, &QMenu::aboutToHide, watcher, &QFutureWatcher<QString>::cancel);
-    QObject::connect(watcher, &QFutureWatcher<QString>::resultReadyAt, menu,
-                     [watcher, recentActions, recentPaths](int index) {
-        const auto &action = recentActions[index];
-        if (!action)
-            return;
-        const QString target = watcher->resultAt(index);
-        if (target.isEmpty()) {
-            action->setToolTip(QStringLiteral("目前无法访问此文件夹"));
-        } else if (target != recentPaths[index]) {
-            const QString name = QUrl(target).fileName();
-            if (!name.isEmpty())
-                action->setText(name);
-        }
-    });
-    watcher->setFuture(QtConcurrent::run([recentPaths](QPromise<QString> &promise) {
-        for (const auto &path : recentPaths) {
-            if (promise.isCanceled())
-                break;
-            promise.addResult(FileLocations::normalizeFolder(path));
-        }
-    }));
-}
-
-const QHash<QString, QString> &applicationMenus() {
-    static const QHash<QString, QString> menus{
-        {"file", "文件"}, {"edit", "编辑"}, {"view", "显示"},
-        {"go", "前往"}, {"window", "窗口"}, {"help", "帮助"}};
-    return menus;
-}
 
 
 }
@@ -220,16 +144,6 @@ MenuBarWindow::MenuBarWindow(ApplicationCatalog *apps, WindowModel *windows, Sys
     setProperty("windowTransitionsExcluded", true);
     setGlassRadius(0);
     connect(windows, &WindowModel::changed, this, &MenuBarWindow::rebuild);
-    m_finderMenuRefresh.setInterval(100);
-    connect(&m_finderMenuRefresh, &QTimer::timeout, this, [this] {
-        if (!m_finderMenuWindow || !m_finderMenuWindow->isVisible()) {
-            m_menu->hide();
-            return;
-        }
-        const auto context = finderMenuContext(m_finderMenuWindow, m_openMenu);
-        if (!context.isEmpty() && context != m_finderMenuContext)
-            presentMenu(m_openMenu, m_menu->pos(), context);
-    });
     connect(apps, &ApplicationCatalog::changed, this, &MenuBarWindow::rebuild);
     connect(&m_reveal, &QVariantAnimation::valueChanged, this, [this] {
         const qreal duration = m_reveal.duration();
@@ -445,7 +359,7 @@ void MenuBarWindow::rebuild() {
         m_menu->hide();
     const bool ownApplication = active.process == QCoreApplication::applicationPid();
     m_application = ownApplication ? QGuiApplication::applicationDisplayName()
-                                 : active.id ? QFileInfo(active.executable).completeBaseName() : QStringLiteral("访达");
+                                 : active.id ? QFileInfo(active.executable).completeBaseName() : QGuiApplication::applicationDisplayName();
     for (const auto &app : m_apps->applications())
         if (!ownApplication && !active.executable.isEmpty() &&
             QDir::fromNativeSeparators(app.target)
@@ -454,10 +368,9 @@ void MenuBarWindow::rebuild() {
             m_application = app.name;
             break;
         }
-    const bool finder = active.id && ownApplication && active.executable == "builtin:finder";
-    if (finder)
-        m_application = QStringLiteral("访达");
-    const quintptr menuWindow = finder ? 0 : active.id;
+    if (active.executable == QStringLiteral("builtin:finder"))
+        m_application = m_apps->application(active.executable).name;
+    const quintptr menuWindow = active.id;
     const quint32 menuProcess = menuWindow ? active.process : 0;
     if (m_applicationMenuWindow != menuWindow || m_applicationMenuProcess != menuProcess) {
         m_applicationMenuWindow = menuWindow;
@@ -489,15 +402,26 @@ void MenuBarWindow::rebuild() {
         widestParts << widestDay;
     }
     const bool hour24 = prefs->value("shell/clock/24hour", true).toBool();
+    const bool analog = prefs->value("shell/clock/style").toInt() == 1;
     const bool seconds = prefs->value("shell/clock/seconds").toBool();
-    parts << now.toString(hour24 ? (seconds ? "HH:mm:ss" : "HH:mm")
-                                : (seconds ? "AP h:mm:ss" : "AP h:mm"));
-    if (!hour24) {
+    const bool amPm = !hour24 && prefs->value("shell/clock/amPm", true).toBool();
+    if (!analog) {
+        const QTime time = now.time();
+        const QTime displayTime(hour24 ? time.hour() : (time.hour() + 11) % 12 + 1,
+                                time.minute(), time.second());
+        const QString format = hour24 ? (seconds ? "HH:mm:ss" : "HH:mm")
+                                      : (seconds ? "H:mm:ss" : "H:mm");
+        if (amPm)
+            parts << now.toString("AP");
+        parts << displayTime.toString(format);
+    }
+    if (!analog && amPm) {
         const QString am = QTime(0, 0).toString("AP"), pm = QTime(12, 0).toString("AP");
         widestParts << (clockMetrics.horizontalAdvance(am) > clockMetrics.horizontalAdvance(pm)
                             ? am : pm);
     }
-    widestParts << (seconds ? QStringLiteral("00:00:00") : QStringLiteral("00:00"));
+    if (!analog)
+        widestParts << (seconds ? QStringLiteral("00:00:00") : QStringLiteral("00:00"));
     QChar widestDigit = '0';
     for (QChar digit = '1'; digit <= QChar('9'); digit = QChar(digit.unicode() + 1))
         if (clockMetrics.horizontalAdvance(digit) > clockMetrics.horizontalAdvance(widestDigit))
@@ -527,7 +451,8 @@ void MenuBarWindow::rebuild() {
     };
     const qreal clockSpace = right - left - 2 * iconItemWidth - 2 * gap;
     if (clockSpace >= clockMetrics.horizontalAdvance(QChar(0x2026)) + pad)
-        rightItem("clock", m_time, qMin(clockSpace, clockWidth + 2 * pad));
+        rightItem("clock", analog ? QStringLiteral("时钟") : m_time,
+                  qMin(clockSpace, clockWidth + 2 * pad + (analog ? iconItemWidth : 0)));
     rightItem("control", QStringLiteral("控制中心"), iconItemWidth + gap);
     auto add = [&](const QString &id, const QString &label, qreal itemWidth, bool enabled = true) {
         if (itemWidth <= 0 || left + itemWidth > right)
@@ -543,20 +468,13 @@ void MenuBarWindow::rebuild() {
     QFont appFont = clockFont;
     appFont.setWeight(QFont::DemiBold);
     const qreal appWidth = QFontMetricsF(appFont).horizontalAdvance(m_application) + 2 * menuPadding;
-    add("app", m_application, qMin(appLimit, appWidth), finder);
-    if (finder) {
-        for (const QString &id : menuOrder().mid(2)) {
-            const auto title = applicationMenus().value(id);
-            add(id, title, regularMetrics.horizontalAdvance(title) + 2 * menuPadding);
-        }
-    } else {
-        for (qsizetype i = 0; i < m_applicationMenu.size(); ++i) {
-            const auto &item = m_applicationMenu.at(i);
-            const auto id = QStringLiteral("application-menu:%1:%2").arg(m_applicationMenuRevision).arg(i);
-            add(id, item.title, regularMetrics.horizontalAdvance(item.title) + 2 * menuPadding, item.enabled);
-            if (m_items.contains(id))
-                m_applicationMenuHits.insert(id, item);
-        }
+    add("app", m_application, qMin(appLimit, appWidth), false);
+    for (qsizetype i = 0; i < m_applicationMenu.size(); ++i) {
+        const auto &item = m_applicationMenu.at(i);
+        const auto id = QStringLiteral("application-menu:%1:%2").arg(m_applicationMenuRevision).arg(i);
+        add(id, item.title, regularMetrics.horizontalAdvance(item.title) + 2 * menuPadding, item.enabled);
+        if (m_items.contains(id))
+            m_applicationMenuHits.insert(id, item);
     }
     const auto &state = m_system->snapshot();
     static const QHash<QString, QString> statusTitles{
@@ -901,17 +819,36 @@ void MenuBarWindow::paintOverlay(QPainter &p) {
             displayFont.setPixelSize(textSize());
             displayFont.setWeight(id == "clock" ? QFont::Medium : QFont::DemiBold);
             const QString title = id == "clock" ? m_time : m_application;
-            const QRectF textRect = r.adjusted(pad / 2, 0, -pad / 2, 0);
+            QRectF textRect = r.adjusted(pad / 2, 0, -pad / 2, 0);
+            if (id == "clock" && ShellPreferences::instance()->value("shell/clock/style").toInt() == 1) {
+                const qreal radius = qMin(textRect.width() / 2., textSize() * .54);
+                const QPointF center(textRect.right() - radius, textRect.center().y());
+                const QTime time = QTime::currentTime();
+                p.setBrush(Qt::NoBrush);
+                p.setPen(QPen(ink(), 1.25, Qt::SolidLine, Qt::RoundCap));
+                p.drawEllipse(center, radius, radius);
+                const auto hand = [&p, center, radius](qreal turns, qreal length) {
+                    const qreal angle = turns * 6.283185307179586;
+                    p.drawLine(center, center + radius * length * QPointF(qSin(angle), -qCos(angle)));
+                };
+                hand((time.hour() % 12 + time.minute() / 60.) / 12., .49);
+                hand(time.minute() / 60., .75);
+                if (ShellPreferences::instance()->value("shell/clock/seconds").toBool()) {
+                    p.setPen(QPen(ShellPreferences::instance()->accent(), 1.));
+                    hand(time.second() / 60., .85);
+                }
+                textRect.setRight(center.x() - radius - pad / 2);
+                if (textRect.isEmpty())
+                    continue;
+            }
             const QString visible = QFontMetrics(displayFont).elidedText(
                 title, Qt::ElideRight, qMax(0, qFloor(textRect.width())));
             p.setFont(displayFont);
             p.setPen(ink());
-            p.drawText(textRect, Qt::AlignCenter, visible);
+            AppText::drawText(p, textRect, Qt::AlignCenter, visible);
         } else if (const auto menuItem = m_applicationMenuHits.constFind(id);
                    menuItem != m_applicationMenuHits.cend()) {
             label(p, r, menuItem->title, textSize(), false, menuItem->enabled ? ink() : mutedInk(), Qt::AlignCenter);
-        } else if (applicationMenus().contains(id)) {
-            label(p, r, applicationMenus().value(id), textSize(), false, {}, Qt::AlignCenter);
         } else {
             const auto &state = m_system->snapshot();
             const QString percentage = id == "battery" &&
@@ -952,83 +889,7 @@ void MenuBarWindow::paintOverlay(QPainter &p) {
         }
     }
 }
-void MenuBarWindow::loadFinderMenuDetails(const QString &name, const QString &path, const QPointer<QQuickWindow> &owner,
-                                          const std::function<void(const QString &)> &dispatch) {
-    if (path.isEmpty())
-        return;
-    if (name == "edit") {
-        QHash<QString, QPointer<QAction>> actions;
-        for (auto *action : m_menu->actions()) {
-            const auto command = action->data().toString();
-            if (command == "undo" || command == "redo")
-                actions.insert(command, action);
-        }
-        auto *watcher = new QFutureWatcher<QVariantMap>(m_menu);
-        connect(m_menu, &QMenu::aboutToHide, watcher, &QFutureWatcherBase::cancel);
-        connect(watcher, &QFutureWatcherBase::finished, m_menu, [watcher, owner, actions] {
-            watcher->deleteLater();
-            if (!owner || watcher->isCanceled())
-                return;
-            const auto commands = watcher->result();
-            for (auto it = actions.cbegin(); it != actions.cend(); ++it) {
-                const auto title = commands.value(it.key()).toString();
-                if (auto *action = it.value().data(); action && !title.isEmpty()) {
-                    action->setText(title + QLatin1Char('\t') + action->text().section(QLatin1Char('\t'), 1));
-                    action->setEnabled(true);
-                }
-            }
-        });
-        watcher->setFuture(QtConcurrent::run(NativeShell::readBackgroundMenu, path));
-    } else if (name == "file") {
-        for (auto *action : m_menu->actions()) {
-            auto *submenu = action->menu();
-            if (!action->isEnabled() || !submenu || submenu->actions().isEmpty())
-                continue;
-            const QPointer<QAction> other = submenu->actions().front();
-            if (other->data().toString() != "openWith:")
-                continue;
-            const QPointer<QMenu> child(submenu);
-            auto *watcher = new QFutureWatcher<QVariantList>(m_menu);
-            connect(m_menu, &QMenu::aboutToHide, watcher, &QFutureWatcherBase::cancel);
-            connect(watcher, &QFutureWatcherBase::finished, m_menu, [this, watcher, child, other, owner, dispatch] {
-                watcher->deleteLater();
-                if (!owner || !child || !other || watcher->isCanceled() || !m_menu->actions().contains(child->menuAction()))
-                    return;
-                const auto handlers = watcher->result();
-                for (const auto &item : handlers) {
-                    const auto handler = item.toMap();
-                    auto *option = new QAction(handler.value("name").toString(), child);
-                    child->insertAction(other, option);
-                    const auto command = QStringLiteral("openWith:") + handler.value("id").toString();
-                    connect(option, &QAction::triggered, child, [dispatch, command] { dispatch(command); });
-                }
-                if (!handlers.isEmpty())
-                    child->insertSeparator(other);
-            });
-            watcher->setFuture(QtConcurrent::run(NativeShell::readOpenWithMenu, path));
-            break;
-        }
-    }
-}
-
-QVariantMap MenuBarWindow::finderMenuContext(QQuickWindow *owner, const QString &name) const {
-    QVariant description;
-    if (!owner || !QMetaObject::invokeMethod(owner, "finderTrackedMenu",
-                                             Q_RETURN_ARG(QVariant, description), Q_ARG(QVariant, name)))
-        return {};
-    auto context = description.metaType() == QMetaType::fromType<QJSValue>()
-        ? description.value<QJSValue>().toVariant().toMap() : description.toMap();
-    if (!context.isEmpty())
-        context.insert("canRestoreTile", m_windows->canRestoreTile(owner->winId()));
-    return context;
-}
-
 void MenuBarWindow::showMenu(const QString &name, const QPoint &point) {
-    presentMenu(name, point, {});
-}
-
-void MenuBarWindow::presentMenu(const QString &name, const QPoint &point,
-                                const QVariantMap &updatedFinderContext) {
     const auto active = m_windows->activeWindow();
     if (auto item = m_applicationMenuHits.constFind(name); item != m_applicationMenuHits.cend()) {
         if (item->enabled && active.id == m_applicationMenuWindow &&
@@ -1036,19 +897,15 @@ void MenuBarWindow::presentMenu(const QString &name, const QPoint &point,
             (void)QtConcurrent::run(ApplicationMenu::trigger, active.id, active.process, *item);
         return;
     }
-    if (name != "system" && (active.process != QCoreApplication::applicationPid() ||
-        active.executable != "builtin:finder" || !menuOrder().contains(name)))
+    if (name != QStringLiteral("system"))
         return;
-    if (m_menu && m_menu->isVisible() && m_openMenu == name && updatedFinderContext.isEmpty())
+    if (m_menu && m_menu->isVisible() && m_openMenu == name)
         return;
     ++m_menuTrackingRevision;
     if (!m_menu) {
         m_menu = new LiquidGlassMenu(font(), this, LiquidGlassMenu::Presentation::MenuBar);
         connect(m_menu, &QMenu::aboutToHide, this, [this] {
             ++m_menuTrackingRevision;
-            m_finderMenuRefresh.stop();
-            m_finderMenuWindow.clear();
-            m_finderMenuContext.clear();
             m_openMenu.clear();
             setHoveredHit(isVisible() ? hitAt(mapFromGlobal(QCursor::pos())) : -1);
             update();
@@ -1071,7 +928,6 @@ void MenuBarWindow::presentMenu(const QString &name, const QPoint &point,
         m_menuOwnerProcess = active.process;
         update();
         m_menu->setFont(font());
-        m_menu->setProperty("finderFileMenu", name == QStringLiteral("file"));
         m_menu->clear();
     };
     const auto presentMenu = [&] {
@@ -1088,58 +944,6 @@ void MenuBarWindow::presentMenu(const QString &name, const QPoint &point,
         connect(a, &QAction::triggered, m_menu, [this, command] { m_action(command); });
         return a;
     };
-    if (name != "system") {
-        QPointer<QQuickWindow> owner;
-        for (auto *candidate : QGuiApplication::allWindows())
-            if (candidate->isVisible() && candidate->winId() == WId(active.id)) { owner = qobject_cast<QQuickWindow*>(candidate); break; }
-        const auto context = updatedFinderContext.isEmpty()
-            ? finderMenuContext(owner, name) : updatedFinderContext;
-        if (!context.isEmpty()) {
-            const auto entries = context.value("entries").toList();
-            if (owner && owner->isVisible() && !entries.isEmpty()) {
-                const auto *previous = updatedFinderContext.isEmpty() ? nullptr : m_menu->activeAction();
-                const QString activeCommand = previous ? previous->data().toString() : QString{};
-                resetMenu();
-                m_finderMenuWindow = owner;
-                m_finderMenuContext = context;
-                m_menu->setHostWindow(owner);
-                const auto dispatch = [this, owner, id = active.id](const QString &command) {
-                    if (!owner || !owner->isVisible() || command.isEmpty())
-                        return;
-                    const bool external = command.startsWith("shell:");
-                    m_windows->activate(id);
-                    QTimer::singleShot(0, this, [this, owner, command, external, id] {
-                        if (!owner || !owner->isVisible())
-                            return;
-                        const QString operation = command.mid(6);
-                        if (external && operation.startsWith("window:"))
-                            m_windows->tile(id, operation.mid(7));
-                        else if (external)
-                            m_action(operation);
-                        else
-                            QMetaObject::invokeMethod(owner, "performFinderCommand", Q_ARG(QVariant, command));
-                    });
-                };
-                populateFinderMenu(m_menu, entries, owner, dispatch, context.value("canRestoreTile").toBool());
-                presentMenu();
-                if (!activeCommand.isEmpty()) {
-                    for (auto *action : m_menu->actions()) {
-                        if (action->isEnabled() && action->data().toString() == activeCommand) {
-                            m_menu->setActiveAction(action);
-                            break;
-                        }
-                    }
-                }
-                loadFinderMenuDetails(name, context.value("nativeDetailsPath").toString(), owner, dispatch);
-                if (!m_finderMenuRefresh.isActive())
-                    m_finderMenuRefresh.start();
-            }
-        }
-        return;
-    }
-    m_finderMenuRefresh.stop();
-    m_finderMenuWindow.clear();
-    m_finderMenuContext.clear();
     resetMenu();
     m_menu->setHostWindow(nullptr);
     add(QStringLiteral("关于本机"), "aboutComputer");

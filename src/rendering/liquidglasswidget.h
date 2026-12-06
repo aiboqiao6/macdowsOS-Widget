@@ -65,6 +65,7 @@ protected:
     void captureOpeningBackdrop();
     void refreshDisplayBackdrop(bool enableCapture = false);
     bool windowDragging() const { return m_dragging; }
+    bool windowDragPending() const { return m_dragPending; }
     bool captureExclusionAvailable() const { return m_captureExcluded; }
     // 供截图检测与回归测试切换采样状态。
     void setSystemCaptureMode(bool active);
@@ -97,21 +98,26 @@ private:
     void clearBackdropCache();
     QImage wallpaperBackdrop(const QRect& area, qreal scale);
     void updateRefreshRate();
+    void updateBackdropPolling();
+    void refreshStaticWallpaper();
+    void queueStaticBackdropRefresh();
+    static void syncCaptureMonitor();
     bool hasOverlappingDesktopWidget() const;
     void refreshBackdropTopology();
     void updateCaptureExclusion(bool resetBackdrop = true);
-    void updateSystemCaptureMode();
+    void updateSystemCaptureMode(bool active, quint64 wallpaperEpoch);
     void refreshDesktopBackdrop(bool displayTick);
     bool captureCompositedBackdrop(QScreen* screen, bool displayTick);
     void updateCompositeCrop(bool captureCompleted = false);
     QRect backdropCaptureArea() const;
     void setCompositedBackdrop(const QImage& image, const QRect& area);
-    static void queueCompositeRefresh();
+    static void queueCompositeRefresh(const QRect& damage = {});
     bool fullyOccluded() const;
     static void compositeGlassWindows(QImage& image, const QRect& area,
                                       const LiquidGlassWidget* excluded, WId target = 0);
     void updateWindowLayer();
     void finishWindowDrag();
+    void updateWindowDragPosition(const QPoint& globalPosition);
 
     // 默认玻璃覆盖整个窗口，可通过 setGlassMargins 显式设置内边距。
     int m_glassMarginsX = 0;
@@ -151,8 +157,12 @@ private:
     QPoint m_dragOffset;
     QPoint m_pressPosition;
     bool m_dragPending = false;
+    bool m_dragMouseGrab = false;
     QChronoTimer* m_backdropTimer = nullptr;
-    QTimer* m_captureMonitorTimer = nullptr;
+    DesktopCapture::Cadence m_captureCadence;
+    QRect m_staticBackdropArea;
+    qreal m_staticBackdropScale = 0;
+    bool m_staticBackdropRefreshQueued = false;
     QImage m_wallpaperCanvas;
     QString m_wallpaperSignature;
     QString m_wallpaperScreenName;

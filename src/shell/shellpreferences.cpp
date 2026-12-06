@@ -5,9 +5,9 @@
 #include "app/appsettings.h"
 #include <QApplication>
 #include <QColor>
+#include <QDir>
 #include <QFileInfo>
 #include <QStyleHints>
-#include <QUrl>
 
 namespace {
 QVariant normalizedShellValue(const ShellSetting& row, const QVariant& requested) {
@@ -16,18 +16,13 @@ QVariant normalizedShellValue(const ShellSetting& row, const QVariant& requested
         const qint64 number = requested.toLongLong(&valid);
         return valid ? QVariant(int(qBound(qint64(row.minimum), number, qint64(row.maximum)))) : row.initial;
     }
-    if (row.kind == ShellSetting::FolderChoice) {
-        const QUrl folder(requested.toString());
-        if (folder.isValid() && folder.isLocalFile() && !folder.toLocalFile().isEmpty())
-            return folder.toString(QUrl::FullyEncoded);
-    }
-    if (row.kind == ShellSetting::Choice || row.kind == ShellSetting::FolderChoice) {
+    if (row.kind == ShellSetting::Choice) {
         if (row.key == NotificationStore::relayBannerSetting) {
-            // Older preferences stored this choice as a boolean toggle.
+            // Old preferences also included a mode tied to Explorer takeover.
             const auto text = requested.toString();
             if (text == QStringLiteral("true"))
                 return NotificationStore::RelayAlways;
-            if (text == QStringLiteral("false"))
+            if (text == QStringLiteral("false") || text == QStringLiteral("2"))
                 return NotificationStore::RelayOff;
         }
         bool valid = false;
@@ -64,14 +59,14 @@ const QList<ShellSetting> &ShellPreferences::schema() {
         add("shell/dock/position", "置于屏幕上的位置", "Desktop", "程序坞", S::Choice, 0,
             {"底部", "左侧", "右侧"});
         add("shell/display", "显示器", "Desktop", "程序坞", S::Text, QString(), {}, 0, 0,
-            "留空可将指针推向另一屏的程序坞边缘来切换。填写系统显示器名称可固定显示位置。");
+            "选取显示器可固定显示位置。选择“自动”后，可将指针推向另一屏的程序坞边缘来切换。");
         add("shell/dock/reserve", "为程序坞保留工作区", "Desktop", "程序坞", S::Toggle, true,
             {}, 0, 0, "程序坞常驻时让最大化和贴靠的窗口避开程序坞。自动隐藏时释放这块区域。");
         add("shell/dock/autoHide", "自动隐藏和显示程序坞", "Desktop", "程序坞", S::Toggle, false);
         add("shell/dock/bounce", "弹跳打开应用程序", "Desktop", "程序坞", S::Toggle, true);
         add("shell/dock/indicators", "为打开的应用程序显示指示灯", "Desktop", "程序坞", S::Toggle,
             true);
-        add("shell/dock/recents", "显示最近使用的应用程序", "Desktop", "程序坞", S::Toggle, true);
+        add("shell/dock/recents", "在程序坞中显示最近使用的 App", "Desktop", "程序坞", S::Toggle, true);
         add("shell/dock/click", "点按活动应用", "Desktop", "程序坞", S::Choice, 0,
             {"显示窗口", "最小化窗口"});
         add("shell/dock/minimizeAnimation", "最小化窗口动画", "Windows", "窗口", S::Choice, DesktopWindowMotion::Genie,
@@ -79,15 +74,28 @@ const QList<ShellSetting> &ShellPreferences::schema() {
             "选择窗口最小化时播放的效果。");
         add("shell/dock/nativeMinimize", "接管 Windows 最小化动画", "Windows", "窗口", S::Toggle, true,
             {}, 0, 100, "程序坞运行时，为 Windows 原生窗口播放所选的最小化效果。");
-        add("finder/newWindowTarget", "新建访达窗口显示", "Windows", "访达", S::FolderChoice, 0,
-            {"最近使用", "个人文件夹", "桌面", "文稿", "电脑"});
-        add("finder/preferFolderTabs", "优先在标签页中打开文件夹", "Windows", "访达", S::Toggle, true);
+        add("shell/windows/menuAnimation", "菜单动画", "Windows", "窗口", S::Choice, 0,
+            {"淡入淡出", "从点击位置缩放", "关闭"}, 0, 100, "缩放时从点击位置展开，关闭时缩回。");
         add("shell/windows/titleDoubleClick", "窗口标题栏连按操作", "Windows", "窗口", S::Choice, 0,
             {"缩放", "最小化", "不执行操作"});
         add("shell/dock/minimizeIntoApp", "最小化至应用图标", "Desktop", "程序坞", S::Toggle, true);
-        add("shell/desktop/icons", "显示桌面图标", "Desktop", "桌面与台前调度", S::Toggle, true);
-        add("shell/desktop/clickWallpaper", "点按壁纸显示桌面", "Desktop", "桌面与台前调度",
-            S::Choice, 2, {"关闭", "始终", "仅台前调度"});
+        add("shell/desktop/takeover", "接管桌面项目", "DesktopTakeover", "桌面", S::Toggle, true,
+            {}, 0, 100, "显示桌面文件、文件夹和系统图标，保留当前系统壁纸。");
+        add("shell/desktop/icons", "显示桌面项目", "DesktopTakeover", "桌面", S::Toggle, true);
+        add("shell/desktop/clickWallpaper", "点按壁纸显示桌面", "DesktopTakeover", "桌面",
+            S::Choice, 1, {"关闭", "始终", "仅台前调度"});
+        add("shell/desktop/sort", "排序方式", "DesktopTakeover", "图标排列", S::Choice, 4,
+            {"名称", "种类", "修改日期", "大小", "无", "对齐网格", "创建日期"});
+        add("shell/desktop/stacks", "使用叠放", "DesktopTakeover", "图标排列", S::Toggle, false);
+        add("shell/desktop/stackGroup", "叠放分组方式", "DesktopTakeover", "图标排列", S::Choice, 0,
+            {"种类", "修改日期", "创建日期", "标签"});
+        add("shell/desktop/columnWidth", "列宽", "DesktopTakeover", "图标排列", S::Slider, 104, {}, 64, 200);
+        add("shell/desktop/rowHeight", "行高", "DesktopTakeover", "图标排列", S::Slider, 100, {}, 68, 190);
+        add("shell/desktop/iconSize", "图标大小", "DesktopTakeover", "图标排列", S::Slider, 54, {}, 24, 120);
+        add("shell/desktop/labelSize", "文字大小", "DesktopTakeover", "图标排列", S::Slider, 13, {}, 10, 18);
+        add("shell/desktop/labelPosition", "标签位置", "DesktopTakeover", "图标排列", S::Choice, 0, {"底部", "右侧"});
+        add("shell/desktop/itemInfo", "显示项目简介", "DesktopTakeover", "图标排列", S::Toggle, false);
+        add("shell/desktop/iconPreviews", "显示图标预览", "DesktopTakeover", "图标排列", S::Toggle, true);
         add("shell/stage/enabled", "台前调度", "Desktop", "桌面与台前调度", S::Toggle, false);
         add("shell/stage/desktopItems", "在台前调度中显示桌面项目", "Desktop", "桌面与台前调度",
             S::Toggle, true);
@@ -106,14 +114,16 @@ const QList<ShellSetting> &ShellPreferences::schema() {
             {"永不", "始终", "仅在全屏时", "仅在桌面上"});
         add("shell/bar/background", "显示菜单栏背景", "MenuBar", "菜单栏", S::Toggle, false);
         add("shell/bar/reserve", "为菜单栏保留工作区", "MenuBar", "菜单栏", S::Toggle, true);
-        add("shell/recentCount", "最近使用的项目数量", "MenuBar", "菜单栏", S::Choice, 2,
+        add("shell/recentCount", "最近使用的应用程序", "MenuBar", "菜单栏", S::Choice, 2,
             {"0", "5", "10", "15", "20"});
         add("shell/controls/suggestions", "在控制资料库显示建议", "MenuBar", "菜单栏", S::Toggle,
             true);
         add("shell/clock/date", "显示日期", "MenuBar", "时钟", S::Toggle, true);
         add("shell/clock/weekday", "显示星期", "MenuBar", "时钟", S::Toggle, true);
-        add("shell/clock/seconds", "显示秒数", "MenuBar", "时钟", S::Toggle, false);
-        add("shell/clock/24hour", "使用24小时制", "MenuBar", "时钟", S::Toggle, true);
+        add("shell/clock/seconds", "在时间中显示秒钟", "MenuBar", "时钟", S::Toggle, false);
+        add("shell/clock/style", "样式", "MenuBar", "时钟", S::Choice, 0, {"数码", "指针"});
+        add("shell/clock/24hour", "使用 24 小时制", "MenuBar", "时钟", S::Toggle, true);
+        add("shell/clock/amPm", "显示上午/下午", "MenuBar", "时钟", S::Toggle, true);
         for (auto item : QList<QPair<QString, QString>>{{"search", "聚焦"},
                                                         {"wifi", "Wi-Fi"},
                                                         {"bluetooth", "蓝牙"},
@@ -136,9 +146,9 @@ const QList<ShellSetting> &ShellPreferences::schema() {
         add("shell/battery/percent", "显示电池百分比", "MenuBar", "电池", S::Toggle, true);
         add("shell/battery/showEnergyMode", "电池详情中的能耗模式", "MenuBar", "电池", S::Choice, 0,
             {"启用时显示", "始终显示"});
-        add("shell/windows/tileEdges", "拖移窗口至左右边缘平铺", "Windows", "窗口平铺", S::Toggle,
+        add("shell/windows/tileEdges", "拖移窗口至屏幕左或右边缘实现平铺", "Windows", "窗口平铺", S::Toggle,
             false, {}, 0, 100, "启用本项目边缘手势。Windows 自带 Snap 仍可在系统多任务设置调整。");
-        add("shell/windows/tileTop", "拖移窗口至菜单栏充满屏幕", "Windows", "窗口平铺", S::Toggle,
+        add("shell/windows/tileTop", "拖移窗口至菜单栏以充满屏幕", "Windows", "窗口平铺", S::Toggle,
             false);
         add("shell/windows/tileModifier", "按住 Alt 拖移时平铺", "Windows", "窗口平铺", S::Toggle,
             true);
@@ -147,7 +157,7 @@ const QList<ShellSetting> &ShellPreferences::schema() {
             true);
         add("shell/overview/group", "使窗口按应用程序成组", "Windows", "调度中心", S::Toggle,
             false);
-        add("shell/overview/topEdge", "拖到顶部进入调度中心", "Windows", "调度中心", S::Toggle,
+        add("shell/overview/topEdge", "拖移窗口至屏幕顶部进入调度中心", "Windows", "调度中心", S::Toggle,
             false);
         add("shell/overview/allDisplays", "显示所有显示器的窗口", "Windows", "调度中心", S::Toggle,
             true);
@@ -197,8 +207,8 @@ const QList<ShellSetting> &ShellPreferences::schema() {
         add("shell/notifications/banner", "显示本项目通知横幅", "Notifications", "通知", S::Toggle,
             true);
         add(NotificationStore::relayBannerSetting, "由 macdowsOS 显示 Windows 通知", "Notifications", "通知", S::Choice,
-            NotificationStore::defaultBannerRelayMode, {"关闭", "始终", "随 Finder 启用"}, 0, 0,
-            "默认独立于 Finder 接管普通 Windows 通知横幅。授权后将 Windows 勿扰切换到「仅闹钟」，停止时恢复原配置。");
+            NotificationStore::defaultBannerRelayMode, {"关闭", "始终"}, 0, 0,
+            "接管普通 Windows 通知横幅。授权后将 Windows 勿扰切换到「仅闹钟」，停止时恢复原配置。");
         add("shell/notifications/sound", "播放本项目通知声音", "Notifications", "通知", S::Toggle,
             false);
         add(NotificationStore::previewSetting, "显示预览", "Notifications", "通知", S::Choice,
@@ -290,7 +300,8 @@ void ShellPreferences::reload() {
         for (const QString &key :
              {QString("appearance/darkMode"), QString("appearance/liveBackdrop"),
               QString("material/transparency"), QString("material/style"),
-              QString("material/liquidGlass"), QString("performance/renderScale")})
+              QString("material/liquidGlass"), QString("material/frostedGlass"),
+              QString("performance/renderScale")})
             next.insert(key, s.value(key));
     }
     const auto old = m_values;

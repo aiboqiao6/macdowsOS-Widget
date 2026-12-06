@@ -42,6 +42,8 @@ QPushButton#downloadUpdate { background: @accent; color: @onAccent; border-color
 QPushButton#downloadUpdate:hover { background: @accentHover; }
 QCheckBox { background: transparent; spacing: 0; }
 QCheckBox::indicator { width: $toggleWidth; height: $toggleHeight; }
+QCheckBox[inlineSettingCheck=true] { spacing: $controlGap; }
+QCheckBox[inlineSettingCheck=true]::indicator { width: $selectorDiameter; height: $selectorDiameter; }
 QLineEdit:focus { border-color: @accent; }
 QSlider:focus { outline: 0; }
 QScrollBar:vertical { background: transparent; width: $scrollWidth; margin: $scrollWidth 0; }

@@ -248,7 +248,7 @@ enum class Surface { Standard = 0, DesktopCard = 1, Gallery = 2, ContextMenu = 3
 inline constexpr float kDefaultTransparency = 1.0f;
 inline constexpr auto kTransparencySetting = "material/transparency";
 
-// 样式预设。前五项是材质页可调的参数，其余由样式本身决定、不对外暴露：
+// 样式预设。材质页可覆盖样式参数，其余绘制默认值随亮暗主题变化：
 // frost 是叠在磨砂之上的中性色洗强度，saturation 是背景饱和度倍率，
 // hairline 是轮廓内 1 设备像素描边的不透明度，milk 是液态玻璃在亮色模式下抬成白色的强度。
 struct StyleOptics {

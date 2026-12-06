@@ -3,6 +3,7 @@
 #include "windowmodel.h"
 #include <QElapsedTimer>
 #include <QPointer>
+#include <QPainterPath>
 #include <QTransform>
 #include <QVariantAnimation>
 #include <array>
@@ -16,7 +17,9 @@ class WindowOverview final : public ShellSurface {
     void setStageScreen(QScreen *screen);
     void toggleStageDesktop();
     void setStageDock(QWidget *dock) { m_stageDock = dock; }
+    void updateStageDropPreview(quintptr id, QPoint pointer);
     bool acceptStageDrop(quintptr id, QPoint pointer, int horizontalMovement, const QRect &originalBounds = {});
+    DesktopWindowMotion::StagePreviewSlices stageStripTarget(quintptr id, quintptr selected);
 
   protected:
     void paintOverlay(QPainter &) override;
@@ -41,7 +44,9 @@ class WindowOverview final : public ShellSurface {
     struct StagePreview {
         quintptr id = 0;
         quint32 process = 0;
-        QSize sourceSize;
+        QSize sourceSize, layoutSize;
+        QImage icon;
+        bool sourceSizeDirty = true;
         std::array<PreviewSlice, stagePreviewSliceCount> slices;
         void release();
     };
@@ -62,6 +67,7 @@ class WindowOverview final : public ShellSurface {
         QVector<QImage> appIcons;
         qreal scale = 1., scaleFrom = 1., scaleTo = 1.;
         qreal scaleVelocity = 0., scaleFromVelocity = 0.;
+        qreal rowOffset = 0., rowFrom = 0.;
     };
     void releaseThumbnails();
     void updateThumbnails();
@@ -80,7 +86,8 @@ class WindowOverview final : public ShellSurface {
     static StagePreviewLayout stagePreviewLayout(const QRectF &frame, const QSize &sourceSize,
                                                  qreal preferredHeight, qreal displayHeight, int depth,
                                                  qreal perspectiveDistance);
-    StagePreviewLayout stagePreviewLayout(const Entry &entry, const StagePreview &preview, int depth) const;
+    StagePreviewLayout stagePreviewLayout(const Entry &entry, const StagePreview &preview, int depth,
+                                          bool settled = false) const;
     QRectF stagePileFrame(const Entry &entry, int depth) const;
     WindowModel *m_model;
     std::function<void(const QString &)> m_action;
@@ -92,19 +99,30 @@ class WindowOverview final : public ShellSurface {
     class StageBadgeLayer;
     std::unique_ptr<StageBadgeLayer> m_stageBadges;
     std::unique_ptr<QWidget> m_stageDrag;
+    std::unique_ptr<StageBadgeLayer> m_stageDragBadges;
+    QVariantAnimation m_stageDragReturn, m_stageDropAnimation;
+    quintptr m_stageDropWindow = 0;
+    qreal m_stageDropProgress = 0.;
+    QRectF m_stageDropFrame;
+    QImage m_stageDragIcon;
     QPoint m_stageDragGrip;
+    quintptr m_draggedStageWindow = 0;
+    quintptr m_stageDropRow = 0;
+    quintptr m_stageDragLanding = 0;
+    QRect m_stageDragReturnFrom;
     QElapsedTimer m_stageCycleClock;
     QVector<quintptr> m_stageCycle;
     quintptr m_lastStageCycleWindow = 0;
     QTimer m_stageEdge, m_stageExitHandoff;
     QSet<WId> m_stageExitSources;
     QElapsedTimer m_stageEdgeEnter, m_stageSelection;
-    QVariantAnimation m_stageVisibility, m_stageFeedback, m_stageProjectionAnimation;
+    QVariantAnimation m_stageVisibility, m_stageFeedback, m_stageProjectionAnimation, m_stageRows;
     QRect m_stageBounds;
     bool m_stageRequested = false;
     bool m_stageRevealedAtEdge = false;
     bool m_stageRight = false;
     bool m_stageFlattened = false;
+    bool m_stagePresentationPending = false;
     qreal m_stageProgress = 0., m_stageVelocity = 0.;
     DesktopWindowMotion::StageSpringSample m_stageVisibilityStart{};
     DesktopWindowMotion::StageSpringSample m_stageProjection{}, m_stageProjectionStart{};
@@ -120,8 +138,15 @@ class WindowOverview final : public ShellSurface {
     QString stageDisplay() const;
     bool stageOccluded(QScreen *screen, const QRect &strip) const;
     void setStageFlattened(bool flattened);
+    QPainterPath stageDropOutline() const;
     void updateStageBadges();
-    void updateStagePresentation();
+    void updateStageDragBadge();
+    void finishStageDrag();
+    QRect stageDragLandingBounds() const;
+    void animateStageDragTo(quintptr landing);
+    bool stagePreviewInMotion(quintptr id) const;
+    void updateStagePresentation(bool deferNativeUpdate = false);
+    void commitStagePresentation();
     void retargetStageFeedback();
     void activateEntry(quintptr id);
     bool activateStageWindow(quintptr selected, const Entry &entry, const QRect &restoreBounds = {});

@@ -1,6 +1,8 @@
 #pragma once
 
 #include "rendering/desktopcapture.h"
+#include "windowtransitions.h"
+#include <QAbstractNativeEventFilter>
 #include <QMenu>
 #include <QPointF>
 #include <QPointer>
@@ -12,11 +14,12 @@ class LiquidGlassMenuSurface;
 class QWindow;
 
 // QMenu 管理输入、无障碍、布局和关闭；透明子窗口复用桌面玻璃渲染。
-class LiquidGlassMenu final : public QMenu
+class LiquidGlassMenu final : public QMenu, private QAbstractNativeEventFilter
 {
 public:
     enum class Icon { Add, Search, Remove, Edit };
     enum class Presentation { Default, Dock, MenuBar };
+    enum class ContextTarget { Default, Desktop };
     explicit LiquidGlassMenu(const QFont& font, QWidget* parent = nullptr,
                              Presentation presentation = Presentation::Default);
     ~LiquidGlassMenu() override;
@@ -25,16 +28,20 @@ public:
     static void installApplicationMenus();
     // One lazy surface per role and owning window. Busy modal menus are never repurposed.
     static LiquidGlassMenu* reusable(QWidget* owner, const QString& role);
+    static void dismissHostedBy(QWidget* owner);
     QAction* addGlassAction(const QString& text, Icon icon);
     QAction* addRasterAction(const QString& accessibleName, const QImage& image, const QSizeF& logicalSize);
-    QAction* exec(const QPoint& position);
+    QAction* exec(const QPoint& position, const QRect& contextAnchor = {});
     void popup(const QPoint& position, const QRect& toggleAnchor = {});
+    void popupContext(QContextMenuEvent* request, ContextTarget target = ContextTarget::Default);
+    void popupContext(const QPoint& position, ContextTarget target = ContextTarget::Default);
     void popupForControl(const QRect& control);
     void dismissFromAnchor();
     void setVisible(bool visible) override;
     enum class AnchorAlignment { Leading, Center };
     void popupAdjacent(const QRect& anchor, Qt::Edge facingEdge, int gap,
-                       AnchorAlignment alignment = AnchorAlignment::Leading);
+                       AnchorAlignment alignment = AnchorAlignment::Leading,
+                       const QRect& contextAnchor = {});
     void clear();
 protected:
     void showEvent(QShowEvent* event) override;
@@ -56,9 +63,12 @@ private:
         int menuPadding = 0;
         int separatorHeight = 0;
     };
+    bool nativeEventFilter(const QByteArray& type, void* message, qintptr* result) override;
     void paintContents(QPainter& painter);
     void refreshBackdrop();
+    void updateBackdropCadence();
     void invalidateBackdrop();
+    void refreshMovedBackdrop();
     void showInitialBackdrop();
     void releaseBackdrop();
     QPoint preparePopup(const QPoint& position, const QRect& anchor = {},
@@ -75,23 +85,31 @@ private:
     QMetaObject::Connection m_hostDestroyed;
     LiquidGlassMenuSurface* m_surface = nullptr;
     // 回收动画：菜单走 hide 或直接被析构两条路径都要触发，只播一次。
+    void dismissPopupChain(bool animateScale);
+    bool isDesktopDismissPoint(const QPoint& global) const;
+    bool m_desktopContext = false;
+    void suppressDockCloseFade(const QPoint& global);
     void spawnClosingGhost();
     bool m_ghostSpawned = false;
     bool m_popupPrepared = false;
-    QPoint m_popupOrigin;
+    QPoint m_popupOrigin, m_popupClick;
+    int m_menuMotion = 0;
     QRect m_toggleAnchor;
+    QRect m_contextAnchor;
     bool m_executing = false;
-    QPointer<QWidget> m_closingGhost;
+    QPointer<LiquidGlassMenuSurface> m_closingGhost;
     int menuFadeDuration(const char* metric) const;
     int closingFrameDuration() const;
     QVariantAnimation m_openFade;
-    QMetaObject::Connection m_openFrame;
+    WindowTransitions::FrameGate m_openFrame;
+    bool m_holdingClose = false;
     MenuStyle m_style;
     Presentation m_presentation;
     Qt::Edge m_facingEdge = Qt::BottomEdge;
     bool m_anchored = false;
     qreal m_pointerOffset = 0;
     QChronoTimer m_captureTimer;
+    DesktopCapture::Cadence m_captureCadence;
     DesktopCapture::Cache m_cache;
     QImage m_openingBackdrop, m_lastBackdrop;
     QRect m_openingBackdropArea;
@@ -99,6 +117,7 @@ private:
     WId m_registeredWindow = 0;
     quint64 m_generation = 0;
     bool m_capturePending = false;
+    bool m_geometryRefreshPending = false;
     bool m_frameNotificationsActive = false;
     bool m_frameAvailable = false;
 };

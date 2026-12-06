@@ -6,6 +6,7 @@ class QWidget;
 
 // 全局字体注册与抗锯齿策略，不依赖具体卡片或窗口。
 namespace AppFonts {
+void configurePlatformFontEngine();
 QString family();
 int smoothing();
 bool setSmoothing(int level);

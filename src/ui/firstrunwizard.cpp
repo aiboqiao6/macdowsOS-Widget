@@ -227,6 +227,7 @@ void FirstRunWizard::showEvent(QShowEvent* event)
         if (!isVisible() || m_currentPage != 0)
             return;
         auto* animation = new QPropertyAnimation(m_pages[0], "pos", this);
+        m_intro = animation;
         animation->setDuration(420);
         animation->setEasingCurve(QEasingCurve::OutCubic);
         animation->setStartValue(QPoint(0, 24));
@@ -237,21 +238,25 @@ void FirstRunWizard::showEvent(QShowEvent* event)
 
 void FirstRunWizard::showPage(int index)
 {
-    if (index < 0 || index >= 3) return;
-    if (m_transition) {
-        m_pendingPage = index;
+    if (index < 0 || index >= 3 || index == m_currentPage)
         return;
+    if (m_intro)
+        m_intro->stop();
+    if (m_transition) {
+        m_transition->stop();
+        m_transition->deleteLater();
     }
-    if (index == m_currentPage) return;
+
     m_scaleSelector->setPreviewEnabled(false);
-    QWidget* previous = m_pages[m_currentPage];
     QWidget* next = m_pages[index];
     const int direction = index > m_currentPage ? 1 : -1;
     const int distance = qMax(1, m_pageHost->width());
-    next->setGeometry(QRect(direction * distance, 0, distance,
-                            m_pageHost->height()));
-    next->show();
+    if (next->isHidden()) {
+        next->setGeometry(QRect(direction * distance, 0, distance, m_pageHost->height()));
+        next->show();
+    }
     next->raise();
+    m_currentPage = index;
 
     auto* transition = new QParallelAnimationGroup(this);
     const auto slide = [transition](QWidget* page, const QPoint& end) {
@@ -262,22 +267,20 @@ void FirstRunWizard::showPage(int index)
         animation->setEndValue(end);
         transition->addAnimation(animation);
     };
-    slide(previous, QPoint(-direction * distance, 0));
-    slide(next, QPoint(0, 0));
+    for (int i = 0; i < 3; ++i) {
+        if (!m_pages[i]->isHidden())
+            slide(m_pages[i], QPoint(i == index ? 0 : (i < index ? -distance : distance), 0));
+    }
     m_transition = transition;
-    connect(transition, &QParallelAnimationGroup::finished, this,
-            [this, transition, previous, next, index]() {
-        previous->hide();
-        previous->move(0, 0);
-        next->move(0, 0);
-        m_currentPage = index;
+    connect(transition, &QParallelAnimationGroup::finished, this, [this, transition, next, index] {
         m_transition = nullptr;
-        transition->deleteLater();
-        for (QWidget* page : m_pages)
+        for (QWidget* page : m_pages) {
+            if (page != next)
+                page->hide();
             page->setGeometry(m_pageHost->rect());
+        }
         m_scaleSelector->setPreviewEnabled(index == 1);
-        const int pending = std::exchange(m_pendingPage, -1);
-        if (pending >= 0 && pending != m_currentPage) showPage(pending);
+        transition->deleteLater();
     });
     transition->start();
 }

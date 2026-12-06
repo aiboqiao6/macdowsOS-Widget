@@ -1,11 +1,14 @@
 #include "widgets/desktopwidget.h"
 #include "widgets/widgetgeometry.h"
 #include "widgets/cardmetrics.h"
+#include "widgets/systemresourcecard.h"
 #include "app/appsettings.h"
 #include "app/fontsettings.h"
 #include "media/systemmediasession.h"
 #include "ui/widgetlibrarydialog.h"
 #include "ui/liquidglassmenu.h"
+#include "shell/shellmotion.h"
+#include "shell/shellpreferences.h"
 #include <QApplication>
 #include <QNetworkAccessManager>
 #include <QNetworkReply>
@@ -59,13 +62,17 @@ DesktopWidget::DesktopWidget(QWidget* parent, CardKind kind, bool ownsTray,
                         ? QUuid::createUuid().toString(QUuid::WithoutBraces)
                         : instanceId)
 {
+    connect(&m_visibilityFade, &QVariantAnimation::valueChanged, this, [this](const QVariant& value) {
+        setWindowOpacity(value.toReal());
+    });
+    connect(&m_visibilityFade, &QVariantAnimation::finished, this, [this] {
+        if (m_fadingOut)
+            hide();
+    });
     Q_UNUSED(ownsTray); // Kept for source compatibility; services are application-owned.
     // A desktop card already participates in the shell's backdrop composition.
     // A temporary top-level copy would show it a second time during removal.
     setProperty("windowTransitionsExcluded", true);
-    auto widgetFormat = format();
-    widgetFormat.setSwapInterval(0);
-    setFormat(widgetFormat);
     m_dictionaryCompactVariant = kind == CardKind::Dictionary && m_cardVariant == 2 ? 2 : 0;
     m_hostDeviceName = QSysInfo::machineHostName().trimmed();
     if (m_hostDeviceName.isEmpty())
@@ -117,13 +124,23 @@ DesktopWidget::DesktopWidget(QWidget* parent, CardKind kind, bool ownsTray,
     if (!m_sidebarOnly)
         setMouseThroughEnabled(savedMouseThrough);
     setLowPowerRefreshEnabled(savedLowPowerRefresh);
-    setLiveBackdropEnabled(true, false);
+    auto* preferences = ShellPreferences::instance();
+    const auto applyLiveBackdrop = [this, preferences] {
+        setLiveBackdropEnabled(preferences->value("appearance/liveBackdrop", true).toBool(), false);
+    };
+    setLiveBackdropEnabled(settings.value("appearance/liveBackdrop", true).toBool(), false);
+    connect(preferences, &ShellPreferences::changed, this, [applyLiveBackdrop](const QString& key) {
+        if (key == "appearance/liveBackdrop")
+            applyLiveBackdrop();
+    });
     setGlobalFontSmoothing(settings.value(QStringLiteral("appearance/fontSmoothing"), 4).toInt());
     setToolTip(m_cardKind == CardKind::Battery ? QStringLiteral("电量 · 拖动移动组件")
                : (m_cardKind == CardKind::Weather ? QStringLiteral("天气 · 拖动移动组件")
                   : (m_cardKind == CardKind::Clock ? QStringLiteral("时钟 · 拖动移动组件")
                      : (m_cardKind == CardKind::Music ? QStringLiteral("音乐 · 拖动移动组件")
                         : m_cardKind == CardKind::Countdown ? QStringLiteral("倒数日 · 双击编辑 · 拖动移动组件")
+                        : isSystemMonitor(m_cardKind) ? QStringLiteral("%1 · 拖动移动组件").arg(
+                            SystemResourceCard::metricName(resourceMetric(m_cardKind)))
                         : QStringLiteral("词典 · 拖动移动组件")))));
 
     if (m_cardKind == CardKind::Music) {
@@ -265,9 +282,88 @@ void DesktopWidget::scheduleDigitalClockUpdate()
     m_clockMinuteTimer.start(minuteMs - QTime::currentTime().msecsSinceStartOfDay() % minuteMs);
 }
 
+bool DesktopWidget::wantsVisible() const
+{
+    return m_shellHidden ? m_beforeShellVisible : isVisible() && !m_fadingOut;
+}
+
+void DesktopWidget::setUserVisible(bool visible)
+{
+    if (m_shellHidden) {
+        m_beforeShellVisible = visible;
+        return;
+    }
+    if (visible == wantsVisible())
+        return;
+    m_fadingOut = !visible;
+    if (visible && !isVisible()) {
+        show();
+    } else {
+        m_revealFrame.cancel();
+        animateCardOpacity(visible ? 1. : 0.);
+    }
+}
+
+void DesktopWidget::animateCardOpacity(qreal target)
+{
+    const char* metric = target > 0. ? "motion.windowOpenMs" : "motion.windowCloseMs";
+    const int duration = ShellMotion::duration(metric, qAbs(target - windowOpacity()));
+    m_visibilityFade.begin(this, target, duration, ShellMotion::curve("out"));
+}
+
+void DesktopWidget::setResourceStyle(int style, bool animate, std::function<void()> repaintHost)
+{
+    const int next = qBound(0, style, SystemResourceCard::styleCount - 1);
+    if (m_cardKind != CardKind::SystemResources || (animate && m_resourceStyle == next))
+        return;
+    m_resourceStyle = next;
+    if (m_resourceStyleMotion)
+        m_resourceStyleMotion->stop();
+    const qreal distance = 1. - m_resourceStyleWeights[next];
+    const int duration = animate ? ShellMotion::duration("motion.windowOpenMs", distance) : 0;
+    if (!duration) {
+        m_resourceStyleWeights = SystemResourceCard::styleWeights(next);
+        m_repaintResourceHost = {};
+        update();
+        if (repaintHost)
+            repaintHost();
+        return;
+    }
+
+    if (!m_resourceStyleMotion) {
+        m_resourceStyleMotion = std::make_unique<QVariantAnimation>();
+        m_resourceStyleMotion->setStartValue(0.);
+        m_resourceStyleMotion->setEndValue(1.);
+        m_resourceStyleMotion->setEasingCurve(ShellMotion::curve("out"));
+        connect(m_resourceStyleMotion.get(), &QVariantAnimation::valueChanged, this,
+            [this](const QVariant& value) {
+                const qreal progress = value.toReal();
+                const auto target = SystemResourceCard::styleWeights(m_resourceStyle);
+                for (size_t i = 0; i < target.size(); ++i)
+                    m_resourceStyleWeights[i] = m_resourceStyleFrom[i] * (1. - progress) + target[i] * progress;
+                update();
+                if (m_repaintResourceHost)
+                    m_repaintResourceHost();
+            });
+        connect(m_resourceStyleMotion.get(), &QVariantAnimation::finished, this,
+            [this] { m_repaintResourceHost = {}; });
+    }
+    m_resourceStyleFrom = m_resourceStyleWeights;
+    m_repaintResourceHost = std::move(repaintHost);
+    m_resourceStyleMotion->setDuration(duration);
+    m_resourceStyleMotion->start();
+}
+
 void DesktopWidget::showEvent(QShowEvent* event)
 {
+    const bool waitForFrame = isWindow() && !m_previewOnly && !m_sidebarOnly && !isMinimized()
+        && property("windowTransitionsExcluded").toBool();
+    // Keep the layered HWND eligible for composition while its first frame is prepared.
+    if (waitForFrame)
+        setWindowOpacity(1. / 255.);
     LiquidGlassWidget::showEvent(event);
+    if (!m_previewOnly && !m_sidebarOnly && isSystemMonitor(m_cardKind))
+        SystemResourceCard::watch(this, isMinimized() ? 0 : SystemResourceCard::metricMask(resourceMetric(m_cardKind)));
     if (!m_previewOnly && m_cardKind == CardKind::Clock && (m_cardVariant == 2 || m_cardVariant == 8))
         scheduleDigitalClockUpdate();
     // 恢复时其他组件可能仍隐藏，逐个显示时重新处理重叠。
@@ -281,13 +377,24 @@ void DesktopWidget::showEvent(QShowEvent* event)
             captureDesktopBackdrop();
         }
     }
+    if (waitForFrame)
+        m_revealFrame.wait(this, this, [this] { animateCardOpacity(1.); });
     updateTrayVisibilityLabel();
     updateRearrangeLabel();
 }
 
 void DesktopWidget::hideEvent(QHideEvent* event)
 {
+    m_revealFrame.cancel();
+    m_visibilityFade.stop();
+    m_fadingOut = false;
     m_clockMinuteTimer.stop();
+    if (!m_previewOnly && !m_sidebarOnly && isSystemMonitor(m_cardKind)) {
+        SystemResourceCard::watch(this, 0);
+        if (!m_repaintResourceHost && m_resourceStyleMotion
+            && m_resourceStyleMotion->state() == QAbstractAnimation::Running)
+            setResourceStyle(m_resourceStyle, false);
+    }
     LiquidGlassWidget::hideEvent(event);
     updateTrayVisibilityLabel();
     updateRearrangeLabel();

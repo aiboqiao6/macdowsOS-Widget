@@ -6,8 +6,23 @@
 #include <functional>
 
 class QWidget;
+class QtGlassFlowScene;
 namespace WindowTransitions {
 void install();
+void disableNativeMotion(QWidget* window);
+
+class FrameGate final {
+public:
+    FrameGate() = default;
+    ~FrameGate();
+    Q_DISABLE_COPY_MOVE(FrameGate)
+
+    void wait(QtGlassFlowScene* scene, QObject* receiver, std::function<void()> ready);
+    void cancel();
+
+private:
+    QMetaObject::Connection m_connection;
+};
 void startOpacity(QVariantAnimation& animation, qreal from, qreal to, int duration,
                   const QEasingCurve& curve);
 class OpacityFade final : public QVariantAnimation {
@@ -16,7 +31,7 @@ public:
     void stop();
 
 private:
-    QMetaObject::Connection m_firstFrame;
+    FrameGate m_firstFrame;
 };
 
 // The receiver and its window stay at fixed geometry during the fade.

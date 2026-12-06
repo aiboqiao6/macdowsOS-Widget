@@ -3,20 +3,70 @@
 #include "widgets/desktopwidget.h"
 #include "widgets/cardmetrics.h"
 #include "rendering/nativewindows.h"
+#include "rendering/qtglassflowscene.h"
 
 #include <QElapsedTimer>
 #include <QGuiApplication>
 #include <QHBoxLayout>
 #include <QHideEvent>
 #include <QLabel>
+#include <QMouseEvent>
 #include <QPainter>
 #include <QScreen>
 #include <QRegion>
 #include <QShowEvent>
 #include <QSlider>
-#include <QTimer>
+#include <QStyleOptionSlider>
+#include <QChronoTimer>
 #include <QVBoxLayout>
 #include <cmath>
+
+namespace {
+class ScaleSlider final : public QSlider
+{
+public:
+    explicit ScaleSlider(QWidget* parent) : QSlider(Qt::Horizontal, parent) {}
+
+protected:
+    void mousePressEvent(QMouseEvent* event) override
+    {
+        QSlider::mousePressEvent(event);
+        if (!isSliderDown() || event->button() != Qt::LeftButton)
+            return;
+
+        // Keep the drag mapped to the track as it was when the handle was grabbed.
+        QStyleOptionSlider option;
+        initStyleOption(&option);
+        const QRect groove = style()->subControlRect(QStyle::CC_Slider, &option, QStyle::SC_SliderGroove, this);
+        const QRect handle = style()->subControlRect(QStyle::CC_Slider, &option, QStyle::SC_SliderHandle, this);
+        m_dragStart = event->globalPosition().x() - (handle.x() - groove.x());
+        m_dragSpan = qMax(1, groove.width() - handle.width());
+        m_upsideDown = option.upsideDown;
+    }
+
+    void mouseMoveEvent(QMouseEvent* event) override
+    {
+        if (!isSliderDown() || !(event->buttons() & Qt::LeftButton) || !m_dragSpan) {
+            QSlider::mouseMoveEvent(event);
+            return;
+        }
+        const int position = qBound(0, qRound(event->globalPosition().x() - m_dragStart), m_dragSpan);
+        setSliderPosition(QStyle::sliderValueFromPosition(minimum(), maximum(), position, m_dragSpan, m_upsideDown));
+        event->accept();
+    }
+
+    void mouseReleaseEvent(QMouseEvent* event) override
+    {
+        m_dragSpan = 0;
+        QSlider::mouseReleaseEvent(event);
+    }
+
+private:
+    qreal m_dragStart = 0;
+    int m_dragSpan = 0;
+    bool m_upsideDown = false;
+};
+}
 
 class ScalePreview final : public QWidget
 {
@@ -29,9 +79,12 @@ public:
         setAttribute(Qt::WA_TranslucentBackground);
         setAttribute(Qt::WA_ShowWithoutActivating);
         m_timer.setTimerType(Qt::PreciseTimer);
-        m_timer.setInterval(16);
-        connect(&m_timer, &QTimer::timeout, this, [this] {
-            const qreal elapsedMs = m_frameClock.restart();
+        connect(&m_timer, &QChronoTimer::timeout, this, [this] {
+            const qreal elapsedMs = m_frameClock.nsecsElapsed() / 1e6;
+            m_frameClock.restart();
+            const auto interval = QtGlassFlowScene::displayFrameInterval(screen());
+            if (m_timer.interval() != interval)
+                m_timer.setInterval(interval);
             m_displayedPercent += (m_targetPercent - m_displayedPercent)
                 * (1.0 - std::exp(-elapsedMs / 45.0));
             if (qAbs(m_targetPercent - m_displayedPercent) < .1) {
@@ -57,6 +110,7 @@ public:
             applySize();
         } else if (!m_timer.isActive()) {
             m_frameClock.start();
+            m_timer.setInterval(QtGlassFlowScene::displayFrameInterval(screen()));
             m_timer.start();
         }
     }
@@ -132,7 +186,7 @@ private:
             setMask(visible);
         update();
     }
-    QTimer m_timer;
+    QChronoTimer m_timer;
     QElapsedTimer m_frameClock;
     qreal m_displayedPercent = 100;
     int m_targetPercent = 100;
@@ -142,7 +196,7 @@ private:
 };
 
 ScaleSelector::ScaleSelector(int percent, QWidget* parent)
-    : QWidget(parent), m_slider(new QSlider(Qt::Horizontal, this)),
+    : QWidget(parent), m_slider(new ScaleSlider(this)),
       m_value(new AppText::Label(this)), m_dimensions(new AppText::Label(this)),
       m_preview(new ScalePreview(this))
 {

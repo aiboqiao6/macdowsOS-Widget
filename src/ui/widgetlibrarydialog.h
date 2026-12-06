@@ -1,5 +1,7 @@
 #pragma once
 
+#include "windowtransitions.h"
+
 #include "rendering/liquidglasswidget.h"
 #include "rendering/nativewindows.h"
 
@@ -116,10 +118,10 @@ private:
     QByteArray m_customCatalogSnapshot;
     QTimer m_customRefreshTimer;
     quint64 m_presentationGeneration = 0;
-    QMetaObject::Connection m_revealConnection;
+    WindowTransitions::FrameGate m_revealFrame;
     QElapsedTimer m_motionClock;
     QPropertyAnimation* m_slideAnimation = nullptr;
-    QTimer m_renderTimer;
+    QChronoTimer m_renderTimer;
     QChronoTimer m_liveBackdropTimer;
     QRect m_backdropRect;
     QRect m_backdropCaptureRect;

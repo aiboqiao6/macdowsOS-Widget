@@ -2,6 +2,7 @@
 #include "widgets/widgetgeometry.h"
 #include "widgets/cardink.h"
 #include "widgets/musiccard.h"
+#include "widgets/systemresourcecard.h"
 #include <QPainter>
 #include <QPainterPath>
 #include "rendering/responsivelayout.h"
@@ -44,6 +45,16 @@ void DesktopWidget::paintOverlay(QPainter& painter)
                                                     : SystemMediaSession::instance()->snapshot());
         break;
     case CardKind::Countdown: CountdownCard::paint(painter, card, m_countdown); break;
+    case CardKind::SystemResources:
+        SystemResourceCard::paint(painter, card, m_cardVariant, m_previewOnly, m_resourceStyleWeights);
+        break;
+    case CardKind::CpuMonitor:
+    case CardKind::GpuMonitor:
+    case CardKind::TemperatureMonitor:
+    case CardKind::NetworkMonitor:
+    case CardKind::DiskMonitor:
+        SystemResourceCard::paintMetric(painter, card, m_cardVariant, m_previewOnly, resourceMetric(m_cardKind));
+        break;
     case CardKind::Custom: {
         QFont font(pingFangFontFamily());
         font.setPixelSize(qRound(ShellAppearance::number("widget.custom.titleFont")));

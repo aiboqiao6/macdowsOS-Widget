@@ -1,12 +1,15 @@
 #include "applicationcatalog.h"
 #include "searchquery.h"
 #include "shellpreferences.h"
-#include "finder/FileLocations.h"
 #include <QCollator>
+#include <QCoreApplication>
+#include <QTimer>
+#include <QProcess>
 #include <QCryptographicHash>
 #include <QDesktopServices>
 #include <QDirIterator>
 #include <QFileInfo>
+#include <QTemporaryDir>
 #include <QDateTime>
 #include <QSet>
 #include <QStandardPaths>
@@ -384,7 +387,7 @@ void ApplicationCatalog::refresh() {
 DesktopApplication ApplicationCatalog::application(const QString &id) const {
     if (id == "builtin:finder")
         return {id,
-                QStringLiteral("Finder"),
+                QStringLiteral("macdowsOS Files"),
                 id,
                 QStringLiteral("工具"),
                 QImage(":/desktop/finder.png"),
@@ -479,7 +482,7 @@ bool ApplicationCatalog::launch(const QString &id, const QStringList &documents)
     }
     if (id == QStringLiteral("builtin:trash")) {
         emit launchStarted(id);
-        emit finderRequested(FileLocations::trashUrl());
+        emit finderRequested(QStringLiteral("shell:RecycleBinFolder"));
         return true;
     }
     if (m_launchQueue.size() + int(m_launchBusy) >= 16) {
@@ -622,20 +625,95 @@ bool ApplicationCatalog::setLoginStartup(const QString &id, bool enabled) {
     return false;
 #endif
 }
-void ApplicationCatalog::reveal(const QString &id) {
-    const auto app = application(id);
+bool ApplicationCatalog::createDockShortcut(const QString &source, const QString &directory) {
 #ifdef Q_OS_WIN
-    const QString target = app.target.startsWith("::{") ? app.id : app.target;
-    PIDLIST_ABSOLUTE pidl = nullptr;
-    if (SUCCEEDED(SHParseDisplayName(reinterpret_cast<LPCWSTR>(target.utf16()), nullptr, &pidl, 0,
-                                     nullptr))) {
-        SHOpenFolderAndSelectItems(pidl, 0, nullptr, 0);
-        CoTaskMemFree(pidl);
-    } else
-        QDesktopServices::openUrl(QUrl::fromLocalFile(QFileInfo(target).absolutePath()));
+    const QFileInfo info(source);
+    const QDir destination(directory);
+    if (!info.isAbsolute() || !info.exists() || !destination.exists()
+        || normalized(source) == normalized(directory))
+        return false;
+
+    const auto name = info.isDir() ? info.fileName() : info.completeBaseName();
+    QTemporaryDir pending(destination.filePath(QStringLiteral(".dock-XXXXXX")));
+    if (!pending.isValid())
+        return false;
+    const auto staging = pending.filePath(QStringLiteral("shortcut.lnk"));
+
+    const HRESULT apartment = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    const bool saved = [&] {
+        Microsoft::WRL::ComPtr<IShellLinkW> link;
+        Microsoft::WRL::ComPtr<IPersistFile> file;
+        if (FAILED(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&link)))
+            || FAILED(link.As(&file)))
+            return false;
+        const auto path = QDir::toNativeSeparators(info.absoluteFilePath()).toStdWString();
+        const HRESULT configured = !info.isDir() && info.suffix().compare("lnk", Qt::CaseInsensitive) == 0
+            ? file->Load(path.c_str(), STGM_READ) : link->SetPath(path.c_str());
+        return SUCCEEDED(configured) &&
+            SUCCEEDED(file->Save(QDir::toNativeSeparators(staging).toStdWString().c_str(), TRUE));
+    }();
+    if (SUCCEEDED(apartment))
+        CoUninitialize();
+    if (!saved)
+        return false;
+
+    for (int number = 1; number <= 999; ++number) {
+        const auto filename = number == 1 ? name : QStringLiteral("%1 (%2)").arg(name).arg(number);
+        const auto target = destination.filePath(filename + QStringLiteral(".lnk"));
+        if (QFile::rename(staging, target))
+            return true;
+        if (!QFileInfo::exists(target))
+            break;
+    }
 #else
-    QDesktopServices::openUrl(QUrl::fromLocalFile(QFileInfo(app.target).absolutePath()));
+    Q_UNUSED(source);
+    Q_UNUSED(directory);
 #endif
+    return false;
 }
 
+QString ApplicationCatalog::iCloudDriveFolder() {
+    const auto home = QDir::home();
+    for (const auto *name : {"iCloud Drive", "iCloudDrive"}) {
+        const auto path = home.filePath(QString::fromLatin1(name));
+        if (QFileInfo(path).isDir())
+            return path;
+    }
+    return {};
+}
 
+QString ApplicationCatalog::filesExecutable() {
+    const auto name = QStringLiteral("macdowsOS Files.exe");
+    const QString configured = qEnvironmentVariable("MACDOWSOS_FILES_EXE");
+    if (!configured.isEmpty()) {
+        const QFileInfo executable(configured);
+        return executable.isAbsolute() && executable.isFile() ? executable.absoluteFilePath() : QString{};
+    }
+
+    QDir directory(QCoreApplication::applicationDirPath());
+    const QFileInfo adjacent(directory.filePath(name));
+    if (adjacent.isFile()) return adjacent.absoluteFilePath();
+    const auto installed = QStandardPaths::findExecutable(name);
+    if (!installed.isEmpty()) return installed;
+
+    // Developer builds use the sibling repository's Release output.
+    for (int depth = 0; depth <= 5; ++depth) {
+        const QFileInfo sibling(directory.filePath(QStringLiteral("macdowsOS Files/x64/Release/") + name));
+        if (sibling.isFile()) return sibling.absoluteFilePath();
+        if (!directory.cdUp()) break;
+    }
+    return {};
+}
+
+bool ApplicationCatalog::launchFiles(const QStringList &arguments) {
+    const auto program = filesExecutable();
+    return !program.isEmpty() && QProcess::startDetached(program, arguments);
+}
+
+void ApplicationCatalog::reveal(const QString &id) {
+    const auto app = application(id);
+    const QFileInfo target(app.target.startsWith(QStringLiteral("::{")) ? app.id : app.target);
+    if (target.exists() && launchFiles({QStringLiteral("--reveal"), target.absoluteFilePath()}))
+        return;
+    emit failed(QStringLiteral("无法在 macdowsOS Files 中定位：%1").arg(app.name));
+}

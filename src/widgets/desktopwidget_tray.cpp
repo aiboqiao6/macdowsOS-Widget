@@ -110,7 +110,7 @@ void DesktopWidget::setupTrayIcon()
                 if (reason == QSystemTrayIcon::Context) {
                     s_trayClickTimer->stop();
                     // QMenu owns focus while the popup is open.
-                    menu->popup(QCursor::pos());
+                    menu->popupContext(QCursor::pos());
                     return;
                 }
                 if (reason == QSystemTrayIcon::Trigger)
@@ -131,7 +131,7 @@ void DesktopWidget::updateTrayVisibilityLabel()
         return;
     bool anyVisible = false;
     for (DesktopWidget* widget : s_instances)
-        anyVisible = anyVisible || widget->isVisible();
+        anyVisible = anyVisible || widget->wantsVisible();
     m_visibilityAction->setEnabled(!s_instances.isEmpty());
     m_visibilityAction->setText(anyVisible ? QStringLiteral("隐藏所有组件")
                                            : QStringLiteral("显示所有组件"));
@@ -141,15 +141,9 @@ void DesktopWidget::toggleWidgetVisibility()
 {
     bool anyVisible = false;
     for (DesktopWidget* widget : s_instances)
-        anyVisible = anyVisible || widget->isVisible();
-    for (DesktopWidget* widget : s_instances) {
-        if (anyVisible) {
-            widget->hide();
-        } else {
-            widget->show();
-            widget->captureDesktopBackdrop();
-        }
-    }
+        anyVisible = anyVisible || widget->wantsVisible();
+    for (DesktopWidget* widget : s_instances)
+        widget->setUserVisible(!anyVisible);
     updateTrayVisibilityLabel();
     saveAllConfigurations();
 }

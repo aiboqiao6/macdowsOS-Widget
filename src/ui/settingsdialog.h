@@ -1,6 +1,8 @@
 #pragma once
 
 #include "rendering/desktopcapture.h"
+#include "windowtransitions.h"
+#include <optional>
 #include <QDialog>
 #include <QChronoTimer>
 #include <QPixmap>
@@ -18,7 +20,7 @@ class SettingsPageCurtain;
 class SettingsDialog final : public QDialog
 {
 public:
-    enum Page { General, Appearance, Material, Weather, Widgets, About, Desktop, MenuBar, Windows, Notifications, PageCount };
+    enum Page { General, Appearance, Material, Weather, Widgets, About, Desktop, MenuBar, Windows, Notifications, DesktopTakeover, PageCount };
     explicit SettingsDialog(bool darkMode);
     ~SettingsDialog() override;
     QVBoxLayout* addGroup(Page page, const QString& title = {});
@@ -28,6 +30,8 @@ public:
     void setInterfaceScale(qreal scale);
     void selectPage(int index);
     void refreshShellPreferences();
+    void setVisible(bool visible) override;
+    void done(int result) override;
 protected:
     void showEvent(QShowEvent* event) override;
     void hideEvent(QHideEvent* event) override;
@@ -39,6 +43,8 @@ protected:
     bool nativeEvent(const QByteArray& eventType, void* message, qintptr* result) override;
 private:
     friend class WidgetRegression;
+    void animateWindowOpacity(qreal target);
+    void seedWindowBackdrop();
     void refreshBackdrop();
     void updateBackdropCadence();
     void presentBackdrop(DesktopCapture::Frame frame);
@@ -86,7 +92,13 @@ private:
     int m_controlMaximum = -1;
     QPoint m_dragOffset;
     quint64 m_generation = 0;
+    quint64 m_presentationSequence = 0;
+    QRect m_seededBackdropArea;
     WId m_registeredWindow = 0;
+    WindowTransitions::OpacityFade m_windowFade;
+    WindowTransitions::FrameGate m_windowFrame;
+    std::optional<int> m_closeResult;
+    bool m_revealOnPaint = false;
     QChronoTimer m_backdropTimer;
     QImage m_lastBackdrop;
 };

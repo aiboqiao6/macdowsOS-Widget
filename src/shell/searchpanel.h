@@ -25,6 +25,7 @@ class SearchPanel final : public ShellSurface {
     void dismiss() override;
     void setQuery(const QString &query);
     bool launchpadMode() const { return m_launchpad; }
+    bool isDismissing() const { return m_dismissing; }
     int resultCount() const { return m_results.size(); }
 
   protected:
@@ -123,6 +124,7 @@ class SearchPanel final : public ShellSurface {
     void syncResultScrollBar();
     int quickButtonSize() const;
     QRect quickButtonRect(int index) const;
+    void holdTransitionForReplacement();
     void cancelTransition();
     ApplicationCatalog *m_apps;
     QPointer<MenuBarWindow> m_menuBar;
@@ -169,8 +171,8 @@ class SearchPanel final : public ShellSurface {
     WindowDrag m_windowDrag = WindowDrag::None;
     bool m_windowPlacementChanged = false;
     QVector<int> m_quickObjects;
-    QPointer<QWidget> m_transition;
-    bool m_invoking = false;
+    QPointer<QWidget> m_transition, m_transitionCover;
+    bool m_invoking = false, m_dismissing = false;
     quint64 m_invocationGeneration = 0;
     QMetaObject::Connection m_invocationFrame;
     QRect m_resultResizeTarget;

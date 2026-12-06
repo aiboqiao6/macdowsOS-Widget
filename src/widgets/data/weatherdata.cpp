@@ -166,6 +166,15 @@ void DesktopWidget::handleWeatherReply(QNetworkReply* reply)
 
     if (reply->property("weatherHourly").toBool()) {
         const QByteArray payload = reply->readAll();
+        const QString html = QString::fromUtf8(payload);
+        const auto sunTime = [&](const QString& sunClass) {
+            const QRegularExpression tag(QStringLiteral(
+                R"(<p\b[^>]*class=["'][^"']*\b%1\b[^"']*["'][^>]*>[^<]*(?:<i[^>]*></i>\s*)?<span[^>]*>[^<]*?(\d{1,2}:\d{2}))")
+                .arg(sunClass));
+            return QTime::fromString(tag.match(html).captured(1), QStringLiteral("H:mm"));
+        };
+        m_weatherSunrise = sunTime(QStringLiteral("sunUp"));
+        m_weatherSunset = sunTime(QStringLiteral("sunDown"));
         const QJsonObject hourlyRoot = jsonObjectAfterMarker(payload, "var hour3data");
         QVector<WeatherHour> hours;
         const QJsonArray hourlyValues = hourlyRoot.value(QStringLiteral("1d")).toArray();
@@ -208,6 +217,13 @@ void DesktopWidget::handleWeatherReply(QNetworkReply* reply)
         if (m_weatherLocation.isEmpty())
             m_weatherLocation = current.value(QStringLiteral("cityname")).toString().trimmed();
         m_weatherTemperature = weatherValue(current.value(QStringLiteral("temp")));
+        m_weatherHumidity = weatherValue(current.value(QStringLiteral("SD")));
+        const QString windDirection = weatherValue(current.value(QStringLiteral("WD")));
+        const QString windSpeed = weatherValue(current.value(QStringLiteral("WS")));
+        m_weatherWind = (windDirection + QLatin1Char(' ') + windSpeed).trimmed();
+        m_weatherAirQuality = weatherValue(current.value(QStringLiteral("aqi")));
+        const QString rain = current.value(QStringLiteral("rain")).toVariant().toString().trimmed();
+        m_weatherRain = rain.isEmpty() ? QString{} : QStringLiteral("%1 mm").arg(rain);
         m_weatherDescription = current.value(QStringLiteral("weather")).toString().trimmed();
         if (m_weatherDescription.isEmpty())
             m_weatherDescription = info.value(QStringLiteral("weather")).toString().trimmed();
@@ -281,6 +297,14 @@ void DesktopWidget::searchWeatherCity(QWidget* parent)
         if (!widget || widget->m_cardKind != CardKind::Weather)
             continue;
         widget->m_weatherLocation = selection.name;
+        if (widget->m_weatherCityId != selection.cityId) {
+            widget->m_weatherSunrise = {};
+            widget->m_weatherSunset = {};
+            widget->m_weatherHumidity.clear();
+            widget->m_weatherWind.clear();
+            widget->m_weatherAirQuality.clear();
+            widget->m_weatherRain.clear();
+        }
         widget->m_weatherCityId = selection.cityId;
         widget->refreshWeather();
     }

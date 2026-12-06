@@ -432,22 +432,27 @@ ControlCenter::ControlCenter(SystemControls *system, std::function<void(const QS
                 update();
             });
     m_heightAnimation.setEasingCurve(QEasingCurve::Linear);
+    connect(this, &QtGlassFlowScene::framePreparing, this, [this] {
+        if (m_motionFramePending)
+            updateShapes();
+    });
     connect(&m_heightAnimation, &QVariantAnimation::valueChanged, this, [this](const QVariant& height) {
         const auto state = ControlMotion::sample(m_heightStart, m_heightInitialVelocity, m_heightTarget,
                                                   height.toReal(), m_heightResponse);
         m_heightVelocity = state.velocity;
         m_destination.setHeight(qMax(1., state.position));
-        updateShapes();
-        update();
+        scheduleMotionFrame();
     });
     m_animation.setEasingCurve(QEasingCurve::Linear);
     connect(&m_animation, &QVariantAnimation::valueChanged, this, [this](const QVariant &value) {
         const auto state = ControlMotion::sample(m_springStart, m_springInitialVelocity, m_springTarget,
                                                   value.toReal(), m_springResponse);
         m_springVelocity = state.velocity;
-        m_progress = qBound(0., state.position, 1.);
-        updateShapes();
-        update();
+        const qreal progress = qBound(0., state.position, 1.);
+        if (progress == m_progress)
+            return;
+        m_progress = progress;
+        scheduleMotionFrame();
         setProperty("sharedElementProgress", m_progress);
         setProperty("sharedElementFrames", property("sharedElementFrames").toULongLong() + 1);
     });
@@ -468,7 +473,7 @@ ControlCenter::ControlCenter(SystemControls *system, std::function<void(const QS
             tile.rect = state.position;
             m_gridVelocities.insert(tile.id, state.velocity);
         }
-        updateShapes(); update();
+        scheduleMotionFrame();
     });
     connect(&m_gridAnimation, &QVariantAnimation::finished, this, [this] {
         for (auto &tile : m_tiles) tile.rect = m_gridTargets.value(tile.id, tile.rect);
@@ -478,8 +483,7 @@ ControlCenter::ControlCenter(SystemControls *system, std::function<void(const QS
     m_editAnimation.setEasingCurve(ShellMotion::curve("out"));
     connect(&m_editAnimation, &QVariantAnimation::valueChanged, this, [this](const QVariant &value) {
         m_editProgress = value.toReal();
-        updateShapes();
-        update();
+        scheduleMotionFrame();
     });
     connect(&m_visibilityAnimation, &QVariantAnimation::valueChanged, this,
             [this](const QVariant &opacity) { setWindowOpacity(opacity.toReal()); });
@@ -512,7 +516,9 @@ void ControlCenter::buildTiles() {
     for (const auto &tile : m_tiles) previousRects.insert(tile.id, tile.rect);
     m_available = availableControls();
     const QStringList hidden = hiddenControls();
-    for (const auto &tile : m_tiles) setGlassObjectVisible(tile.object, false);
+    QSet<QString> removed;
+    for (const auto &tile : m_tiles)
+        removed.insert(tile.id);
     m_tiles.clear();
     const qreal gap = ShellAppearance::number("control.tileGap");
     const qreal top = ShellAppearance::number("control.gridTop");
@@ -550,7 +556,10 @@ void ControlCenter::buildTiles() {
         if(object<0)object=addGlassObject({},{});
         m_tileObjects.insert(id,object);
         m_tiles.append({id,titleFor(id),rect,object,QPoint(column,row),span});
+        removed.remove(id);
     }
+    for (const auto &id : std::as_const(removed))
+        setGlassObjectVisible(m_tileObjects.value(id), false);
     QFont face=font();face.setPixelSize(qRound(ShellAppearance::number("control.editorTextSize")));face.setWeight(QFont::DemiBold);
     const QFontMetricsF metrics(face);
     const qreal padding=ShellAppearance::number("control.editorPadding");
@@ -662,9 +671,11 @@ bool ControlCenter::isOutsidePressExempt(const QPoint &point) const {
 }
 void ControlCenter::open(const QString &control, const QRect &anchor, QScreen *target) {
     const bool opening = !isVisible();
+    const QString requestedAnchor = control == "control" ? QString() : control;
+    const bool reversing = !opening && m_dismissing && m_anchorItem == requestedAnchor;
     const bool switchingDetail = !opening && !m_dismissing && control != "control";
     m_dismissing = false;
-    m_anchorItem = control == "control" ? QString() : control;
+    m_anchorItem = requestedAnchor;
     if (m_bar) {
         m_bar->setControlPanelOpen(true, control);
         m_anchor = m_bar->anchorFor(control);
@@ -672,6 +683,15 @@ void ControlCenter::open(const QString &control, const QRect &anchor, QScreen *t
     } else {
         m_anchor = anchor;
         m_targetScreen = target;
+    }
+    if (reversing) {
+        present(anchoredGeometry(), false);
+        if (!m_detail.isEmpty() && m_progress != m_springTarget)
+            animateDetail(m_springTarget);
+        updateShapes();
+        synchronizeDetailHeight();
+        animateVisibility(true);
+        return;
     }
     if (switchingDetail) {
         const QRect geometry = anchoredGeometry();
@@ -712,6 +732,7 @@ void ControlCenter::dismiss() {
     m_hits.clear();
     m_volume->hide();
     m_brightness->hide();
+    update();
     animateVisibility(false);
 }
 void ControlCenter::animateVisibility(bool show) {
@@ -746,19 +767,30 @@ void ControlCenter::openDetail(const QString &id) {
                         m_animation.state() == QAbstractAnimation::Stopped))
         return;
     if (m_detail != id) {
+        const bool retargeting = detailTransitionRunning() && m_progress > 0 && m_progress < .999;
+        const QRectF previousShape = m_current;
+        m_sharedShapeRetargetProgress = 0.;
         m_animation.stop();
         m_heightAnimation.stop();
         m_heightVelocity = 0;
-        m_springVelocity = 0;
+        if (!retargeting)
+            m_springVelocity = 0;
         const bool replacingDetail = !m_detail.isEmpty() && m_progress >= .999;
         if (replacingDetail) m_progress = 1;
         m_detail = id;
         m_detailScroll = 0;
         m_otherWifiExpanded = false;
         updateDetailSource();
-        const qreal height = replacingDetail ? m_current.height() : detailHeight(id);
+        const qreal height = replacingDetail ? previousShape.height() : detailHeight(id);
         m_destination = QRectF(controlGeometry().detailPanelInset, controlGeometry().detailTop,
                                controlGeometry().detailPanelWidth, height);
+        if (retargeting) {
+            sampleSharedShape();
+            m_sharedShapeOffset = QRectF(previousShape.topLeft() - m_current.topLeft(),
+                                         previousShape.size() - m_current.size());
+            m_sharedShapeRetargetProgress = m_progress;
+            m_current = previousShape;
+        }
     }
     m_system->setDetailsVisible(true, id);
     setProperty("controlDetail", m_detail);
@@ -777,16 +809,12 @@ void ControlCenter::back() {
 void ControlCenter::animateDetail(qreal end) {
     if (m_animation.state() == QAbstractAnimation::Running && m_springTarget == end) return;
     m_animation.stop();
-    if (end > 0 && m_progress == 0) {
+    if (end > 0 && m_progress == 0)
         m_rootTransitionHits = m_hits;
-    } else if (end == 0) {
-        m_rootTransitionHits.clear();
-        m_pendingTransitionAction = {};
-    }
     m_hits.clear(); m_hover = m_keyboard = -1;
     const char *metric = end > m_progress ? "motion.controlExpandMs" : "motion.controlReturnMs";
     const qreal timingScale = ShellAppearance::number(metric) / (end > m_progress ? 270. : 230.);
-    m_springResponse = ControlMotion::response * qMax(.01, timingScale);
+    m_springResponse = ControlMotion::detailResponse * qMax(.01, timingScale);
     m_springStart = m_progress;
     m_springInitialVelocity = m_springVelocity;
     m_springTarget = end;
@@ -804,6 +832,7 @@ void ControlCenter::animateDetail(qreal end) {
     synchronizeInputRegion();
 }
 void ControlCenter::finishSharedTransition() {
+    m_sharedShapeRetargetProgress = 0.;
     if (m_progress <= .001) {
         m_detail.clear();
         if (m_bar && !m_anchorItem.isEmpty()) {
@@ -817,12 +846,9 @@ void ControlCenter::finishSharedTransition() {
     setDesktopCaptureEnabled(true);
     updateShapes();
     synchronizeDetailHeight();
-    updateSliders();
     update();
-    m_rootTransitionHits.clear();
-    const auto action = std::exchange(m_pendingTransitionAction, {});
-    if (action && !m_dismissing)
-        action();
+    if (m_detail.isEmpty())
+        m_rootTransitionHits.clear();
 }
 void ControlCenter::synchronizeDetailHeight() {
     if (!isVisible() || m_dismissing || m_detail.isEmpty()
@@ -834,7 +860,7 @@ void ControlCenter::synchronizeDetailHeight() {
     m_heightStart = m_destination.height();
     m_heightInitialVelocity = m_heightVelocity; m_heightTarget = target;
     const qreal timingScale = ShellAppearance::number("motion.controlHeightMs") / 160.;
-    m_heightResponse = ControlMotion::response * qMax(.01, timingScale);
+    m_heightResponse = ControlMotion::detailResponse * qMax(.01, timingScale);
     m_heightAnimation.stop();
     if (timingScale <= 0) {
         m_destination.setHeight(target); m_heightVelocity = 0; updateShapes(); return;
@@ -847,7 +873,33 @@ void ControlCenter::synchronizeDetailHeight() {
     }
     m_heightAnimation.start();
 }
+void ControlCenter::sampleSharedShape() {
+    if (m_detail.isEmpty()) {
+        m_current = editorButtonRect();
+        return;
+    }
+    m_current = QRectF(m_source.topLeft() + (m_destination.topLeft() - m_source.topLeft()) * m_progress,
+                       m_source.size() + (m_destination.size() - m_source.size()) * m_progress);
+    const qreal anchor = m_sharedShapeRetargetProgress;
+    if (anchor > 0.) {
+        // Preserve the presented rectangle at the switch, then let both endpoints settle in their own geometry.
+        const qreal blend = m_progress < anchor ? m_progress / anchor : (1. - m_progress) / (1. - anchor);
+        const qreal weight = blend * blend * (3. - 2. * blend);
+        m_current = QRectF(m_current.topLeft() + m_sharedShapeOffset.topLeft() * weight,
+                           m_current.size() + m_sharedShapeOffset.size() * weight);
+    }
+}
+
+void ControlCenter::scheduleMotionFrame() {
+    sampleSharedShape();
+    if (m_motionFramePending)
+        return;
+    m_motionFramePending = true;
+    update();
+}
+
 void ControlCenter::updateShapes() {
+    m_motionFramePending = false;
     const bool expanded = !m_detail.isEmpty();
     // Editing leaves only the live tiles and their handles, as in the native gallery.
     setControlCenterCompositionEnabled(true);
@@ -862,20 +914,15 @@ void ControlCenter::updateShapes() {
         setGlassObjectGeometry(t.object, t.rect.topLeft() * m_scale, t.rect.size() * m_scale);
         setGlassObjectCornerRadius(t.object, float(qMin(t.rect.width(), ShellAppearance::number("control.tileHeight")) * m_scale / 2));
     }
-    if (expanded) {
-        m_current =
-            QRectF(m_source.topLeft() + (m_destination.topLeft() - m_source.topLeft()) * m_progress,
-                   m_source.size() + (m_destination.size() - m_source.size()) * m_progress);
-        setGlassObjectGeometry(0, m_current.topLeft() * m_scale, m_current.size() * m_scale);
-        setGlassObjectCornerRadius(
-            0, float((m_sourceRadius + (controlGeometry().detailRadius - m_sourceRadius) * m_progress) * m_scale));
-    } else {
-        m_current = editorButtonRect();
-        setGlassObjectGeometry(0, m_current.topLeft() * m_scale, m_current.size() * m_scale);
-        setGlassObjectCornerRadius(0, float(m_current.height() / 2 * m_scale));
-    }
-    updateSliders();
-    synchronizeInputRegion();
+    sampleSharedShape();
+    setGlassObjectGeometry(0, m_current.topLeft() * m_scale, m_current.size() * m_scale);
+    const qreal radius = expanded
+        ? m_sourceRadius + (controlGeometry().detailRadius - m_sourceRadius) * m_progress
+        : m_current.height() / 2;
+    setGlassObjectCornerRadius(0, float(radius * m_scale));
+    // The shared-element foreground draws these controls until the native sliders return.
+    if (m_animation.state() != QAbstractAnimation::Running)
+        updateSliders();
 }
 void ControlCenter::updateSliders() {
     const auto &state = m_system->snapshot();
@@ -885,8 +932,10 @@ void ControlCenter::updateSliders() {
         if (!slider->isSliderDown())
             slider->setValue(value);
     };
-    synchronize(m_volume, state.audioAvailable, state.muted ? 0 : state.volume);
-    synchronize(m_brightness, state.brightnessAvailable, state.brightness);
+    const auto volumeWrite = m_system->pendingSliderValue(SystemControls::Command::Volume);
+    const auto brightnessWrite = m_system->pendingSliderValue(SystemControls::Command::Brightness, state.brightnessId);
+    synchronize(m_volume, state.audioAvailable, volumeWrite.isValid() ? volumeWrite.toInt() : state.muted ? 0 : state.volume);
+    synchronize(m_brightness, state.brightnessAvailable, brightnessWrite.isValid() ? brightnessWrite.toInt() : state.brightness);
     QRectF volume, brightness;
     if (m_detail.isEmpty()) {
         for (const auto &t : m_tiles)
@@ -902,13 +951,14 @@ void ControlCenter::updateSliders() {
     }
     auto position = [&](QSlider *slider, QRectF rect) {
         slider->setAttribute(Qt::WA_TransparentForMouseEvents, m_editing);
-        if (!rect.isEmpty())
+        if (!rect.isEmpty()) {
             setControlSliderAppearance(slider, m_detail.isEmpty());
+            const QRect bounds((rect.topLeft() * m_scale).toPoint(), (rect.size() * m_scale).toSize());
+            if (slider->geometry() != bounds)
+                slider->setGeometry(bounds);
+        }
         slider->setVisible(isVisible() && !m_dismissing && !rect.isEmpty() &&
                            m_animation.state() != QAbstractAnimation::Running);
-        if (!rect.isEmpty())
-            slider->setGeometry(
-                QRect((rect.topLeft() * m_scale).toPoint(), (rect.size() * m_scale).toSize()));
     };
     position(m_volume, volume);
     position(m_brightness, brightness);
@@ -1154,7 +1204,10 @@ void ControlCenter::paintOverlay(QPainter &p) {
     if (m_detail.isEmpty()) {
         for (const auto &t : m_tiles) {
             if (!m_editing) addHit(t.rect, "detail:" + t.id, t.title, [this, id = t.id] { activateControl(id); });
-            paintTile(p, t);
+            if (m_dismissing)
+                paintTransitionTile(p, t);
+            else
+                paintTile(p, t);
             if (!m_editing && (t.id == "wifi" || t.id == "bluetooth" || t.id == "focus" || t.id == "dark"))
                 addHit(QRectF(t.rect.x() + 10, t.rect.y() + 9, 51, 50), "toggle:" + t.id, t.title,
                        [this, id = t.id] { requestToggle(id); });
@@ -1182,8 +1235,10 @@ void ControlCenter::paintOverlay(QPainter &p) {
         sharedClip.addRoundedRect(m_current, radius, radius);
         if (m_progress < 1) {
             p.save();
-            QPainterPath rootClip; rootClip.addRect(QRectF(0,0,width()/m_scale,height()/m_scale));
-            p.setClipPath(rootClip.subtracted(sharedClip), Qt::IntersectClip);
+            QPainterPath rootClip;
+            rootClip.addRect(QRectF(0, 0, width() / m_scale, height() / m_scale));
+            rootClip.addPath(sharedClip);
+            p.setClipPath(rootClip, Qt::IntersectClip);
             p.setOpacity(1 - m_progress);
             for (const auto &tile : m_tiles) {
                 if (tile.id == m_detail) continue;
@@ -1198,9 +1253,11 @@ void ControlCenter::paintOverlay(QPainter &p) {
         p.setClipPath(sharedClip, Qt::IntersectClip);
         p.setOpacity(m_progress);
         paintDetail(p);
-        if (m_progress < 1 && (m_detail == "sound" || m_detail == "display"))
-            paintTransitionSlider(p, m_detail == "sound" ? m_volume : m_brightness,
-                                  DetailMetrics{font()}.slider(m_detail), false);
+        if (m_detail == "sound" || m_detail == "display") {
+            auto *slider = m_detail == "sound" ? m_volume : m_brightness;
+            if (!slider->isVisible())
+                paintTransitionSlider(p, slider, DetailMetrics{font()}.slider(m_detail), false);
+        }
         p.restore();
         if (m_progress < 1) {
             p.save();
@@ -1768,7 +1825,7 @@ void ControlCenter::mousePressEvent(QMouseEvent *event) {
         m_transitionPressHit = {};
         if (m_transitionPress) {
             cancelPressedHit();
-            if (!m_dismissing && m_springTarget > 0) {
+            if (!m_dismissing) {
                 const auto hit = std::find_if(m_rootTransitionHits.crbegin(), m_rootTransitionHits.crend(),
                     [event](const Hit &item) { return item.rect.contains(event->position()); });
                 if (hit != m_rootTransitionHits.crend() && hit->enabled)
@@ -1813,12 +1870,9 @@ void ControlCenter::mouseReleaseEvent(QMouseEvent *event) {
     if (event->button() == Qt::LeftButton && std::exchange(m_transitionPress, false)) {
         const auto hit = std::exchange(m_transitionPressHit, {});
         event->accept();
-        if (hit.activate && hit.rect.contains(event->position()) && !m_dismissing && m_springTarget > 0) {
-            if (detailTransitionRunning())
-                m_pendingTransitionAction = hit.activate;
-            else
-                hit.activate();
-        }
+        if (hit.activate && hit.rect.contains(event->position()) && !m_dismissing
+            && !m_current.contains(event->position() / m_scale))
+            hit.activate();
         return;
     }
     if(m_editing&&m_editDragging&&!m_editItem.isEmpty()&&event->button()==Qt::LeftButton) {
@@ -1858,7 +1912,6 @@ void ControlCenter::hideEvent(QHideEvent *e) {
     m_rootTransitionHits.clear();
     m_transitionPress = false;
     m_transitionPressHit = {};
-    m_pendingTransitionAction = {};
     finishEditing();
     m_editAnimation.stop();
     m_editProgress = 0;
@@ -1935,5 +1988,5 @@ void ControlCenter::contextMenuEvent(QContextMenuEvent *e) {
     }
     connect(menu->addAction(QStringLiteral("编辑控制…")), &QAction::triggered, menu,
             [this] { openDetail("edit"); });
-    menu->popup(e->globalPos());
+    menu->popupContext(e);
 }

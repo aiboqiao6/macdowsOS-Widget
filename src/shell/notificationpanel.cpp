@@ -10,6 +10,7 @@
 #include "ui/liquidglassmenu.h"
 #include "widgets/desktopwidget.h"
 #include "widgets/widgetgeometry.h"
+#include "widgets/systemresourcecard.h"
 #include <QMouseEvent>
 #include <QLineF>
 #include <QSignalBlocker>
@@ -127,11 +128,16 @@ NotificationPanel::NotificationPanel(NotificationStore *store,
     : ShellSurface("desktopNotificationCenter", true), m_store(store), m_catalog(catalog), m_menuBar(menuBar),
       m_action(std::move(action)) {
     setAccessibleName(QStringLiteral("通知中心"));
-    if (catalog)
-        connect(catalog, &ApplicationCatalog::changed, this, [this] { update(); });
-    connect(ShellPreferences::instance(), &ShellPreferences::changed, this, [this](const QString &key) {
-        if (key == "shell/iconStyle" || key == "shell/accent")
+    const auto refreshIcons = [this] {
+        m_noticeIcons.clear();
+        if (isVisible())
             update();
+    };
+    if (catalog)
+        connect(catalog, &ApplicationCatalog::changed, this, refreshIcons);
+    connect(ShellPreferences::instance(), &ShellPreferences::changed, this, [refreshIcons](const QString &key) {
+        if (key == "shell/iconStyle" || key == "shell/accent")
+            refreshIcons();
     });
     enableShapeInput();
     setDismissOnOutside(true);
@@ -314,9 +320,11 @@ void NotificationPanel::open(QScreen *target, const QRect &clockAnchor) {
     const int top = qBound(viewport.top(), barBottom + gap, viewport.bottom());
     const bool wasVisible = isVisible();
     finishHorizontalScroll(false);
+    m_presentationFrame.cancel();
     m_panelMotion.stop();
     m_closing = false;
     if (!wasVisible) {
+        setWindowOpacity(0.);
         m_scroll = 0;
         m_showOlderNotifications = false;
         m_presentation = 0;
@@ -337,16 +345,22 @@ void NotificationPanel::dismiss() {
         return;
     m_horizontalScrollEnd.stop();
     m_horizontalScroll = HorizontalScroll::None;
+    const bool swipingNotice = m_noticeSwipe.active;
     m_noticeSwipe = {};
+    if (swipingNotice) {
+        updateHitsAndGlass();
+        update();
+    }
     m_closing = true;
     animatePresentation(0);
 }
 
 void NotificationPanel::animatePresentation(qreal target) {
+    m_presentationFrame.cancel();
     m_panelMotion.stop();
     m_gesturePresentation.clear();
     const qreal displacement = m_presentation - target;
-    if ((qFuzzyIsNull(displacement) && qFuzzyIsNull(m_presentationVelocity))) {
+    if (qFuzzyIsNull(displacement)) {
         m_presentationVelocity = 0;
         applyPresentation(target);
         if (m_closing)
@@ -354,6 +368,11 @@ void NotificationPanel::animatePresentation(qreal target) {
         return;
     }
     m_presentationTarget = target;
+    // Keep useful momentum toward the destination, including on a gesture
+    // release. Reversing a toggle must not keep sliding toward the old target.
+    const qreal direction = displacement < 0 ? 1. : -1.;
+    m_presentationVelocity = direction * qBound(0., direction * m_presentationVelocity,
+                                                 groupSpringFastRate * qAbs(displacement));
     m_presentationSlow = (m_presentationVelocity + groupSpringFastRate * displacement)
         / (groupSpringFastRate - groupSpringSlowRate);
     m_presentationFast = displacement - m_presentationSlow;
@@ -361,6 +380,7 @@ void NotificationPanel::animatePresentation(qreal target) {
 }
 
 void NotificationPanel::animateGesturePresentation(qreal target) {
+    m_presentationFrame.cancel();
     m_panelMotion.stop();
     m_presentationTarget = target;
     m_gesturePresentation = {m_presentation};
@@ -389,12 +409,25 @@ void NotificationPanel::startPresentationClock(qreal seconds) {
         m_panelMotion.setCurrentTime(0);
     }
     m_panelMotion.start();
+    if (!hasCompleteFrame()) {
+        m_panelMotion.pause();
+        m_presentationFrame.wait(this, this, [this] {
+            setWindowOpacity(1.);
+            if (m_panelMotion.state() == QAbstractAnimation::Paused)
+                m_panelMotion.resume();
+        });
+    } else {
+        setWindowOpacity(1.);
+    }
 }
 
 void NotificationPanel::applyPresentation(qreal progress) {
+    const bool moved = presentationOffset(progress) != presentationOffset(m_presentation);
     m_presentation = progress;
-    updateHitsAndGlass();
-    update();
+    if (moved) {
+        updateHitsAndGlass();
+        update();
+    }
 }
 
 
@@ -413,7 +446,7 @@ void NotificationPanel::refreshCards() {
             if (!order.contains(source->instanceId()))
                 order.append(source->instanceId());
     m_cards.clear();
-    const QStringList names = {"电池", "天气", "时钟", "词典", "音乐", "倒数日", "自定义组件"};
+    const QStringList names = {"电池", "天气", "时钟", "词典", "音乐", "倒数日", "自定义组件", "系统监视"};
     const auto instances = ShellPreferences::instance()->value("shell/sidebar/instances").toMap();
     for (auto it = m_sidebarInstances.begin(); it != m_sidebarInstances.end();) {
         const auto spec = instances.value(it.key()).toMap();
@@ -425,6 +458,7 @@ void NotificationPanel::refreshCards() {
             ++it;
         }
     }
+    SystemResourceCard::Metrics metrics = 0;
     for (const QString &id : order) {
         DesktopWidget *source = nullptr;
         if (instances.contains(id)) {
@@ -432,12 +466,15 @@ void NotificationPanel::refreshCards() {
             if (!source) {
                 const auto spec = instances.value(id).toMap();
                 const int kind = spec.value("kind", -1).toInt();
-                if (kind < 0 || kind > int(DesktopWidget::CardKind::Custom))
+                if (kind < 0 || kind > int(DesktopWidget::CardKind::DiskMonitor))
                     continue;
                 source = DesktopWidget::createSidebarWidget(this, DesktopWidget::CardKind(kind), id,
                     spec.value("variant").toInt(), spec.value("definition").toString());
-                if (source)
+                if (source) {
+                    if (source->cardKind() == DesktopWidget::CardKind::SystemResources)
+                        source->setResourceStyle(spec.value("resourceStyle").toInt(), false);
                     m_sidebarInstances.insert(id, source);
+                }
             }
         } else {
             for (auto *desktopWidget : sources)
@@ -450,11 +487,18 @@ void NotificationPanel::refreshCards() {
             continue;
         const int span = WidgetGeometry::gridColumnSpan(source->cardKind(), source->cardVariant());
         source->refreshSidebarContent();
-        m_cards.append({id, names.value(int(source->cardKind())), source, span});
+        QString name = names.value(int(source->cardKind()));
+        if (DesktopWidget::isSystemMonitor(source->cardKind())) {
+            const auto metric = DesktopWidget::resourceMetric(source->cardKind());
+            name = SystemResourceCard::metricName(metric);
+            metrics |= SystemResourceCard::metricMask(metric);
+        }
+        m_cards.append({id, name, source, span});
     }
     setAnimationEnabled(std::any_of(m_cards.cbegin(), m_cards.cend(), [](const WidgetCard& card) {
         return card.source && card.source->animationEnabled();
     }));
+    SystemResourceCard::watch(this, isVisible() ? metrics : 0);
     setProperty("sidebarWidgetCount", m_cards.size());
     rebuild();
 }
@@ -473,7 +517,7 @@ bool NotificationPanel::saveSidebarWidgets(const QStringList &order, const QVari
 
 void NotificationPanel::addLibraryWidget(int encodedKind, const QString &definitionId, const QPoint &position) {
     const int kind = encodedKind / 100;
-    if (kind < 0 || kind > int(DesktopWidget::CardKind::Custom))
+    if (encodedKind < 0 || kind > int(DesktopWidget::CardKind::DiskMonitor))
         return;
     const auto cardKind = DesktopWidget::CardKind(kind);
     const int variant = WidgetGeometry::normalizedVariant(cardKind, encodedKind % 100);
@@ -812,11 +856,24 @@ qreal NotificationPanel::noticeHeight(const DesktopNotification &notice, qreal b
     QFont bodyFont = font();
     bodyFont.setPixelSize(13);
     bodyFont.setWeight(QFont::Normal);
+    if (m_noticeLayoutFont != bodyFont) {
+        m_noticeHeights.clear();
+        m_noticeLayoutFont = bodyFont;
+    }
+    const auto key = qMakePair(notice.body, qMax(1., bodyWidth));
+    if (const auto *heights = m_noticeHeights.object(key))
+        return expanded ? heights->second : heights->first;
+
     const QFontMetricsF metrics(bodyFont);
-    const QRectF bounds(0, 0, qMax(1., bodyWidth), 0);
-    const qreal height = metrics.boundingRect(bounds, Qt::TextWordWrap | Qt::TextWrapAnywhere,
-        notice.body).height();
-    return qMax(56, 40 + qMin(qCeil(height), qCeil((expanded ? 20 : 4) * metrics.lineSpacing())));
+    const QRectF bounds(0, 0, key.second, 0);
+    const int height = qCeil(metrics.boundingRect(bounds, Qt::TextWordWrap | Qt::TextWrapAnywhere,
+                                                  notice.body).height());
+    const auto cappedHeight = [height, &metrics](int lines) {
+        return qMax(56, 40 + qMin(height, qCeil(lines * metrics.lineSpacing())));
+    };
+    const auto heights = qMakePair(cappedHeight(4), cappedHeight(20));
+    m_noticeHeights.insert(key, new QPair<int, int>(heights));
+    return expanded ? heights.second : heights.first;
 }
 
 QRectF NotificationPanel::noticeDetailsButton(const QRectF &card) const {
@@ -999,9 +1056,10 @@ void NotificationPanel::updateHitsAndGlass() {
         addHit(clear, clearButtonId, clearButtonLabel, [this] { activateClearButton(m_headerClear); });
 
     const auto widgetViewport = widgetContentRect();
+    const auto noticeViewport = contentRect();
     for (const auto &row : std::as_const(m_rows)) {
         const bool widget = row.type == RowType::Widget || row.type == RowType::EditWidgets;
-        const auto viewport = widget ? widgetViewport : contentRect();
+        const auto &viewport = widget ? widgetViewport : noticeViewport;
         const QRectF r = displayRect(row);
         const QRectF hit = r.intersected(viewport);
         if (hit.isEmpty())
@@ -1284,6 +1342,12 @@ void NotificationPanel::ClearButton::reset() {
 
 void NotificationPanel::paintOverlay(QPainter &p) {
     p.setRenderHints(QPainter::Antialiasing | QPainter::SmoothPixmapTransform);
+    constexpr int iconSize = 32;
+    const int iconPixels = qCeil(iconSize * devicePixelRatioF());
+    if (iconPixels != m_noticeIconPixels) {
+        m_noticeIcons.clear();
+        m_noticeIconPixels = iconPixels;
+    }
     if (!m_notices.isEmpty()) {
         p.save();
         const qreal opacity = m_clearingAll ? 1 - m_removal.currentValue().toReal() : 1;
@@ -1323,8 +1387,14 @@ void NotificationPanel::paintOverlay(QPainter &p) {
             break;
         case RowType::Notice: {
             const auto &notice = m_notices[row.index];
-            p.drawImage(QRectF(r.x() + 13, r.center().y() - 16, 32, 32),
-                        ShellIcons::notificationIcon(notice, m_catalog));
+            const auto iconKey = qMakePair(notice.system ? notice.appId : QString{}, notice.icon.cacheKey());
+            auto *icon = m_noticeIcons.object(iconKey);
+            if (!icon) {
+                const auto artwork = ShellIcons::notificationIcon(notice, m_catalog);
+                icon = new QImage(artwork.scaled(iconPixels, iconPixels, Qt::IgnoreAspectRatio, Qt::SmoothTransformation));
+                m_noticeIcons.insert(iconKey, icon);
+            }
+            p.drawImage(QRectF(r.x() + 13, r.center().y() - iconSize / 2., iconSize, iconSize), *icon);
             const QDate date = notice.time.toLocalTime().date();
             const QDate today = QDate::currentDate();
             const auto localTime = notice.time.toLocalTime();
@@ -1440,14 +1510,8 @@ void NotificationPanel::updateDismissButtons() {
     m_dismissStart = m_dismissOpacity;
     if (!target.isEmpty() && !m_dismissStart.contains(target))
         m_dismissStart.insert(target, 0);
-    {
-        const QSignalBlocker configuring(&m_buttonFade);
-        m_buttonFade.setDuration(ShellMotion::duration("notificationPanel.buttonFadeMs"));
-        m_buttonFade.setStartValue(0.);
-        m_buttonFade.setEndValue(1.);
-        m_buttonFade.setCurrentTime(0);
-    }
-    m_buttonFade.start();
+    WindowTransitions::startOpacity(m_buttonFade, 0., 1.,
+        ShellMotion::duration("notificationPanel.buttonFadeMs"), m_buttonFade.easingCurve());
     update();
 }
 
@@ -1921,10 +1985,12 @@ void NotificationPanel::showEvent(QShowEvent *e) {
     ShellSurface::showEvent(e);
 }
 void NotificationPanel::hideEvent(QHideEvent *e) {
+    SystemResourceCard::watch(this, 0);
     DesktopWidget::closeSidebarLibrary(this);
     m_refresh.stop();
     m_horizontalScrollEnd.stop();
     m_horizontalScroll = HorizontalScroll::None;
+    m_presentationFrame.cancel();
     m_panelMotion.stop();
     m_gesturePresentation.clear();
     m_presentationVelocity = 0;
@@ -1948,6 +2014,8 @@ void NotificationPanel::hideEvent(QHideEvent *e) {
     m_removalFooterTarget = {};
     m_clearingAll = false;
     m_notices.clear();
+    m_noticeHeights.clear();
+    m_noticeIcons.clear();
     m_rows.clear();
     m_dismissTarget.clear();
     m_dismissOpacity.clear();
@@ -2058,6 +2126,37 @@ void NotificationPanel::contextMenuEvent(QContextMenuEvent *e) {
                 }
                 menu->addSeparator();
             }
+            if (source->cardKind() == DesktopWidget::CardKind::SystemResources) {
+                menu->addAction(QStringLiteral("显示样式"))->setEnabled(false);
+                for (int style = 0; style < SystemResourceCard::styleCount; ++style) {
+                    auto* choice = menu->addAction(SystemResourceCard::styleName(style));
+                    choice->setCheckable(true);
+                    choice->setChecked(source->resourceStyle() == style);
+                    connect(choice, &QAction::triggered, menu, [this, source, style] {
+                        if (!source)
+                            return;
+                        if (source->isSidebarOnly()) {
+                            auto* prefs = ShellPreferences::instance();
+                            auto instances = prefs->value("shell/sidebar/instances").toMap();
+                            auto spec = instances.value(source->instanceId()).toMap();
+                            if (spec.isEmpty())
+                                return;
+                            spec.insert("resourceStyle", style);
+                            instances.insert(source->instanceId(), spec);
+                            if (!prefs->setValue("shell/sidebar/instances", instances))
+                                return;
+                        }
+                        const QPointer<NotificationPanel> host(this);
+                        source->setResourceStyle(style, true, [host] {
+                            if (host && host->isVisible())
+                                host->update();
+                        });
+                        if (!source->isSidebarOnly())
+                            source->saveConfiguration();
+                    });
+                }
+                menu->addSeparator();
+            }
             break;
         }
         for (int direction : {-1, 1})
@@ -2082,5 +2181,5 @@ void NotificationPanel::contextMenuEvent(QContextMenuEvent *e) {
         add(QStringLiteral("连接系统通知…"), [this] { m_store->connectSystem(); });
     add(QStringLiteral("Windows 通知中心"), [] { SystemControls::openNotificationCenter(); });
     add(QStringLiteral("通知设置…"), [this] { m_action("settings:Notifications"); });
-    menu->popup(e->globalPos());
+    menu->popupContext(e);
 }

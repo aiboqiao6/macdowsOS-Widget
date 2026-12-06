@@ -99,7 +99,7 @@ class DockWindow final : public ShellSurface {
     void open(int index, bool fresh = false);
     void activateWindow(quintptr id, const QString &dockItemId);
     void menu(int index, const QPoint &position);
-    void popupMenu(const QRect &anchor);
+    void popupMenu(const QRect &anchor, const QRect &contextAnchor);
     void updateAutoHide();
     void refreshTrashState();
     void setTrashFull(bool full);
@@ -107,9 +107,9 @@ class DockWindow final : public ShellSurface {
     qreal autoHideTravel() const;
     void startLaunchBounce(const QString &appId, bool deferUntilTile = false);
     void cancelLaunchBounce(const QString &appId);
-    static qreal launchBounceFraction(qint64 elapsedMs);
+    static qreal launchBounceFraction(qreal elapsedMs);
     static qreal launchBounceHeight(qreal tileSize);
-    static qreal attentionBounceFraction(qint64 elapsedMs);
+    static qreal attentionBounceFraction(qreal elapsedMs);
     void beginAttention(quintptr window);
     void acknowledgeAttention(quintptr window);
     bool updateAttention();

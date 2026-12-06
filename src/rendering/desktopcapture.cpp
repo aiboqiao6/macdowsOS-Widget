@@ -359,6 +359,23 @@ bool graphicsCaptureReady() {
     return supported;
 }
 
+struct CaptureWindowIdentity {
+    DWORD thread = 0;
+    DWORD process = 0;
+
+    static CaptureWindowIdentity read(HWND window) {
+        CaptureWindowIdentity identity;
+        identity.thread = GetWindowThreadProcessId(window, &identity.process);
+        return identity;
+    }
+
+    bool operator==(const CaptureWindowIdentity &other) const {
+        return thread == other.thread && process == other.process;
+    }
+
+    bool operator!=(const CaptureWindowIdentity &other) const { return !(*this == other); }
+};
+
 // 每个下层窗口复用一个 WGC 捕获流，读取最新完成帧，避免反复创建设备和会话。
 class WindowCaptureStream final {
     struct CapturedFrame {
@@ -389,8 +406,9 @@ class WindowCaptureStream final {
     };
 
   public:
-    explicit WindowCaptureStream(HWND window, std::shared_ptr<FrameNotifications> notifications)
-        : m_window(window), m_notifications(std::move(notifications)) {
+    WindowCaptureStream(HWND window, CaptureWindowIdentity identity,
+                        std::shared_ptr<FrameNotifications> notifications)
+        : m_window(window), m_identity(identity), m_notifications(std::move(notifications)) {
         try {
             initialize();
         } catch (...) {
@@ -429,6 +447,7 @@ class WindowCaptureStream final {
         return m_state->failed;
     }
 
+    CaptureWindowIdentity identity() const { return m_identity; }
     bool hasFrame() const { return !m_lastImage.pixels.isNull(); }
     std::chrono::steady_clock::time_point lastUsed() const { return m_lastUsed; }
 
@@ -507,9 +526,12 @@ class WindowCaptureStream final {
         } catch (const winrt::hresult_error &error) {
             itemResult = error.code();
         }
-        if (FAILED(itemResult) || !m_item) {
+        if (FAILED(itemResult) || !m_item || !validWindow()) {
             m_item = nullptr;
-            logCaptureFailure("create-item", id, quint32(itemResult));
+            if (m_identity == CaptureWindowIdentity::read(m_window))
+                logCaptureFailure("create-item", id, quint32(itemResult));
+            else
+                logCaptureFailure("source-closed-during-create", id, quint32(itemResult));
             return;
         }
         const HRESULT sizeResult = captureAbi(m_item)->get_Size(winrt::put_abi(m_size));
@@ -611,7 +633,8 @@ class WindowCaptureStream final {
     }
 
     bool validWindow() const {
-        return NativeWindows::isCaptureCandidate(reinterpret_cast<WId>(m_window));
+        return m_identity.thread && NativeWindows::isCaptureCandidate(reinterpret_cast<WId>(m_window))
+            && m_identity == CaptureWindowIdentity::read(m_window);
     }
 
     bool ensureSize() {
@@ -809,6 +832,7 @@ class WindowCaptureStream final {
     }
 
     HWND m_window = nullptr;
+    CaptureWindowIdentity m_identity;
     std::shared_ptr<FrameNotifications> m_notifications;
     qint64 m_lastTimestamp = -1;
     QRect m_lastWindowBounds;
@@ -843,19 +867,21 @@ using WindowCaptureStreams = QHash<WId, std::shared_ptr<WindowCaptureStream>>;
 
 class CaptureRetryDelays {
 public:
-    bool allows(WId id) {
+    bool allows(WId id, CaptureWindowIdentity identity) {
         std::lock_guard lock(m_mutex);
         const auto *failure = m_failures.object(id);
-        return !failure || std::chrono::steady_clock::now() >= failure->retryAfter;
+        return !failure || failure->identity != identity
+            || std::chrono::steady_clock::now() >= failure->retryAfter;
     }
 
-    void failed(WId id) {
-        if (!NativeWindows::isCaptureCandidate(id))
+    void failed(WId id, CaptureWindowIdentity identity) {
+        if (identity != CaptureWindowIdentity::read(reinterpret_cast<HWND>(id))
+            || !NativeWindows::isCaptureCandidate(id))
             return;
         std::lock_guard lock(m_mutex);
         const auto *previous = m_failures.object(id);
-        const int seconds = previous ? std::min(previous->seconds * 2, 8) : 1;
-        m_failures.insert(id, new Failure{std::chrono::steady_clock::now()
+        const int seconds = previous && previous->identity == identity ? std::min(previous->seconds * 2, 8) : 1;
+        m_failures.insert(id, new Failure{identity, std::chrono::steady_clock::now()
             + std::chrono::seconds(seconds), seconds});
     }
 
@@ -866,6 +892,7 @@ public:
 
 private:
     struct Failure {
+        CaptureWindowIdentity identity;
         std::chrono::steady_clock::time_point retryAfter;
         int seconds;
     };
@@ -897,7 +924,7 @@ void pruneWindowCaptureStreams() {
         const auto &stream = it.value();
         if (!stream->valid() || now - stream->lastUsed() > std::chrono::seconds(2)) {
             if (stream->failed())
-                captureRetryDelays().failed(it.key());
+                captureRetryDelays().failed(it.key(), stream->identity());
             it = streams.erase(it);
         } else {
             ++it;
@@ -908,16 +935,24 @@ void pruneWindowCaptureStreams() {
 CapturedWindowImage
 captureWindowGraphics(HWND window, const QRect &windowBounds, const QRect &requestedBounds,
                       const QSize &outputSize,
-                      const std::shared_ptr<FrameNotifications> &notifications) {
+                      const std::shared_ptr<FrameNotifications> &notifications,
+                      CaptureWindowIdentity expected = {}) {
     try {
-        if (!NativeWindows::isCaptureCandidate(reinterpret_cast<WId>(window)) ||
-            !graphicsCaptureReady())
+        const auto identity = CaptureWindowIdentity::read(window);
+        if (!identity.thread || (expected.thread && expected != identity)
+            || !NativeWindows::isCaptureCandidate(reinterpret_cast<WId>(window)) || !graphicsCaptureReady())
             return {};
         auto &streams = windowCaptureStreams();
         const WId id = reinterpret_cast<WId>(window);
         auto stream = streams.value(id);
+        if (stream && (stream->identity() != identity || !stream->valid())) {
+            if (stream->failed())
+                captureRetryDelays().failed(id, stream->identity());
+            streams.remove(id);
+            stream.reset();
+        }
         if (!stream) {
-            if (!captureRetryDelays().allows(id))
+            if (!captureRetryDelays().allows(id, identity))
                 return {};
             if (streams.size() >= 8) {
                 auto oldest = streams.begin();
@@ -926,15 +961,17 @@ captureWindowGraphics(HWND window, const QRect &windowBounds, const QRect &reque
                         oldest = it;
                 streams.erase(oldest);
             }
-            stream = std::make_shared<WindowCaptureStream>(window, notifications);
+            stream = std::make_shared<WindowCaptureStream>(window, identity, notifications);
             if (!stream->valid()) {
-                captureRetryDelays().failed(id);
+                captureRetryDelays().failed(id, identity);
                 return {};
             }
             streams.insert(id, stream);
         }
         const bool firstFrame = !stream->hasFrame();
         auto image = stream->latestImage(windowBounds, requestedBounds, outputSize);
+        if (identity != CaptureWindowIdentity::read(window))
+            return {};
         if (firstFrame && !image.pixels.isNull())
             captureRetryDelays().receivedFrame(id);
         return image;
@@ -969,7 +1006,7 @@ reconstructTarget(QImage &image, const QVector<CapturePart> &parts, WId target,
             projected += projectToCapture(lower.bounds, part);
         if (projected.isEmpty())
             continue;
-        if (lower.excluded)
+        if (lower.excluded || lower.managedDesktopItems)
             continue;
         const QRegion paintRegion = projected & remaining;
         if (paintRegion.isEmpty())
@@ -993,12 +1030,13 @@ reconstructTarget(QImage &image, const QVector<CapturePart> &parts, WId target,
         // 纯黑和纯白都是有效画面，不能据此判定 WGC 失败并替换为旧帧。
         if (captured.pixels.isNull()) {
             // Keep looking for a capturable desktop host.
-            if (!lower.desktop)
+            if (!lower.desktop && lower.opaque)
                 remaining -= paintRegion;
             continue;
         }
         QPainter painter(&image);
         painter.setRenderHint(QPainter::SmoothPixmapTransform, true);
+        QRegion painted;
         for (const CapturePart &part : parts) {
             const QRect source = lower.bounds.intersected(targetBounds).intersected(part.source);
             if (source.isEmpty())
@@ -1012,12 +1050,51 @@ reconstructTarget(QImage &image, const QVector<CapturePart> &parts, WId target,
                                      qMax(1, qRound(source.width() * wx)),
                                      qMax(1, qRound(source.height() * wy)));
             const QRect clippedSource = windowSource.intersected(captured.pixels.rect());
-            if (!clippedSource.isEmpty())
+            if (clippedSource.isEmpty())
+                continue;
+            if (lower.desktop) {
+                // Some desktop hosts return a transparent frame while a wallpaper player
+                // underneath continues to render. Keep those pixels open for lower sources.
+                bool opaqueSource = true;
+                for (int y = clippedSource.top(); y <= clippedSource.bottom() && opaqueSource; ++y) {
+                    const auto* row = reinterpret_cast<const QRgb*>(captured.pixels.constScanLine(y));
+                    opaqueSource = std::all_of(row + clippedSource.left(), row + clippedSource.right() + 1,
+                                               [](QRgb pixel) { return qAlpha(pixel) == 255; });
+                }
+                if (opaqueSource) {
+                    painter.drawImage(destination, captured.pixels, clippedSource);
+                    painted |= (paintRegion & destination);
+                    continue;
+                }
+                const QImage pixels = captured.pixels.copy(clippedSource).scaled(
+                    destination.size(), Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
+                if (pixels.isNull())
+                    continue;
+                QList<QRect> runs;
+                for (int y = 0; y < pixels.height(); ++y) {
+                    const auto* line = reinterpret_cast<const QRgb*>(pixels.constScanLine(y));
+                    for (int x = 0; x < pixels.width();) {
+                        const int first = x;
+                        const bool opaque = qAlpha(line[x]) == 255;
+                        while (++x < pixels.width() && (qAlpha(line[x]) == 255) == opaque) {}
+                        if (opaque)
+                            runs.append(QRect(destination.x() + first, destination.y() + y, x - first, 1));
+                    }
+                }
+                QRegion solid;
+                solid.setRects(runs.constData(), int(runs.size()));
+                solid &= paintRegion;
+                painter.setClipRegion(solid);
+                painter.drawImage(destination.topLeft(), pixels);
+                painted |= solid;
+            } else {
                 painter.drawImage(destination, captured.pixels, clippedSource);
+                painted |= (paintRegion & destination);
+            }
         }
         painter.end();
-        result.valid |= paintRegion;
-        remaining -= paintRegion;
+        result.valid |= painted;
+        remaining -= painted;
     }
 #else
     Q_UNUSED(parts);
@@ -1040,6 +1117,8 @@ Plan capturePlan(const QVector<CapturePart> &parts, const QSize &size, WId targe
         const auto &window = stack.at(i);
         // A screen grab contains excluded windows. Reconstruction, on the
         // other hand, never captures them and obtains the lower pixels directly.
+        if (targetIndex >= 0 && window.managedDesktopItems)
+            continue;
         if (window.excluded) {
             if (targetIndex < 0)
                 for (const auto &part : parts)
@@ -1253,7 +1332,8 @@ class CaptureWorker final : public QObject {
             bool relevant = false;
             for (WId source : sources) {
                 const int sourceIndex = NativeWindows::indexOf(stack, source);
-                if (sourceIndex < 0 || sourceIndex <= targetIndex || stack.at(sourceIndex).excluded)
+                if (sourceIndex < 0 || sourceIndex <= targetIndex || stack.at(sourceIndex).excluded
+                    || stack.at(sourceIndex).managedDesktopItems)
                     continue;
                 for (const auto &part : listener.parts)
                     if (part.source.intersects(stack.at(sourceIndex).bounds)) {
@@ -1281,26 +1361,27 @@ QPointer<CaptureWorker> &captureWorkerInstance() {
 void DesktopCapture::requestWindowImage(WId source, const QRect &visibleBounds, QObject *context,
                                         std::function<void(QImage)> completed) {
 #ifdef Q_OS_WIN
+    const auto window = reinterpret_cast<HWND>(source);
+    const auto identity = CaptureWindowIdentity::read(window);
+    if (visibleBounds.isEmpty() || !identity.thread || !NativeWindows::isCaptureCandidate(source)) {
+        QTimer::singleShot(0, context, [completed = std::move(completed)] { completed({}); });
+        return;
+    }
     auto &worker = captureWorkerInstance();
     if (!worker)
         worker = new CaptureWorker(qApp);
     worker->noteRequest();
     const QPointer<QObject> receiver(context);
-    DWORD process = 0;
-    const auto window = reinterpret_cast<HWND>(source);
-    const DWORD thread = GetWindowThreadProcessId(window, &process);
     auto *owner = worker.data();
-    owner->pool.start(QRunnable::create([owner, receiver, source, window, visibleBounds, thread, process,
+    owner->pool.start(QRunnable::create([owner, receiver, source, window, visibleBounds, identity,
                                          notifications = worker->notifications,
                                          completed = std::move(completed)] {
         QImage pixels;
-        DWORD currentProcess = 0;
-        if (thread && GetWindowThreadProcessId(window, &currentProcess) == thread &&
-            currentProcess == process) {
+        if (identity == CaptureWindowIdentity::read(window)) {
             // WGC pixels are aligned to DWM's visible frame rather than GetWindowRect.
             const QRect frame = NativeWindows::visibleFrameBounds(source);
-            if (!visibleBounds.isEmpty() && frame.contains(visibleBounds)) {
-                auto image = captureWindowGraphics(window, frame, visibleBounds, {}, notifications);
+            if (frame.contains(visibleBounds)) {
+                auto image = captureWindowGraphics(window, frame, visibleBounds, {}, notifications, identity);
                 if (image.desktopBounds == visibleBounds)
                     pixels = std::move(image.pixels);
             }

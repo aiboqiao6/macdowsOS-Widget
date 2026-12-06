@@ -20,6 +20,7 @@
 #include <QtMath>
 #include <algorithm>
 #include <cmath>
+#include <memory>
 #include <utility>
 #ifdef Q_OS_WIN
 #include <qt_windows.h>
@@ -30,12 +31,15 @@ constexpr qreal kPi = 3.14159265358979323846;
 constexpr int kGenieTileInset = 4;
 constexpr int stageRestoreStyle = 4;
 constexpr int stageExitStyle = 5;
+constexpr int maximizeStyle = 6;
 constexpr int stageRestoreMs = DesktopWindowMotion::stageSpringSettlingMs;
 constexpr qreal stageSpringResponse = .38;
 
 int windowMotionDuration(int style) {
     if (style == stageRestoreStyle || style == stageExitStyle)
-        return stageRestoreMs;
+        return ShellMotion::duration("motion.windowOpenMs") > 0 ? stageRestoreMs : 0;
+    if (style == maximizeStyle)
+        return ShellMotion::duration("motion.windowOpenMs");
     return ShellMotion::duration(style == DesktopWindowMotion::Genie ? "motion.genieMs" : "motion.minimizeMs");
 }
 
@@ -157,46 +161,65 @@ QRectF genieThumbnailStrip(const QList<GenieRow> &mesh, qreal upper, qreal lower
 }
 
 QImage rasterizeGenie(const QImage &image, QList<GenieRow> mesh, qreal scale, QRect &bounds) {
-    QRectF extent;
+    if (image.isNull() || mesh.size() < 2 || mesh.front().y >= mesh.back().y || scale <= 0)
+        return {};
+    qreal minLeft = mesh.front().left;
+    qreal maxRight = mesh.front().right;
+    for (const auto &row : std::as_const(mesh)) {
+        minLeft = qMin(minLeft, row.left);
+        maxRight = qMax(maxRight, row.right);
+    }
+    bounds = QRectF(QPointF(minLeft * scale, mesh.front().y * scale),
+                    QPointF(maxRight * scale, mesh.back().y * scale)).toAlignedRect();
+    if (bounds.isEmpty())
+        return {};
+    // Supersample the deforming edge while keeping the largest frames within a bounded raster budget.
+    const int samples = qint64(bounds.width()) * bounds.height() <= 1200000 ? 2 : 1;
+    const QRect pixelBounds(bounds.topLeft() * samples, bounds.size() * samples);
+    scale *= samples;
     for (auto &row : mesh) {
         row.y *= scale;
         row.left *= scale;
         row.right *= scale;
-        const QRectF band(row.left, row.y, row.right - row.left, 1);
-        extent = extent.united(band);
     }
-    bounds = extent.toAlignedRect();
-    if (bounds.isEmpty())
-        return {};
     // Sample a single image across the mesh, then apply one subpixel contour.
     // Adjacent scanlines share the source coordinate system.
-    QImage raster(bounds.size(), QImage::Format_ARGB32_Premultiplied);
+    QImage raster(pixelBounds.size(), QImage::Format_ARGB32_Premultiplied);
     if (raster.isNull())
         return {};
     raster.fill(Qt::transparent);
     QPainter imagePainter(&raster);
     imagePainter.setRenderHint(QPainter::SmoothPixmapTransform);
-    imagePainter.translate(-bounds.topLeft());
+    imagePainter.translate(-pixelBounds.topLeft());
     const qreal height = mesh.back().y - mesh.front().y;
-    const qreal step = image.height() / height;
+    // Prefilter in the compressed direction so thin source detail doesn't
+    // flicker between the scanlines as the window approaches the Dock.
+    const int filteredHeight = qMax(1, qCeil(height * 2));
+    const QImage filtered = image.height() > filteredHeight
+        ? image.scaled(image.width(), filteredHeight, Qt::IgnoreAspectRatio, Qt::SmoothTransformation) : image;
+    const qreal step = filtered.height() / height;
     qsizetype index = 1;
-    for (int y = bounds.top(); y <= bounds.bottom(); ++y) {
+    for (int y = pixelBounds.top(); y <= pixelBounds.bottom(); ++y) {
         const qreal center = y + .5;
         while (index + 1 < mesh.size() && center > mesh[index].y)
             ++index;
         const auto &a = mesh[index - 1];
         const auto &b = mesh[index];
         const qreal mix = qBound(0., (center - a.y) / (b.y - a.y), 1.);
-        const qreal left = qFloor(a.left + (b.left - a.left) * mix);
-        const qreal right = qCeil(a.right + (b.right - a.right) * mix);
+        const qreal left = a.left + (b.left - a.left) * mix;
+        const qreal right = a.right + (b.right - a.right) * mix;
+        // Extend the source across the whole scanline edge before applying fractional coverage.
+        const qreal span = b.y - a.y;
+        const qreal leftEdge = qFloor(left - .5 * qAbs(b.left - a.left) / span);
+        const qreal rightEdge = qCeil(right + .5 * qAbs(b.right - a.right) / span);
         const qreal sourceTop = qMax(0., (y - mesh.front().y) * step);
-        const qreal sourceBottom = qMin(qreal(image.height()), (y + 1 - mesh.front().y) * step);
-        if (sourceBottom > sourceTop && right > left)
-            imagePainter.drawImage(QRectF(left, y, right - left, 1), image,
-                                   QRectF(0, sourceTop, image.width(), sourceBottom - sourceTop));
+        const qreal sourceBottom = qMin(qreal(filtered.height()), (y + 1 - mesh.front().y) * step);
+        if (sourceBottom > sourceTop && rightEdge > leftEdge)
+            imagePainter.drawImage(QRectF(leftEdge, y, rightEdge - leftEdge, 1), filtered,
+                                   QRectF(0, sourceTop, filtered.width(), sourceBottom - sourceTop));
     }
     QPainterPath outside;
-    outside.addRect(bounds);
+    outside.addRect(pixelBounds);
     QPainterPath contour;
     contour.moveTo(mesh.front().left, mesh.front().y);
     for (const auto &row : std::as_const(mesh))
@@ -209,12 +232,15 @@ QImage rasterizeGenie(const QImage &image, QList<GenieRow> mesh, qreal scale, QR
     imagePainter.setCompositionMode(QPainter::CompositionMode_DestinationOut);
     imagePainter.fillPath(outside, Qt::black);
     imagePainter.end();
-    return raster;
+    return samples == 1 ? raster
+        : raster.scaled(bounds.size(), Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
 }
 
 class StageNativeTransition final : public QTimer {
 public:
-    static void begin(HWND window, bool minimized) {
+    enum class Target { Minimized, Restored, Maximized };
+
+    static void begin(HWND window, Target target) {
         auto *transition = active().value(window);
         if (transition && !transition->isCurrent()) {
             delete transition;
@@ -222,23 +248,32 @@ public:
         }
         if (!transition) {
             BOOL previous = FALSE;
-            if (FAILED(DwmGetWindowAttribute(window, DWMWA_TRANSITIONS_FORCEDISABLED, &previous, sizeof(previous))))
-                previous = FALSE;
+            if (FAILED(DwmGetWindowAttribute(window, DWMWA_TRANSITIONS_FORCEDISABLED, &previous, sizeof(previous)))) {
+                const auto *widget = QWidget::find(reinterpret_cast<WId>(window));
+                previous = widget && widget->property("nativeWindowMotionDisabled").toBool();
+            }
             const BOOL disabled = TRUE;
             const bool suppressed = SUCCEEDED(DwmSetWindowAttribute(
                 window, DWMWA_TRANSITIONS_FORCEDISABLED, &disabled, sizeof(disabled)));
             transition = new StageNativeTransition(window, previous, suppressed);
             active().insert(window, transition);
         }
-        transition->m_minimized = minimized;
+        transition->m_target = target;
         transition->m_started.restart();
         transition->start();
     }
 
-    static bool restorePending(HWND window) {
+    static bool pending(HWND window, Target target) {
         const auto *transition = active().value(window);
-        return transition && !transition->m_minimized && transition->isCurrent();
+        return transition && transition->m_target == target && transition->isCurrent();
     }
+
+#ifdef QT_TESTLIB_LIB
+    static bool minimizeSuppressed(HWND window) {
+        const auto *transition = active().value(window);
+        return transition && transition->m_target == Target::Minimized && transition->m_suppressed && transition->isCurrent();
+    }
+#endif
 
     ~StageNativeTransition() override { release(); }
 
@@ -251,12 +286,18 @@ private:
             const auto elapsed = m_started.elapsed();
             // Cross-thread requests need time to reach the owner and the compositor.
             if (!isCurrent() || elapsed >= 1000
-                || (elapsed >= 64 && (IsIconic(m_window) != FALSE) == m_minimized)) {
+                || (elapsed >= 64 && targetReached())) {
                 stop();
                 release();
                 deleteLater();
             }
         });
+    }
+
+    bool targetReached() const {
+        if (m_target == Target::Maximized)
+            return IsZoomed(m_window);
+        return (IsIconic(m_window) != FALSE) == (m_target == Target::Minimized);
     }
 
     void release() {
@@ -283,7 +324,52 @@ private:
     DWORD m_process = 0;
     DWORD m_thread = 0;
     QElapsedTimer m_started;
-    bool m_minimized = false;
+    Target m_target = Target::Restored;
+};
+
+class StageMotionBadge final : public QWidget {
+public:
+    StageMotionBadge(QWidget *owner, const QImage &icon)
+        : QWidget(owner, Qt::Tool | Qt::FramelessWindowHint | Qt::NoDropShadowWindowHint
+                         | Qt::WindowTransparentForInput | Qt::WindowDoesNotAcceptFocus
+                         | Qt::WindowStaysOnTopHint),
+          m_icon(icon.isNull() ? QImage(QStringLiteral(":/desktop/application.png")) : icon) {
+        setObjectName(QStringLiteral("desktopStageMotionBadge"));
+        setProperty("windowTransitionsExcluded", true);
+        setAttribute(Qt::WA_TranslucentBackground);
+        setAttribute(Qt::WA_ShowWithoutActivating);
+        m_id = winId();
+        NativeWindows::registerGlassWindow(m_id);
+    }
+
+    ~StageMotionBadge() override { NativeWindows::unregisterGlassWindow(m_id); }
+
+    void present(const QRect &bounds, qreal opacity) {
+        if (geometry() != bounds)
+            setGeometry(bounds);
+        if (m_opacity != opacity) {
+            m_opacity = opacity;
+            update();
+        }
+    }
+
+    void raiseAboveMotionWindows() {
+        if (isVisible())
+            SetWindowPos(reinterpret_cast<HWND>(m_id), HWND_TOPMOST, 0, 0, 0, 0,
+                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+    }
+
+private:
+    void paintEvent(QPaintEvent *) override {
+        QPainter painter(this);
+        painter.setRenderHint(QPainter::SmoothPixmapTransform);
+        painter.setOpacity(m_opacity);
+        painter.drawImage(rect(), m_icon);
+    }
+
+    QImage m_icon;
+    qreal m_opacity = 1.;
+    WId m_id = 0;
 };
 
 class MinimizeFrame final : public QWidget {
@@ -353,18 +439,62 @@ class MinimizeFrame final : public QWidget {
                     return;
                 }
             }
+            if ((isStageExit() || isStageRestore()) && !isRestoring()) {
+                // Keep the last compositor frame until the strip can draw its tile and badge.
+                m_stageLanded = true;
+                const qreal refresh = screen() ? screen()->refreshRate() : 60.;
+                QTimer::singleShot(qCeil(2000. / qMax(30., refresh)), this, &QObject::deleteLater);
+                return;
+            }
             deleteLater();
         });
     }
     ~MinimizeFrame() override {
-        for (const auto thumbnail : m_thumbnails)
-            DwmUnregisterThumbnail(thumbnail);
+        for (const auto &thumbnail : m_thumbnails)
+            DwmUnregisterThumbnail(thumbnail.handle);
         NativeWindows::unregisterGlassWindow(m_id);
     }
     HWND source() const { return m_source; }
     bool isStageRestore() const { return m_style == stageRestoreStyle; }
     bool isStageExit() const { return m_style == stageExitStyle; }
-    bool hasPendingStageRestore() const { return isStageRestore() && bool(m_restore); }
+    bool stagePreviewInFlight() const { return (isStageExit() || isStageRestore()) && !m_stageLanded && isVisible(); }
+    bool isMaximizing() const { return m_style == maximizeStyle; }
+    bool isRunningForward(int style) const {
+        return m_style == style && m_animation.state() == QAbstractAnimation::Running &&
+            m_animation.direction() == QAbstractAnimation::Forward;
+    }
+    void finishRestoreOnCancel() { m_finishRestoreOnCancel = true; }
+    bool mustFinishRestoreOnCancel() const { return m_finishRestoreOnCancel; }
+    void raiseStageBadge() {
+        if (m_stageBadge)
+            m_stageBadge->raiseAboveMotionWindows();
+    }
+    void releaseLandedBadge() {
+        if (m_stageLanded && m_stageBadge)
+            m_stageBadge->hide();
+    }
+    void prepareMaximize(std::function<void()> complete) { m_restore = std::move(complete); }
+    bool hasPendingStageRestore() const { return (isStageRestore() || isStageExit()) && bool(m_restore); }
+    bool stagePreviewExpanding() const {
+        return (isStageRestore() || isStageExit()) && isRestoring();
+    }
+
+    bool returnToStrip() {
+        if (!hasPendingStageRestore() || !sourceIsCurrent()
+            || m_animation.state() != QAbstractAnimation::Running)
+            return false;
+        m_restore = {};
+        m_animation.setDirection(QAbstractAnimation::Forward);
+        return true;
+    }
+
+    bool resumeStageRestore(const std::function<void()> &restore) {
+        if ((!isStageRestore() && !isStageExit()) || !sourceIsCurrent()
+            || m_animation.state() != QAbstractAnimation::Running)
+            return false;
+        prepareRestore(restore);
+        return true;
+    }
     bool isRestoring() const { return m_animation.direction() == QAbstractAnimation::Backward; }
 
     void prepareRestore(std::function<void()> restore) {
@@ -388,8 +518,9 @@ class MinimizeFrame final : public QWidget {
             restore();
     }
 
-    void setStagePreview(QList<DesktopWindowMotion::StagePreviewSlice> preview) {
+    void setStagePreview(QList<DesktopWindowMotion::StagePreviewSlice> preview, const QImage &icon) {
         m_stagePreview = std::move(preview);
+        m_stageBadge = std::make_unique<StageMotionBadge>(this, icon);
     }
 
     void useGenieImage(QImage image) {
@@ -398,15 +529,10 @@ class MinimizeFrame final : public QWidget {
         QTransform rotation(m_towardsDock.m11(), m_towardsDock.m12(), 0,
                             m_towardsDock.m21(), m_towardsDock.m22(), 0, 0, 0, 1);
         m_genieImage = image.transformed(rotation).convertToFormat(QImage::Format_ARGB32_Premultiplied);
-        for (const auto thumbnail : std::as_const(m_thumbnails))
-            DwmUnregisterThumbnail(thumbnail);
+        for (const auto &thumbnail : std::as_const(m_thumbnails))
+            DwmUnregisterThumbnail(thumbnail.handle);
         m_thumbnails.clear();
         update();
-    }
-
-    void refreshGenieAtStart(QImage pixels) {
-        if (m_progress < .15 && !isRestoring())
-            useGenieImage(std::move(pixels));
     }
 
     bool start(bool requestMinimize) {
@@ -421,10 +547,12 @@ class MinimizeFrame final : public QWidget {
         }
         if (isStageRestore() || isStageExit()) {
             SIZE source{};
-            if (FAILED(DwmQueryThumbnailSourceSize(m_thumbnails.front(), &source))
+            if (FAILED(DwmQueryThumbnailSourceSize(m_thumbnails.front().handle, &source))
                 || source.cx <= 0 || source.cy <= 0)
                 return false;
             m_stageSourceSize = QSize(source.cx, source.cy);
+            if (m_stagePreview.size() == 1 && m_stagePreview.first().source.isEmpty())
+                m_stagePreview.first().source = QRectF(QPointF(), m_stageSourceSize);
             while (m_thumbnails.size() < m_stagePreview.size())
                 if (!registerThumbnail())
                     return false;
@@ -434,12 +562,17 @@ class MinimizeFrame final : public QWidget {
             return false;
         }
         show();
+        if (m_stageBadge)
+            m_stageBadge->show();
         if (requestMinimize) {
-            const bool requested = isStageExit()
-                ? DesktopWindowMotion::setStageWindowMinimized(reinterpret_cast<WId>(m_source), true)
-                : ShowWindowAsync(m_source, SW_MINIMIZE) != FALSE;
-            if (!requested && isStageExit())
-                return false;
+            if (isStageExit()) {
+                if (!DesktopWindowMotion::setStageWindowMinimized(reinterpret_cast<WId>(m_source), true))
+                    return false;
+            } else {
+                StageNativeTransition::begin(m_source, StageNativeTransition::Target::Minimized);
+                if (!ShowWindowAsync(m_source, SW_MINIMIZE))
+                    return false;
+            }
         }
         m_animation.start();
         return true;
@@ -463,8 +596,11 @@ class MinimizeFrame final : public QWidget {
             mesh.front().right == mesh.back().right) {
             const QRectF destination(QPointF(mesh.front().left, mesh.front().y),
                                      QPointF(mesh.back().right, mesh.back().y));
-            painter.drawImage(destination, m_genieImage);
-            return;
+            const QRectF pixels(destination.topLeft() * scale, destination.size() * scale);
+            if (pixels == QRectF(pixels.toAlignedRect())) {
+                painter.drawImage(destination, m_genieImage);
+                return;
+            }
         }
 
         QRect bounds;
@@ -478,7 +614,9 @@ class MinimizeFrame final : public QWidget {
     bool restoreNeedsHandoff() {
         if (!sourceIsCurrent())
             return false;
-        if (!isStageRestore())
+        if (isMaximizing())
+            return !IsIconic(m_source) && !IsZoomed(m_source);
+        if (!isStageRestore() && !isStageExit())
             return IsIconic(m_source);
         RECT bounds{};
         DWORD cloaked = 0;
@@ -503,7 +641,7 @@ class MinimizeFrame final : public QWidget {
 
     qreal opacity(qreal progress) const {
         // Genie warps the compositor surface until its final ordering transaction.
-        if (isStageRestore() || isStageExit() || m_style == DesktopWindowMotion::Genie)
+        if (isStageRestore() || isStageExit() || isMaximizing() || m_style == DesktopWindowMotion::Genie)
             return 1.;
         return 1 - (m_style == 1 ? progress :
                     qPow(progress, ShellAppearance::number("motion.minimizeOpacityPower")));
@@ -518,14 +656,14 @@ class MinimizeFrame final : public QWidget {
         HTHUMBNAIL thumbnail = nullptr;
         if (FAILED(DwmRegisterThumbnail(reinterpret_cast<HWND>(m_id), m_source, &thumbnail)))
             return false;
-        m_thumbnails.append(thumbnail);
+        m_thumbnails.append({thumbnail, {}});
         return true;
     }
 
     void registerGenieStrips() {
         // DWM keeps each strip bound to the source surface, including after minimization.
         SIZE size{};
-        if (FAILED(DwmQueryThumbnailSourceSize(m_thumbnails.front(), &size)) ||
+        if (FAILED(DwmQueryThumbnailSourceSize(m_thumbnails.front().handle, &size)) ||
             size.cx <= 0 || size.cy <= 0)
             return;
         m_thumbnailSource = m_towardsDock.mapRect(QRectF(0, 0, size.cx, size.cy));
@@ -534,7 +672,7 @@ class MinimizeFrame final : public QWidget {
         while (m_thumbnails.size() < count)
             if (!registerThumbnail()) {
                 while (m_thumbnails.size() > 1)
-                    DwmUnregisterThumbnail(m_thumbnails.takeLast());
+                    DwmUnregisterThumbnail(m_thumbnails.takeLast().handle);
                 return;
             }
     }
@@ -561,6 +699,7 @@ class MinimizeFrame final : public QWidget {
         const auto mesh = m_style == DesktopWindowMotion::Genie
             ? DesktopWindowMotion::genieMesh(m_genieFrom, m_genieTo, progress) : QList<GenieRow>();
         bool updated = true;
+        QRectF stageFace;
         for (int row = 0; row < count; ++row) {
             QRectF rect;
             if (isStageRestore() || isStageExit()) {
@@ -569,6 +708,7 @@ class MinimizeFrame final : public QWidget {
                 properties.dwFlags = DWM_TNP_RECTDESTINATION | DWM_TNP_VISIBLE | DWM_TNP_OPACITY |
                                      DWM_TNP_SOURCECLIENTAREAONLY | DWM_TNP_RECTSOURCE;
                 properties.rcSource = nativeRect(slice.source.intersected(QRectF(QPointF(), m_stageSourceSize)));
+                stageFace = stageFace.united(slice.destination);
                 rect = slice.destination.translated(-geometry().topLeft());
             } else if (mesh.size() > 1) {
                 const qreal upper = qreal(row) / count;
@@ -597,7 +737,23 @@ class MinimizeFrame final : public QWidget {
                 properties.dwFlags = DWM_TNP_VISIBLE;
                 properties.fVisible = FALSE;
             }
-            updated &= SUCCEEDED(DwmUpdateThumbnailProperties(m_thumbnails[row], &properties));
+            auto &thumbnail = m_thumbnails[row];
+            const auto &last = thumbnail.committed;
+            if (last.dwFlags == properties.dwFlags && last.opacity == properties.opacity
+                && last.fVisible == properties.fVisible
+                && EqualRect(&last.rcDestination, &properties.rcDestination)
+                && EqualRect(&last.rcSource, &properties.rcSource))
+                continue;
+            if (SUCCEEDED(DwmUpdateThumbnailProperties(thumbnail.handle, &properties)))
+                thumbnail.committed = properties;
+            else
+                updated = false;
+        }
+        if (m_stageBadge && !stageFace.isEmpty()) {
+            const bool right = m_to.center().x() > screen()->geometry().center().x();
+            const auto badge = DesktopWindowMotion::stageBadgeRect(stageFace, right).toAlignedRect();
+            const qreal opacity = qRound(255. * qMin(1., .18 + progress * 1.7)) / 255.;
+            m_stageBadge->present(badge, opacity);
         }
         return updated;
     }
@@ -606,14 +762,21 @@ class MinimizeFrame final : public QWidget {
     std::function<void()> m_restore;
     QTimer m_restoreHandoff;
     RECT m_lastPresentedBounds{};
-    QVector<HTHUMBNAIL> m_thumbnails;
+    struct Thumbnail {
+        HTHUMBNAIL handle;
+        DWM_THUMBNAIL_PROPERTIES committed;
+    };
+    QVector<Thumbnail> m_thumbnails;
     QList<DesktopWindowMotion::StagePreviewSlice> m_stagePreview;
     QSize m_stageSourceSize;
     QRectF m_thumbnailSource, m_genieFrom, m_genieTo;
     QImage m_genieImage;
+    std::unique_ptr<StageMotionBadge> m_stageBadge;
     WId m_id = 0;
     QRect m_from, m_to;
     int m_style;
+    bool m_stageLanded = false;
+    bool m_finishRestoreOnCancel = false;
     QVariantAnimation m_animation;
     QTransform m_towardsDock, m_fromDock;
     qreal m_progress = 0;
@@ -624,7 +787,7 @@ QVector<QPointer<MinimizeFrame>> &frames() {
 }
 class NativeMinimizeTakeover {
 public:
-    using Handler = std::function<bool(WId)>;
+    using Handler = std::function<DockMinimizeHook::Result(WId)>;
     ~NativeMinimizeTakeover() { stop(); }
 
     void update(Handler handler, const QSet<WId> &windows) {
@@ -762,7 +925,7 @@ private:
             if (!self->m_windows.contains(source) ||
                 GetPropW(source, DockMinimizeHook::receiverProperty) != receiver)
                 return 0;
-            return self->m_handler(reinterpret_cast<WId>(source));
+            return static_cast<LRESULT>(self->m_handler(reinterpret_cast<WId>(source)));
         }
         return DefWindowProcW(receiver, message, wParam, lParam);
     }
@@ -783,7 +946,8 @@ private:
 bool startWindowMotion(WId id, const QRect &target, int style, int dockPosition,
                        bool requestMinimize, const QRect &lastNativeBounds = {},
                        const QRect &lastVisibleFrame = {}, std::function<void()> restore = {},
-                       const QList<DesktopWindowMotion::StagePreviewSlice> &stagePreview = {}) {
+                       const QList<DesktopWindowMotion::StagePreviewSlice> &stagePreview = {},
+                       const QImage &stageIcon = {}, bool finishOnCancel = false) {
 #ifdef Q_OS_WIN
     if (!windowMotionDuration(style))
         return false;
@@ -798,23 +962,31 @@ bool startWindowMotion(WId id, const QRect &target, int style, int dockPosition,
     for (const auto &frame : std::as_const(list)) {
         if (!frame || frame->source() != source)
             continue;
+        if ((style == maximizeStyle && frame->isMaximizing()) ||
+            (!restore && frame->isRunningForward(style)))
+            return true;
         if (restore && style == DesktopWindowMotion::Genie && frame->reverse(restore))
             return true;
+        if (restore && style == stageRestoreStyle && frame->resumeStageRestore(restore)) {
+            if (finishOnCancel)
+                frame->finishRestoreOnCancel();
+            return true;
+        }
         if (!restore && !requestMinimize && !frame->isRestoring()
-            && !frame->isStageRestore() && !frame->isStageExit())
+            && !frame->isStageRestore() && !frame->isStageExit() && !frame->isMaximizing())
             return true;
     }
-    if (restore && (!iconic || target.isEmpty()))
+    if (restore && style != maximizeStyle && (!iconic || target.isEmpty()))
         return false;
 
     RECT rc{};
-    if (!iconic) {
-        if (!GetWindowRect(source, &rc))
-            return false;
-    } else if (!lastNativeBounds.isEmpty()) {
+    // A cross-process minimize can move the HWND to its iconic coordinates between the two queries.
+    const bool liveBounds = !iconic && GetWindowRect(source, &rc)
+        && MonitorFromRect(&rc, MONITOR_DEFAULTTONULL);
+    if (!liveBounds && !lastNativeBounds.isEmpty()) {
         rc = {lastNativeBounds.left(), lastNativeBounds.top(),
               lastNativeBounds.right() + 1, lastNativeBounds.bottom() + 1};
-    } else if (restore) {
+    } else if (!liveBounds && restore) {
         WINDOWPLACEMENT placement{};
         placement.length = sizeof(placement);
         MONITORINFO monitor{};
@@ -826,12 +998,12 @@ bool startWindowMotion(WId id, const QRect &target, int style, int dockPosition,
         if (!(GetWindowLongPtrW(source, GWL_EXSTYLE) & WS_EX_TOOLWINDOW))
             OffsetRect(&rc, monitor.rcWork.left - monitor.rcMonitor.left,
                        monitor.rcWork.top - monitor.rcMonitor.top);
-    } else {
+    } else if (!liveBounds) {
         return false;
     }
     const QRect outerBounds(rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top);
     QRect sourceBounds = outerBounds;
-    if (style == DesktopWindowMotion::Genie) {
+    if (style == DesktopWindowMotion::Genie || style == maximizeStyle) {
         // The DWM texture already omits the invisible resize borders.
         const QRect visible = iconic ? lastVisibleFrame : NativeWindows::visibleFrameBounds(id);
         const QRect clipped = outerBounds.intersected(visible);
@@ -843,7 +1015,7 @@ bool startWindowMotion(WId id, const QRect &target, int style, int dockPosition,
     MONITORINFOEXW mi{};
     mi.cbSize = sizeof(mi);
     if (rc.right <= rc.left || rc.bottom <= rc.top ||
-        !GetMonitorInfoW(MonitorFromRect(&rc, restore ? MONITOR_DEFAULTTONULL : MONITOR_DEFAULTTONEAREST), &mi))
+        !GetMonitorInfoW(MonitorFromRect(&rc, MONITOR_DEFAULTTONULL), &mi))
         return false;
     QScreen *screen = QGuiApplication::primaryScreen();
     for (auto *s : QGuiApplication::screens())
@@ -855,7 +1027,15 @@ bool startWindowMotion(WId id, const QRect &target, int style, int dockPosition,
     QRect from(screen->geometry().topLeft() + QPoint(qRound((rc.left - mi.rcMonitor.left) / dpr),
                                                      qRound((rc.top - mi.rcMonitor.top) / dpr)),
                QSize(qRound((rc.right - rc.left) / dpr), qRound((rc.bottom - rc.top) / dpr)));
-    QRect to = target;
+    const QRect fromScreen = screen->geometry();
+    QRect to = style == maximizeStyle
+        ? QRect(fromScreen.topLeft() + QPoint(qRound((mi.rcWork.left - mi.rcMonitor.left) / dpr),
+                                              qRound((mi.rcWork.top - mi.rcMonitor.top) / dpr)),
+                QSize(qRound((mi.rcWork.right - mi.rcWork.left) / dpr),
+                      qRound((mi.rcWork.bottom - mi.rcWork.top) / dpr)))
+        : target;
+    if (style == maximizeStyle && from == to)
+        return false;
     if (style == DesktopWindowMotion::Genie && to.width() > 2 * kGenieTileInset
         && to.height() > 2 * kGenieTileInset) {
         // Dock applies this inset to the tile before submitting either warp direction.
@@ -867,16 +1047,19 @@ bool startWindowMotion(WId id, const QRect &target, int style, int dockPosition,
         to = QRect(QPoint(screen->availableGeometry().center().x() - extent.width() / 2,
                           screen->availableGeometry().bottom() - extent.height()), extent);
     }
+    const QSizeF backingPixels = QSizeF(from.united(to).size()) * dpr;
+    if (backingPixels.width() * backingPixels.height() > 64. * 1024 * 1024)
+        return false;
     for (int i = list.size() - 1; i >= 0; --i)
         if (!list[i] || list[i]->source() == source)
             delete list.takeAt(i);
     const bool stageMotion = style == stageRestoreStyle || style == stageExitStyle;
     const auto sameMotionGroup = [stageMotion](const auto &frame) {
-        return (frame->isStageRestore() || frame->isStageExit()) == stageMotion;
+        return frame && (frame->isStageRestore() || frame->isStageExit()) == stageMotion;
     };
     if (std::count_if(list.cbegin(), list.cend(), sameMotionGroup) >= 4) {
-        const auto oldest = std::find_if(list.cbegin(), list.cend(), [stageMotion, &sameMotionGroup](const auto &frame) {
-            return stageMotion ? frame->isStageExit() : sameMotionGroup(frame);
+        const auto oldest = std::find_if(list.cbegin(), list.cend(), [stageMotion, &sameMotionGroup](const auto& frame) {
+            return frame && (stageMotion ? frame->isStageExit() && !frame->stagePreviewInFlight() : sameMotionGroup(frame));
         });
         if (oldest != list.cend()) {
             const auto frame = list.takeAt(oldest - list.cbegin());
@@ -892,21 +1075,22 @@ bool startWindowMotion(WId id, const QRect &target, int style, int dockPosition,
         if (snapshot.id == id && snapshot.thread == thread && snapshot.process == process &&
             snapshot.bounds == sourceBounds && snapshot.age.isValid() && snapshot.age.elapsed() < 3000)
             frame->useGenieImage(snapshot.pixels);
-        if (!restore && !iconic) {
-            DesktopCapture::requestWindowImage(id, sourceBounds, frame, [frame](QImage pixels) {
-                frame->refreshGenieAtStart(std::move(pixels));
-            });
-        }
     }
     if (style == stageRestoreStyle || style == stageExitStyle)
-        frame->setStagePreview(stagePreview);
-    if (restore)
+        frame->setStagePreview(stagePreview, stageIcon);
+    if (style == maximizeStyle)
+        frame->prepareMaximize(std::move(restore));
+    else if (restore)
         frame->prepareRestore(std::move(restore));
+    if (finishOnCancel)
+        frame->finishRestoreOnCancel();
     if (!frame->start(requestMinimize)) {
         delete frame;
         return false;
     }
     list.append(frame);
+    if (stageMotion)
+        DesktopWindowMotion::raiseStageMotionBadges();
     return true;
 #else
     Q_UNUSED(id);
@@ -917,6 +1101,8 @@ bool startWindowMotion(WId id, const QRect &target, int style, int dockPosition,
     Q_UNUSED(lastNativeBounds);
     Q_UNUSED(restore);
     Q_UNUSED(stagePreview);
+    Q_UNUSED(stageIcon);
+    Q_UNUSED(finishOnCancel);
     Q_UNUSED(lastVisibleFrame);
     return false;
 #endif
@@ -925,6 +1111,10 @@ bool startWindowMotion(WId id, const QRect &target, int style, int dockPosition,
 
 #if defined(QT_TESTLIB_LIB) && defined(Q_OS_WIN)
 namespace DesktopWindowMotion {
+bool stageNativeMinimizeSuppressedForTest(WId id) {
+    return StageNativeTransition::minimizeSuppressed(reinterpret_cast<HWND>(id));
+}
+
 QImage rasterizeGenieForTest(const QImage &source, const QList<GenieRow> &mesh, qreal scale) {
     QRect bounds;
     return rasterizeGenie(source, mesh, scale, bounds);
@@ -966,6 +1156,35 @@ void DesktopWindowMotion::primeGenieSource(WId id, const QRect &visibleBounds) {
 #endif
 }
 
+bool DesktopWindowMotion::maximize(WId id) {
+#ifdef Q_OS_WIN
+    const auto window = reinterpret_cast<HWND>(id);
+    if (!IsWindow(window) || IsIconic(window) || IsZoomed(window)
+        || !(GetWindowLongPtrW(window, GWL_STYLE) & WS_MAXIMIZEBOX))
+        return false;
+    return startWindowMotion(id, {}, maximizeStyle, 0, false, {}, {}, [window] {
+        if (IsIconic(window) || IsZoomed(window))
+            return;
+        StageNativeTransition::begin(window, StageNativeTransition::Target::Maximized);
+        ShowWindowAsync(window, SW_MAXIMIZE);
+    });
+#else
+    Q_UNUSED(id);
+    return false;
+#endif
+}
+
+void DesktopWindowMotion::cancelMaximize(WId id) {
+#ifdef Q_OS_WIN
+    auto &list = frames();
+    for (int i = list.size() - 1; i >= 0; --i)
+        if (list[i] && list[i]->isMaximizing() && reinterpret_cast<WId>(list[i]->source()) == id)
+            delete list.takeAt(i);
+#else
+    Q_UNUSED(id);
+#endif
+}
+
 bool DesktopWindowMotion::minimize(WId id, const QRect &target, int style, int dockPosition) {
     return startWindowMotion(id, target, style, dockPosition, true);
 }
@@ -988,7 +1207,7 @@ bool DesktopWindowMotion::dockTransitionVisible(WId id, bool minimizingOnly) {
     const auto &list = frames();
     return std::any_of(list.cbegin(), list.cend(), [source, minimizingOnly](const auto &frame) {
         return frame && frame->source() == source && !frame->isStageRestore() && !frame->isStageExit()
-            && frame->isVisible() && (!minimizingOnly || !frame->isRestoring());
+            && !frame->isMaximizing() && frame->isVisible() && (!minimizingOnly || !frame->isRestoring());
     });
 #else
     Q_UNUSED(id);
@@ -1035,7 +1254,7 @@ DesktopWindowMotion::StagePreviewSlice DesktopWindowMotion::stageRestoreSlice(
 namespace {
 bool startStageMotion(WId id, const QRect &lastNativeBounds,
                       const DesktopWindowMotion::StagePreviewSlices &preview,
-                      std::function<void()> restore, bool outgoing) {
+                      std::function<void()> restore, bool outgoing, const QImage &icon, bool finishOnCancel = false) {
     QRectF bounds;
     for (const auto &slice : preview)
         bounds = bounds.united(slice.destination);
@@ -1052,15 +1271,53 @@ bool startStageMotion(WId id, const QRect &lastNativeBounds,
         const qreal edge = seenVisibleSlice ? bounds.right() : bounds.left();
         slice.destination = QRectF(edge, bounds.top(), 0, bounds.height());
     }
+    bool requestMinimize = outgoing;
+#ifdef Q_OS_WIN
+    requestMinimize = outgoing && !IsIconic(reinterpret_cast<HWND>(id));
+#endif
     return startWindowMotion(id, bounds.toAlignedRect(), outgoing ? stageExitStyle : stageRestoreStyle,
-                             0, outgoing, lastNativeBounds, {}, std::move(restore), slices);
+                             0, requestMinimize, lastNativeBounds, {}, std::move(restore), slices, icon, finishOnCancel);
 }
 }
 
 bool DesktopWindowMotion::restoreFromStage(WId id, const QRect &lastNativeBounds,
                                            const QList<StagePreviewSlice> &preview,
-                                           std::function<void()> restore) {
-    return startStageMotion(id, lastNativeBounds, preview, std::move(restore), false);
+                                           std::function<void()> restore, const QImage &icon, bool finishOnCancel) {
+    return startStageMotion(id, lastNativeBounds, preview, std::move(restore), false, icon, finishOnCancel);
+}
+
+QRectF DesktopWindowMotion::stageBadgeRect(const QRectF &preview, bool right) {
+    constexpr qreal size = 28.;
+    const qreal left = right ? preview.right() + 10. - size : preview.left() - 10.;
+    return QRectF(left, preview.bottom() + 10. - size, size, size);
+}
+
+void DesktopWindowMotion::raiseStageMotionBadges() {
+#ifdef Q_OS_WIN
+    for (const auto &frame : std::as_const(frames()))
+        if (frame)
+            frame->raiseStageBadge();
+#endif
+}
+
+void DesktopWindowMotion::releaseLandedStageBadges(const QSet<WId> &sources) {
+#ifdef Q_OS_WIN
+    for (const auto &frame : std::as_const(frames()))
+        if (frame && sources.contains(reinterpret_cast<WId>(frame->source())))
+            frame->releaseLandedBadge();
+#else
+    Q_UNUSED(sources);
+#endif
+}
+
+QSet<WId> DesktopWindowMotion::stageMotionPreviewSources() {
+    QSet<WId> sources;
+#ifdef Q_OS_WIN
+    for (const auto &frame : std::as_const(frames()))
+        if (frame && frame->stagePreviewInFlight())
+            sources.insert(reinterpret_cast<WId>(frame->source()));
+#endif
+    return sources;
 }
 
 bool DesktopWindowMotion::stageRestorePreviewVisible(WId id) {
@@ -1068,7 +1325,7 @@ bool DesktopWindowMotion::stageRestorePreviewVisible(WId id) {
     const HWND source = reinterpret_cast<HWND>(id);
     const auto &list = frames();
     return std::any_of(list.cbegin(), list.cend(), [source](const auto &frame) {
-        return frame && frame->source() == source && frame->isStageRestore() && frame->isVisible();
+        return frame && frame->source() == source && frame->stagePreviewExpanding() && frame->isVisible();
     });
 #else
     Q_UNUSED(id);
@@ -1076,17 +1333,28 @@ bool DesktopWindowMotion::stageRestorePreviewVisible(WId id) {
 #endif
 }
 
-void DesktopWindowMotion::cancelStageRestores(WId completingSource) {
+void DesktopWindowMotion::cancelStageRestores(WId completingSource, bool animateReturn) {
 #ifdef Q_OS_WIN
     auto &list = frames();
     for (int i = list.size() - 1; i >= 0; --i) {
         const auto &frame = list[i];
-        if (frame && frame->isStageRestore() &&
-            (frame->hasPendingStageRestore() || reinterpret_cast<WId>(frame->source()) != completingSource))
+        if (!frame || (!frame->isStageRestore() && !frame->hasPendingStageRestore()))
+            continue;
+        const bool sameSource = reinterpret_cast<WId>(frame->source()) == completingSource;
+        if (frame->mustFinishRestoreOnCancel()) {
+            const auto pending = list.takeAt(i);
+            pending->restoreNow();
+            delete pending;
+        } else if (animateReturn) {
+            if (!sameSource && frame->stagePreviewExpanding())
+                frame->returnToStrip();
+        } else if (!sameSource || frame->hasPendingStageRestore()) {
             delete list.takeAt(i);
+        }
     }
 #else
     Q_UNUSED(completingSource);
+    Q_UNUSED(animateReturn);
 #endif
 }
 
@@ -1095,7 +1363,8 @@ bool DesktopWindowMotion::setStageWindowMinimized(WId id, bool minimized, const 
     const auto window = reinterpret_cast<HWND>(id);
     if (!IsWindow(window))
         return false;
-    StageNativeTransition::begin(window, minimized);
+    StageNativeTransition::begin(window, minimized ? StageNativeTransition::Target::Minimized
+                                                   : StageNativeTransition::Target::Restored);
     if (minimized)
         return ShowWindowAsync(window, SW_SHOWMINNOACTIVE);
     if (!restoreBounds.isEmpty() && IsIconic(window)) {
@@ -1126,22 +1395,32 @@ bool DesktopWindowMotion::setStageWindowMinimized(WId id, bool minimized, const 
 
 bool DesktopWindowMotion::stageNativeRestorePending(WId id) {
 #ifdef Q_OS_WIN
-    return StageNativeTransition::restorePending(reinterpret_cast<HWND>(id));
+    return StageNativeTransition::pending(reinterpret_cast<HWND>(id), StageNativeTransition::Target::Restored);
 #else
     Q_UNUSED(id);
     return false;
 #endif
 }
 
-bool DesktopWindowMotion::minimizeToStage(WId id, const StagePreviewSlices &target) {
-    return startStageMotion(id, {}, target, {}, true);
+bool DesktopWindowMotion::stageNativeMinimizePending(WId id) {
+#ifdef Q_OS_WIN
+    return StageNativeTransition::pending(reinterpret_cast<HWND>(id), StageNativeTransition::Target::Minimized);
+#else
+    Q_UNUSED(id);
+    return false;
+#endif
+}
+
+bool DesktopWindowMotion::minimizeToStage(WId id, const StagePreviewSlices &target, const QImage &icon,
+                                          const QRect &lastNativeBounds) {
+    return startStageMotion(id, lastNativeBounds, target, {}, true, icon);
 }
 
 QSet<WId> DesktopWindowMotion::stageExitPreviewSources() {
     QSet<WId> sources;
 #ifdef Q_OS_WIN
     for (const auto &frame : std::as_const(frames()))
-        if (frame && frame->isStageExit() && frame->isVisible())
+        if (frame && frame->stagePreviewInFlight() && !frame->stagePreviewExpanding())
             sources.insert(reinterpret_cast<WId>(frame->source()));
 #endif
     return sources;
@@ -1152,7 +1431,8 @@ void DesktopWindowMotion::cancelStageExit(WId id) {
     const HWND source = reinterpret_cast<HWND>(id);
     auto &list = frames();
     for (int i = list.size() - 1; i >= 0; --i)
-        if (list[i] && list[i]->source() == source && list[i]->isStageExit())
+        if (list[i] && list[i]->source() == source && list[i]->isStageExit()
+            && !list[i]->stagePreviewExpanding())
             delete list.takeAt(i);
 #else
     Q_UNUSED(id);
@@ -1170,7 +1450,7 @@ bool DesktopWindowMotion::isNativeMinimizeAttached(WId id) {
 #endif
 }
 
-void DesktopWindowMotion::setNativeMinimizeWindows(std::function<bool(WId)> callback, const QSet<WId> &windows) {
+void DesktopWindowMotion::setNativeMinimizeWindows(std::function<DockMinimizeHook::Result(WId)> callback, const QSet<WId> &windows) {
 #ifdef Q_OS_WIN
     static NativeMinimizeTakeover takeover;
     takeover.update(std::move(callback), windows);

@@ -26,6 +26,12 @@ QString DesktopWidget::kindName(CardKind kind)
     case CardKind::Music: return QStringLiteral("music");
     case CardKind::Countdown: return QStringLiteral("countdown");
     case CardKind::Custom: return QStringLiteral("custom");
+    case CardKind::SystemResources: return QStringLiteral("systemResources");
+    case CardKind::CpuMonitor: return QStringLiteral("cpuMonitor");
+    case CardKind::GpuMonitor: return QStringLiteral("gpuMonitor");
+    case CardKind::TemperatureMonitor: return QStringLiteral("temperatureMonitor");
+    case CardKind::NetworkMonitor: return QStringLiteral("networkMonitor");
+    case CardKind::DiskMonitor: return QStringLiteral("diskMonitor");
     }
     return QStringLiteral("battery");
 }
@@ -38,6 +44,12 @@ DesktopWidget::CardKind DesktopWidget::kindFromName(const QString& value)
     if (value == QStringLiteral("music")) return CardKind::Music;
     if (value == QStringLiteral("countdown")) return CardKind::Countdown;
     if (value == QStringLiteral("custom")) return CardKind::Custom;
+    if (value == QStringLiteral("systemResources")) return CardKind::SystemResources;
+    if (value == QStringLiteral("cpuMonitor")) return CardKind::CpuMonitor;
+    if (value == QStringLiteral("gpuMonitor")) return CardKind::GpuMonitor;
+    if (value == QStringLiteral("temperatureMonitor")) return CardKind::TemperatureMonitor;
+    if (value == QStringLiteral("networkMonitor")) return CardKind::NetworkMonitor;
+    if (value == QStringLiteral("diskMonitor")) return CardKind::DiskMonitor;
     return CardKind::Battery;
 }
 
@@ -65,12 +77,14 @@ void DesktopWidget::saveAllConfigurations()
         item.insert(QStringLiteral("variant"), widget->m_cardVariant);
         item.insert(QStringLiteral("x"), widget->x());
         item.insert(QStringLiteral("y"), widget->y());
-        item.insert(QStringLiteral("visible"), widget->m_shellHidden ? widget->m_beforeShellVisible : widget->isVisible());
+        item.insert(QStringLiteral("visible"), widget->wantsVisible());
         if (widget->m_cardKind == CardKind::Custom) {
             item.insert(QStringLiteral("custom"), widget->m_custom.toJson());
             if (widget->m_customSizeOverride)
                 item.insert(QStringLiteral("sizeOverride"), widget->m_cardVariant);
         }
+        if (widget->m_cardKind == CardKind::SystemResources)
+            item.insert(QStringLiteral("resourceStyle"), widget->resourceStyle());
         if (widget->m_cardKind == CardKind::Dictionary)
             item.insert(QStringLiteral("compactVariant"), widget->m_dictionaryCompactVariant);
         if (widget->m_cardKind == CardKind::Countdown) {
@@ -133,11 +147,9 @@ QList<DesktopWidget*> DesktopWidget::restoreWidgets(bool* validConfiguration)
     for (const QJsonValue& value : widgets) {
         const QJsonObject item = value.toObject();
         const QString type = item.value(QStringLiteral("type")).toString();
-        if (type != QStringLiteral("battery") && type != QStringLiteral("weather")
-            && type != QStringLiteral("clock") && type != QStringLiteral("dictionary")
-            && type != QStringLiteral("music") && type != QStringLiteral("countdown") && type != QStringLiteral("custom"))
-            continue;
         const CardKind kind = kindFromName(type);
+        if (kindName(kind) != type)
+            continue;
         CustomWidgets::Definition custom;
         if (kind == CardKind::Custom) {
             if (!CustomWidgets::fromJson(item.value(QStringLiteral("custom")).toObject(), custom)) continue;
@@ -155,6 +167,8 @@ QList<DesktopWidget*> DesktopWidget::restoreWidgets(bool* validConfiguration)
                                          false,
                                          item.value(QStringLiteral("id")).toString(),
                                          storedVariant);
+        if (kind == CardKind::SystemResources)
+            widget->setResourceStyle(item.value(QStringLiteral("resourceStyle")).toInt(), false);
         if (kind == CardKind::Custom) {
             widget->m_custom = custom;
             widget->m_customSizeOverride = customSize;

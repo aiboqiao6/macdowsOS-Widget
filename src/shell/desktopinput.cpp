@@ -60,9 +60,10 @@ LRESULT CALLBACK mouseHook(int code, WPARAM type, LPARAM data) {
         static HWND pressWindow = nullptr;
         if (type == WM_LBUTTONDOWN) {
             press = info->pt;
-            pressWindow = WindowFromPoint(press);
+            // A popup owns this click even if USER32 reports Explorer behind it.
+            pressWindow = QApplication::activePopupWidget() ? nullptr : WindowFromPoint(press);
         }
-        if (type == WM_LBUTTONUP && std::exchange(pressWindow, nullptr) == WindowFromPoint(info->pt)
+        if (type == WM_LBUTTONUP && pressWindow && std::exchange(pressWindow, nullptr) == WindowFromPoint(info->pt)
             && qAbs(press.x - info->pt.x) <= GetSystemMetrics(SM_CXDRAG)
             && qAbs(press.y - info->pt.y) <= GetSystemMetrics(SM_CYDRAG)) {
             const auto *prefs = ShellPreferences::instance();
@@ -72,7 +73,13 @@ LRESULT CALLBACK mouseHook(int code, WPARAM type, LPARAM data) {
                 wchar_t name[128]{};
                 GetClassNameW(window, name, 128);
                 const QString klass = QString::fromWCharArray(name);
-                if (klass == "SysListView32" || klass == "WorkerW" || klass == "Progman") {
+                const HWND root = GetAncestor(window, GA_ROOT);
+                wchar_t rootName[32]{};
+                GetClassNameW(root, rootName, 32);
+                const QString host = QString::fromWCharArray(rootName);
+                const bool desktop = root == GetShellWindow() || host == "WorkerW" || host == "Progman";
+                if (desktop && (klass == "SysListView32" || klass == "SHELLDLL_DefView"
+                                || klass == "WorkerW" || klass == "Progman")) {
                     const auto *screen = QGuiApplication::screenAt(QCursor::pos());
                     const QString action = QStringLiteral("wallpaper:") + WindowModel::stageDisplay(screen);
                     if (klass != "SysListView32")
@@ -245,6 +252,25 @@ DesktopInput::DesktopInput(std::function<void(const QString &)> action,
                     updateRawMouseRegistration();
             });
 #endif
+    m_stageDragTimer.setTimerType(Qt::PreciseTimer);
+    m_stageDragTimer.setInterval(16);
+    connect(&m_stageDragTimer, &QTimer::timeout, this, [this] {
+#ifdef Q_OS_WIN
+        if (!IsWindow(reinterpret_cast<HWND>(m_movingWindow))) {
+            m_movingWindow = 0;
+            clearStageDrag();
+            return;
+        }
+#endif
+        if (!m_stageDrag) {
+            m_stageDragTimer.stop();
+            return;
+        }
+        if (!movingStageBounds().isEmpty())
+            m_stageDrag(m_movingWindow, QCursor::pos());
+        else
+            m_stageDrag(0, {});
+    });
     applyPreferences();
 }
 DesktopInput::~DesktopInput() {
@@ -380,6 +406,8 @@ void DesktopInput::applyPreferences() {
         m_moveHook = 0;
         m_movingWindow = 0;
     }
+    if (!prefs->value("shell/stage/enabled").toBool())
+        clearStageDrag();
     // Windows waits for low-level hook callbacks on the installing thread.
     // A breakpoint suspends that thread along with the rest of this process.
     const bool allowLowLevelHooks = !IsDebuggerPresent();
@@ -440,31 +468,55 @@ void DesktopInput::startWindowMove(quintptr id) {
             return;
     }
     RECT bounds{};
+    clearStageDrag();
     m_movingWindow = 0;
     if (GetWindowRect(window, &bounds)) {
         m_movingWindow = id;
         m_moveStart = QRect(bounds.left, bounds.top, bounds.right - bounds.left, bounds.bottom - bounds.top);
+        if (m_stageDrag && ShellPreferences::instance()->value("shell/stage/enabled").toBool())
+            m_stageDragTimer.start();
     }
 #endif
+}
+
+QRect DesktopInput::movingStageBounds() const {
+#ifdef Q_OS_WIN
+    RECT native{};
+    if (m_movingWindow && GetWindowRect(reinterpret_cast<HWND>(m_movingWindow), &native)) {
+        const QRect bounds(native.left, native.top, native.right - native.left, native.bottom - native.top);
+        if (bounds.size() == m_moveStart.size() && bounds.topLeft() != m_moveStart.topLeft())
+            return bounds;
+    }
+#endif
+    return {};
+}
+
+void DesktopInput::clearStageDrag() {
+    if (!m_stageDragTimer.isActive())
+        return;
+    m_stageDragTimer.stop();
+    if (m_stageDrag)
+        m_stageDrag(0, {});
 }
 
 void DesktopInput::movedWindow(quintptr id) {
 #ifdef Q_OS_WIN
     auto *prefs = ShellPreferences::instance();
+    const bool tracked = m_movingWindow == id;
+    if (tracked) {
+        const auto end = movingStageBounds();
+        m_movingWindow = 0;
+        const bool accepted = !end.isEmpty() && m_stageDrop
+            && m_stageDrop(id, QCursor::pos(), m_moveStart, end.x() - m_moveStart.x());
+        clearStageDrag();
+        if (accepted)
+            return;
+    }
     POINT cursor{};
     if (!GetCursorPos(&cursor))
         return;
     HWND window = reinterpret_cast<HWND>(id);
     if (!IsWindow(window))
-        return;
-    const bool tracked = m_movingWindow == id;
-    if (tracked)
-        m_movingWindow = 0;
-    RECT end{};
-    if (tracked && m_stageDrop && GetWindowRect(window, &end) &&
-        end.left != m_moveStart.left() && end.right - end.left == m_moveStart.width() &&
-        end.bottom - end.top == m_moveStart.height() &&
-        m_stageDrop(id, QCursor::pos(), m_moveStart, end.left - m_moveStart.left()))
         return;
     DWORD process = 0;
     if (!GetWindowThreadProcessId(window, &process) || process == GetCurrentProcessId())
@@ -569,7 +621,7 @@ bool DesktopInput::nativeEventFilter(const QByteArray &, void *message, qintptr 
     auto *event = static_cast<MSG *>(message);
     if (event->message == WM_HOTKEY && m_keys.contains(int(event->wParam))) {
         invoke(m_keys.value(int(event->wParam)));
-        *result = 0;
+       *result = 0;
         return true;
     }
 #else

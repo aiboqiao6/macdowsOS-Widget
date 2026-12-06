@@ -14,7 +14,6 @@ class SystemControls;
 class LiquidGlassMenu;
 class QDragEnterEvent;
 class QDropEvent;
-class QQuickWindow;
 class MenuBarWindow final : public ShellSurface {
     Q_OBJECT
   public:
@@ -47,10 +46,6 @@ class MenuBarWindow final : public ShellSurface {
     bool nativeEvent(const QByteArray &, void *, qintptr *) override;
 
   private:
-    void presentMenu(const QString &name, const QPoint &point, const QVariantMap &updatedFinderContext);
-    QVariantMap finderMenuContext(QQuickWindow *owner, const QString &name) const;
-    void loadFinderMenuDetails(const QString &name, const QString &path, const QPointer<QQuickWindow> &owner,
-                               const std::function<void(const QString &)> &dispatch);
     friend class WidgetRegression;
     void rebuild();
     void refreshTray();
@@ -99,9 +94,6 @@ class MenuBarWindow final : public ShellSurface {
     QString m_time, m_application, m_openMenu, m_controlItem;
     QHash<QString, QRectF> m_items;
     LiquidGlassMenu *m_menu = nullptr;
-    QPointer<QQuickWindow> m_finderMenuWindow;
-    QVariantMap m_finderMenuContext;
-    QTimer m_finderMenuRefresh;
     quint64 m_menuTrackingRevision = 0;
     QPoint m_menuPointer;
     bool m_menuMotionQueued = false;

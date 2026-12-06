@@ -1,11 +1,15 @@
 #pragma once
 
+#include "ui/windowtransitions.h"
+
 #include "rendering/liquidglasswidget.h"
 #include "rendering/nativewindows.h"
 #include "widgets/customwidget.h"
 #include "platform/powerdevices.h"
 #include "widgets/countdowncard.h"
+#include "widgets/systemresourcecard.h"
 
+#include <QTime>
 #include <QDateTime>
 #include <QPoint>
 #include <QString>
@@ -37,7 +41,20 @@ class DesktopWidget final : public LiquidGlassWidget
 {
 public:
     // 图库拖动编码使用枚举值，新增类型必须追加，避免改变已有编码。
-    enum class CardKind { Battery, Weather, Clock, Dictionary, Music, Countdown, Custom };
+    enum class CardKind {
+        Battery, Weather, Clock, Dictionary, Music, Countdown, Custom, SystemResources,
+        CpuMonitor, GpuMonitor, TemperatureMonitor, NetworkMonitor, DiskMonitor
+    };
+
+    static constexpr bool isSystemMonitor(CardKind kind)
+    {
+        return kind >= CardKind::SystemResources && kind <= CardKind::DiskMonitor;
+    }
+
+    static constexpr SystemResourceCard::Metric resourceMetric(CardKind kind)
+    {
+        return static_cast<SystemResourceCard::Metric>(int(kind) - int(CardKind::SystemResources));
+    }
 
     explicit DesktopWidget(QWidget* parent = nullptr,
                            CardKind kind = CardKind::Battery,
@@ -51,6 +68,8 @@ public:
     int cardVariant() const { return m_cardVariant; }
     QVector<int> cardSizeVariants() const;
     bool setCardVariant(int variant);
+    int resourceStyle() const { return m_resourceStyle; }
+    void setResourceStyle(int style, bool animate, std::function<void()> repaintHost = {});
     bool placeAtDesktopPoint(const QPoint& point);
     void saveConfiguration() const;
     static void showSettingsDialog();
@@ -195,6 +214,12 @@ private:
     QTimer m_batteryTimer;
     QTimer m_weatherTimer;
     void scheduleDigitalClockUpdate();
+    bool wantsVisible() const;
+    void setUserVisible(bool visible);
+    void animateCardOpacity(qreal target);
+    WindowTransitions::FrameGate m_revealFrame;
+    WindowTransitions::OpacityFade m_visibilityFade;
+    bool m_fadingOut = false;
     QTimer m_clockMinuteTimer;
     QTimer m_settingsTimer;
     static QTimer* s_trayClickTimer;
@@ -204,6 +229,11 @@ private:
     bool m_charging = false;
     bool m_hasBattery = false;
     CardKind m_cardKind = CardKind::Battery;
+    int m_resourceStyle = 0;
+    SystemResourceCard::StyleWeights m_resourceStyleWeights{1., 0., 0.};
+    SystemResourceCard::StyleWeights m_resourceStyleFrom{};
+    std::unique_ptr<QVariantAnimation> m_resourceStyleMotion;
+    std::function<void()> m_repaintResourceHost;
     int m_cardVariant = 0;
     int m_dictionaryCompactVariant = 0;
     bool m_customSizeOverride = false;
@@ -226,6 +256,7 @@ private:
     QPoint m_dragOrigin;
     std::shared_ptr<NativeWindows::ExternalWindowHiding> m_dragWindowHiding;
     bool m_clickPending = false;
+    bool m_dragPreviewQueued = false;
     qreal m_widgetScale = 1.0;
     int m_devicePollCount = 0;
     QVector<ConnectedDevice> m_connectedDevices;
@@ -247,6 +278,8 @@ private:
     QString m_weatherLow;
     QVector<WeatherHour> m_weatherHours;
     QVector<WeatherDay> m_weatherDays;
+    QString m_weatherHumidity, m_weatherWind, m_weatherAirQuality, m_weatherRain;
+    QTime m_weatherSunrise, m_weatherSunset;
     int m_weatherCode = -1;
     bool m_weatherNight = false;
     int m_weatherReplySerial = 0;

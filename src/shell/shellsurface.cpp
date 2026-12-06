@@ -1,4 +1,5 @@
 #include "shellsurface.h"
+#include "rendering/textpaintdevice.h"
 #include "platform/visualaccessibility.h"
 #include "shellappearance.h"
 #include <QStyleHints>
@@ -71,14 +72,43 @@ void ShellSurface::present(const QRect &area, bool requestFocus) {
 }
 void ShellSurface::enableShapeInput() {
     m_shapeInput = true;
-    connect(this, &QOpenGLWidget::aboutToCompose, this, &ShellSurface::synchronizeInputRegion);
+    connect(this, &QtGlassFlowScene::frameComposing, this, &ShellSurface::synchronizeInputRegion);
+    connect(this, &QOpenGLWidget::frameSwapped, this, [this] {
+        if (!m_footprintAwaitingSwap)
+            return;
+        m_footprintAwaitingSwap = false;
+        m_footprintSettle.start(qCeil(displayFrameInterval(screen()).count() * 2. / 1.e6));
+    });
+    m_footprintSettle.setSingleShot(true);
+    m_footprintSettle.setTimerType(Qt::PreciseTimer);
+    connect(&m_footprintSettle, &QTimer::timeout, this, [this] {
+        if (isVisible() && windowHandle() && effectiveWinId() == m_footprintWindow)
+            windowHandle()->setMask(m_frameFootprint);
+    });
 }
 void ShellSurface::synchronizeInputRegion() {
     if (!m_shapeInput || !isVisible() || !windowHandle())
         return;
     const QRegion footprint = (glassFootprint() | popupInkFootprint()).intersected(rect());
-    if (windowHandle()->mask() != footprint)
+    const auto nativeId = effectiveWinId();
+    if (nativeId != m_footprintWindow) {
+        m_footprintSettle.stop();
+        m_footprintAwaitingSwap = false;
+        m_footprintWindow = nativeId;
+        m_frameFootprint = footprint;
         windowHandle()->setMask(footprint);
+        return;
+    }
+    if (footprint == m_frameFootprint)
+        return;
+    m_frameFootprint = footprint;
+    const QRegion cover = (windowHandle()->mask() | footprint).intersected(rect());
+    if (windowHandle()->mask() != cover)
+        windowHandle()->setMask(cover);
+    // DWM can still be sampling the previous frame when Qt starts composition.
+    // Leave those pixels visible until the new footprint has settled.
+    m_footprintSettle.stop();
+    m_footprintAwaitingSwap = cover != footprint;
 }
 bool ShellSurface::containsPopupPress(const QPoint &point) const {
     if (m_shapeInput)
@@ -105,7 +135,7 @@ void ShellSurface::label(QPainter &p, const QRectF &rect, const QString &text, i
     f.setWeight(bold ? QFont::DemiBold : QFont::Normal);
     p.setFont(f);
     p.setPen(color.isValid() ? color : ink());
-    p.drawText(rect, flags, text);
+    AppText::drawText(p, rect, flags, text);
 }
 void ShellSurface::batteryGlyph(QPainter &p, const QRectF &rect, int level,
                                const QColor &color) const {
@@ -122,14 +152,12 @@ bool ShellSurface::drawReferenceIcon(QPainter &p, const QRectF &box, const QStri
         "sun-min", "sun-max", "keyboard-light", "sound-muted", "sound-low", "sound-high",
         "media-prev", "media-play", "media-pause", "media-next", "airplay", "airplay-audio", "back", "check", "dock-hide", "laptop", "light-max", "light-min", "music", "night", "reduce-interruptions", "sound-max", "sound-min", "speaker", "stage", "true-tone"};
     const bool native = nativeSymbols.contains(id);
-    const bool disclosure = id == "chevron-down" || id == "chevron-right" || id == "minus" || id == "plus" || id == "expand";
-    if (!native && !disclosure && !referenceIcons.contains(id))
+    if (!native && !referenceIcons.contains(id))
         return false;
     const QString key = QStringLiteral("shell-reference-%1-%2").arg(id, ink.name(QColor::HexArgb));
     QPixmap glyph;
     if (!QPixmapCache::find(key, &glyph)) {
-        const QString pattern = disclosure ? QStringLiteral(":/finder-glyphs/%1.png")
-            : native ? QStringLiteral(":/desktop/status/%1.png") : QStringLiteral(":/desktop/bar-%1.png");
+        const QString pattern = native ? QStringLiteral(":/desktop/status/%1.png") : QStringLiteral(":/desktop/bar-%1.png");
         glyph.load(pattern.arg(id));
         if (glyph.isNull())
             return false;
@@ -216,6 +244,12 @@ void ShellSurface::glyph(QPainter &p, const QRectF &rect, const QString &id,
         p.drawArc(QRectF(-3, -6, 6, 8), 0, 180 * 16);
     } else if (id == "check") {
         p.drawPolyline(QPolygonF{{-6, 0}, {-2, 4}, {6, -5}});
+    } else if (id == "minus") {
+        p.drawLine(QPointF(-6, 0), QPointF(6, 0));
+    } else if (id == "expand") {
+        p.drawPolyline(QPolygonF{{1, -7}, {7, -7}, {7, -1}});
+        p.drawPolyline(QPolygonF{{-1, 7}, {-7, 7}, {-7, 1}});
+        p.drawLine(QPointF(-7, 7), QPointF(7, -7));
     } else if (id == "close") {
         p.drawLine(QPointF(-5, -5), QPointF(5, 5));
         p.drawLine(QPointF(-5, 5), QPointF(5, -5));
@@ -405,6 +439,10 @@ void ShellSurface::resizeEvent(QResizeEvent *e) {
 void ShellSurface::showEvent(QShowEvent *e) {
     synchronizeMaterial();
     LiquidGlassWidget::showEvent(e);
+    m_footprintSettle.stop();
+    m_footprintAwaitingSwap = false;
+    m_frameFootprint = {};
+    m_footprintWindow = 0;
     if (m_shapeInput && windowHandle() && !windowHandle()->mask().isEmpty())
         windowHandle()->setMask({});
 }
@@ -426,7 +464,8 @@ bool ShellSurface::eventFilter(QObject *target, QEvent *e) {
         auto *mouse = static_cast<QMouseEvent *>(e);
         const QPoint point = mouse->globalPosition().toPoint();
         const auto *widget = qobject_cast<QWidget *>(target);
-        const bool insideWindow = target == windowHandle() || (widget && widget->window() == this);
+        const bool targetsWindow = target == windowHandle() || (widget && widget->window() == this);
+        const bool insideWindow = targetsWindow && rect().contains(mapFromGlobal(point));
         if (!insideWindow && !containsPopupPress(point) && !isOutsidePressExempt(point)) {
             if (widget && widget->window()->windowType() == Qt::Popup)
                 return false;

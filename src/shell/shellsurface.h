@@ -1,6 +1,7 @@
 #pragma once
 #include "rendering/liquidglasswidget.h"
 #include <QRectF>
+#include <QTimer>
 #include <QVector>
 #include <functional>
 
@@ -21,6 +22,7 @@ class ShellSurface : public LiquidGlassWidget {
     virtual QRegion popupInkFootprint() const { return {}; }
     void enableShapeInput();
     void synchronizeInputRegion();
+    bool presentedFootprintContains(QPoint point) const { return m_frameFootprint.contains(point); }
     virtual bool isOutsidePressExempt(const QPoint &) const { return false; }
     virtual bool hasPopupFocus() const { return isActiveWindow(); }
     friend class WidgetRegression;
@@ -55,6 +57,10 @@ class ShellSurface : public LiquidGlassWidget {
     bool eventFilter(QObject *, QEvent *) override;
 
   private:
+    QTimer m_footprintSettle;
+    QRegion m_frameFootprint;
+    WId m_footprintWindow = 0;
+    bool m_footprintAwaitingSwap = false;
     bool m_dismissOutside = false, m_interactive = false, m_shapeInput = false;
     QString m_pressedId;
     quint64 m_presentationGeneration = 0;

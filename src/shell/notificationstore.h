@@ -28,7 +28,7 @@ class NotificationStore final : public QObject {
     static constexpr auto muteUntilSetting = "shell/notifications/muteUntil";
     static constexpr auto takeOverSetting = "shell/notifications/takeOver";
     static constexpr auto relayBannerSetting = "shell/notifications/relayWindowsBanners";
-    enum BannerRelayMode { RelayOff = 0, RelayAlways = 1, RelayWithFinder = 2 };
+    enum BannerRelayMode { RelayOff = 0, RelayAlways = 1 };
     static constexpr BannerRelayMode defaultBannerRelayMode = RelayAlways;
     enum PreviewMode { Always = 0, WhenUnlocked = 1, Never = 2 };
     QVector<DesktopNotification> notifications() const;

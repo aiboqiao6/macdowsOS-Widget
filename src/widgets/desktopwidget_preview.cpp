@@ -1,4 +1,5 @@
 #include "widgets/desktopwidget.h"
+#include "rendering/textpaintdevice.h"
 #include "widgets/widgetgeometry.h"
 #include "widgets/cardmetrics.h"
 #include "rendering/graphicsquality.h"
@@ -30,6 +31,12 @@ QImage DesktopWidget::renderPreview(CardKind kind, int variant, const QSize& siz
     // 图库展示离线示例内容，不让未启动的数据服务留下加载占位。
     switch (kind) {
     case CardKind::Weather:
+        preview.m_weatherSunrise = QTime(7, 22);
+        preview.m_weatherSunset = QTime(18, 23);
+        preview.m_weatherHumidity = QStringLiteral("66%");
+        preview.m_weatherWind = QStringLiteral("东北风 2级");
+        preview.m_weatherAirQuality = QStringLiteral("42");
+        preview.m_weatherRain = QStringLiteral("0 mm");
         preview.m_weatherLocation = QStringLiteral("北京");
         preview.m_weatherTemperature = QStringLiteral("21");
         preview.m_weatherDescription = QStringLiteral("晴朗无云");
@@ -173,7 +180,7 @@ void DesktopWidget::paintSidebar(QPainter& painter, const QRectF& target)
             textFont.setPixelSize(qMax(12, qRound(13 * m_widgetScale)));
             painter.setFont(textFont);
             painter.setPen(QColor(218, 235, 243));
-            painter.drawText(content.adjusted(12, 8, -12, -8), Qt::AlignCenter | Qt::TextWordWrap,
+            AppText::drawText(painter, content.adjusted(12, 8, -12, -8), Qt::AlignCenter | Qt::TextWordWrap,
                 m_customView->errorText().isEmpty()
                     ? QStringLiteral("HTML 内容预览正在加载\n点击卡片打开原小组件")
                     : m_customView->errorText());
@@ -199,15 +206,15 @@ void DesktopWidget::setShellVisibility(const std::function<bool(const QScreen*)>
     for (auto* widget : desktopInstances()) {
         const bool visible = visibleOnScreen(widget->screen());
         if (!visible && !widget->m_shellHidden) {
-            widget->m_beforeShellVisible = widget->isVisible();
+            widget->m_beforeShellVisible = widget->wantsVisible();
+            widget->setUserVisible(false);
             widget->m_shellHidden = true;
-            widget->hide();
         } else if (visible && widget->m_shellHidden) {
             widget->m_shellHidden = false;
-            if (widget->m_beforeShellVisible)
-                widget->show();
+            widget->setUserVisible(widget->m_beforeShellVisible);
         }
     }
+    updateTrayVisibilityLabel();
 }
 void DesktopWidget::setShellDimmed(bool dimmed)
 {

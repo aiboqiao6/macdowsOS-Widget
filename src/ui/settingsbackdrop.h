@@ -63,6 +63,23 @@ public:
     bool hasPendingBackdrop() const { return !m_pending.isNull(); }
     std::function<void()> presented;
 
+    void seedOpening(const QImage& source, qreal radius)
+    {
+        if (source.isNull()) return;
+        const bool dark = parentWidget()->property("settingsDark").toBool();
+        if (QtGlassFlowScene::savedMaterialConfiguration(dark).style == LiquidGlassStyle::Style::Ios18Blur) {
+            setBackdrop(source, radius);
+            return;
+        }
+        if (usesFrostedMaterial()) {
+            m_frosted->hide();
+            clearPending();
+        }
+        const qreal scale = source.width() / qreal(qMax(1, width()));
+        m_image = blurred(source, qMax(1, qRound(radius * scale)));
+        update();
+    }
+
     void setBackdrop(const QImage& source, qreal radius)
     {
         if (source.isNull()) return;

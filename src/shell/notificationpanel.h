@@ -1,10 +1,12 @@
 #pragma once
 #include "shellsurface.h"
 #include "notificationstore.h"
+#include <QCache>
 #include <QHash>
 #include <QPointer>
 #include <QSet>
 #include <QTimer>
+#include "ui/windowtransitions.h"
 #include <QVariantAnimation>
 class DesktopWidget;
 class ApplicationCatalog;
@@ -113,6 +115,10 @@ class NotificationPanel final : public ShellSurface {
     int cardWidth(int columns) const;
     QRectF collapseButton(const QRectF &header) const;
     qreal noticeHeight(const DesktopNotification &, qreal bodyWidth, bool expanded) const;
+    mutable QFont m_noticeLayoutFont;
+    mutable QCache<QPair<QString, qreal>, QPair<int, int>> m_noticeHeights{256};
+    QCache<QPair<QString, qint64>, QImage> m_noticeIcons{128};
+    int m_noticeIconPixels = 0;
     QRectF noticeDetailsButton(const QRectF &) const;
     void toggleNoticeDetails(const QString &id);
     void openNoticeSource(const DesktopNotification &);
@@ -158,6 +164,7 @@ class NotificationPanel final : public ShellSurface {
     qreal m_presentationSlow = 0, m_presentationFast = 0;
     QVector<qreal> m_gesturePresentation;
     QVariantAnimation m_panelMotion, m_buttonFade, m_removal;
+    WindowTransitions::FrameGate m_presentationFrame;
     ClearButton m_headerClear, m_footerClear;
     Qt::KeyboardModifiers m_activationModifiers = Qt::NoModifier;
     QString m_dismissTarget;

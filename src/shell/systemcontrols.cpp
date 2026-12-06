@@ -648,10 +648,12 @@ QString audioEndpointId(IMMDevice *device) {
     return id;
 }
 
-void audio(SystemControlSnapshot &s, SystemControls::Command command, const QVariant &argument) {
+void audio(SystemControlSnapshot &s, SystemControls::Command command, const QVariant &argument,
+           bool reuseOutputs) {
     ComPtr<IMMDeviceEnumerator> enumerator;
     if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
                                 IID_PPV_ARGS(&enumerator)))) {
+        s.outputs.clear();
         s.audioError = QStringLiteral("无法访问声音设备");
         return;
     }
@@ -690,6 +692,12 @@ void audio(SystemControlSnapshot &s, SystemControls::Command command, const QVar
             s.muted = muted;
         }
     }
+    // The selected output has its own change notifications. A drag only needs
+    // the endpoint volume unless the default endpoint changed in the meantime.
+    if (reuseOutputs && s.audioAvailable && std::any_of(s.outputs.cbegin(), s.outputs.cend(),
+            [&current](const auto &output) { return output.current && output.id == current; }))
+        return;
+    s.outputs.clear();
     ComPtr<IMMDeviceCollection> outputs;
     if (SUCCEEDED(enumerator->EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE, &outputs))) {
         UINT count = 0;
@@ -1039,12 +1047,14 @@ SystemControlSnapshot SystemControls::perform(
             bluetooth(state, request.command, request.argument, *connections);
         }
         if (cancelled()) return state;
-        state.audioAvailable = false;
-        state.volume = 0;
-        state.muted = false;
-        state.outputs.clear();
-        state.audioError.clear();
-        audio(state, request.command, request.argument);
+        if (!state.initialized || request.command != Command::Brightness) {
+            state.audioAvailable = false;
+            state.volume = 0;
+            state.muted = false;
+            state.audioError.clear();
+            audio(state, request.command, request.argument,
+                  state.initialized && request.command == Command::Volume);
+        }
         if (cancelled()) return state;
         if (request.fields & 4) {
             state.brightnessAvailable = false;
@@ -1181,6 +1191,7 @@ SystemControls::SystemControls(QObject *parent, Backend backend, PowerSource pow
             result.displayError = m_state.displayError;
         }
         m_state = std::move(result);
+        m_activeSliderWrite = {Command::Refresh, {}};
         if (wasInitialized && wasBluetoothOn != m_state.bluetoothOn && m_activeCommand != Command::Bluetooth) {
             ++m_radioGeneration;
             m_devicePower.clear();
@@ -1279,6 +1290,17 @@ QString SystemControls::bluetoothOperation(const QString &deviceId) const {
 void SystemControls::requestBrightness(int level, const QString &targetId) {
     enqueue({Command::Brightness, level, targetId});
 }
+QVariant SystemControls::pendingSliderValue(Command command, const QString &targetId) const {
+    const auto matches = [command, &targetId](const Request &request) {
+        return request.command == command
+            && (command != Command::Brightness
+                || request.brightnessId.compare(targetId, Qt::CaseInsensitive) == 0);
+    };
+    const auto pending = std::find_if(m_pending.crbegin(), m_pending.crend(), matches);
+    if (pending != m_pending.crend())
+        return pending->argument;
+    return matches(m_activeSliderWrite) ? m_activeSliderWrite.argument : QVariant{};
+}
 void SystemControls::enqueue(Request request) {
     if (bluetoothDeviceCommand(request.command)) {
         m_forceDevicePower = true; m_devicePower.clear();
@@ -1312,17 +1334,21 @@ void SystemControls::start(Request request) {
     request.brightnessScreen = m_brightnessScreen;
     m_activeBrightnessGeneration = m_brightnessGeneration;
     const bool first = !m_state.initialized;
-    request.readWifiNetworks = m_details && m_detail == "wifi";
-    if (first || !m_lastNetwork.isValid() || m_lastNetwork.elapsed() > 15000 ||
+    const bool sliderWrite = request.command == Command::Volume || request.command == Command::Brightness;
+    if (sliderWrite)
+        m_activeSliderWrite = request;
+    const bool readServices = first || !sliderWrite;
+    request.readWifiNetworks = readServices && m_details && m_detail == "wifi";
+    if (readServices && (first || !m_lastNetwork.isValid() || m_lastNetwork.elapsed() > 15000 ||
         request.readWifiNetworks || m_state.wifiConnecting || request.command == Command::Wifi ||
-        request.command == Command::ConnectWifi || request.command == Command::DisconnectWifi)
+        request.command == Command::ConnectWifi || request.command == Command::DisconnectWifi))
         request.fields |= 1;
-    if (first || !m_lastBluetooth.isValid() || m_lastBluetooth.elapsed() > 60000 ||
+    if (readServices && (first || !m_lastBluetooth.isValid() || m_lastBluetooth.elapsed() > 60000 ||
         (m_details && m_detail == "bluetooth") || m_state.bluetoothConnecting || std::any_of(m_state.devices.cbegin(), m_state.devices.cend(),
-            [](const auto &device) { return device.connecting; }) || request.command == Command::Bluetooth || bluetoothDeviceCommand(request.command))
+            [](const auto &device) { return device.connecting; }) || request.command == Command::Bluetooth || bluetoothDeviceCommand(request.command)))
         request.fields |= 2;
-    if (first || m_brightnessNeedsRefresh || (m_details && (m_detail.isEmpty() || m_detail == "display")) ||
-        request.command == Command::Brightness) {
+    if ((readServices && (first || m_brightnessNeedsRefresh || (m_details && (m_detail.isEmpty() || m_detail == "display"))))
+        || request.command == Command::Brightness) {
         request.fields |= 4;
         m_brightnessNeedsRefresh = false;
     }

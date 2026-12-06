@@ -22,6 +22,9 @@ class DesktopInput final : public QObject, public QAbstractNativeEventFilter {
     void startWindowMove(quintptr id);
     void movedWindow(quintptr id);
     void setDockPointerMotionHandler(std::function<void(QPoint)> handler);
+    void setStageDragHandler(std::function<void(quintptr, QPoint)> handler) {
+        m_stageDrag = std::move(handler);
+    }
     void setStageDropHandler(std::function<bool(quintptr, QPoint, const QRect &, int)> handler) {
         m_stageDrop = std::move(handler);
     }
@@ -52,7 +55,11 @@ class DesktopInput final : public QObject, public QAbstractNativeEventFilter {
     QTimer m_corners;
     QElapsedTimer m_dwell, m_cooldown;
     int m_corner = -1;
+    QRect movingStageBounds() const;
+    void clearStageDrag();
+    std::function<void(quintptr, QPoint)> m_stageDrag;
     std::function<bool(quintptr, QPoint, const QRect &, int)> m_stageDrop;
+    QTimer m_stageDragTimer;
     quintptr m_movingWindow = 0;
     QRect m_moveStart;
     quintptr m_moveHook = 0, m_mouseHook = 0;

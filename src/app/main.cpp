@@ -1,13 +1,13 @@
+#include "shell/applicationcatalog.h"
 #include "platform/startupregistration.h"
 #include "ui/macdialog.h"
 #include "widgets/desktopwidget.h"
 #include "ui/firstrunwizard.h"
 #include "app/appsettings.h"
+#include "app/fontsettings.h"
 #include "config.h"
 #include "shell/desktopbranding.h"
 #include "shell/desktopcontroller.h"
-#include "finder/FinderActivation.h"
-#include "finder/WindowsIntegration.h"
 #include <QCommandLineParser>
 #include <QDebug>
 #include "rendering/renderdiagnostics.h"
@@ -21,7 +21,6 @@
 #include <QScreen>
 #include <QTimer>
 #include <QQuickWindow>
-#include <QQuickStyle>
 #include <QSurfaceFormat>
 
 #ifdef Q_OS_WIN
@@ -41,37 +40,41 @@ int main(int argc, char* argv[])
     QCoreApplication::setAttribute(Qt::AA_UseDesktopOpenGL);
     QQuickWindow::setGraphicsApi(QSGRendererInterface::OpenGL);
 #endif
-    QQuickStyle::setStyle(QStringLiteral("Basic"));
     QQuickWindow::setDefaultAlphaBuffer(true);
     auto surfaceFormat = QSurfaceFormat::defaultFormat();
+    surfaceFormat.setSwapBehavior(QSurfaceFormat::DoubleBuffer);
     surfaceFormat.setSwapInterval(1);
     QSurfaceFormat::setDefaultFormat(surfaceFormat);
+    AppFonts::configurePlatformFontEngine();
     QApplication app(argc, argv);
     QCommandLineParser parser;
     parser.setApplicationDescription(QStringLiteral("macdowsOS Desktop"));
     parser.addHelpOption();
-    parser.addOption({QStringLiteral("no-finder-takeover"), QStringLiteral("本次启动跳过 Explorer 窗口转交")});
-    parser.addOption({QStringLiteral("open"), QStringLiteral("在 Finder 中打开文件夹"), QStringLiteral("folder")});
-    parser.addOption({QStringLiteral("reveal"), QStringLiteral("在 Finder 中显示文件"), QStringLiteral("file")});
-    parser.addPositionalArgument(QStringLiteral("folder"), QStringLiteral("在 Finder 中打开的文件夹"), QStringLiteral("[folder...]"));
+    parser.addOption({QStringLiteral("open"), QStringLiteral("在文件资源管理器中打开文件夹"), QStringLiteral("folder")});
+    parser.addOption({QStringLiteral("reveal"), QStringLiteral("在文件资源管理器中定位文件"), QStringLiteral("file")});
+    parser.addPositionalArgument(QStringLiteral("folder"), QStringLiteral("要打开的文件夹"), QStringLiteral("[folder...]"));
     parser.process(app);
-    FinderActivation::Request request{parser.positionalArguments(), {}};
+    auto folders = parser.positionalArguments();
     if (parser.isSet(QStringLiteral("open")))
-        request.folders.prepend(parser.value(QStringLiteral("open")));
-    if (parser.isSet(QStringLiteral("reveal"))) {
-        const auto file = parser.value(QStringLiteral("reveal"));
-        if (!request.folders.isEmpty() || file.isEmpty() || file.contains(QChar::Null)) {
-            qCritical("Invalid file reveal argument");
-            return 2;
+        folders.prepend(parser.value(QStringLiteral("open")));
+    const bool reveal = parser.isSet(QStringLiteral("reveal"));
+    if (reveal && !folders.isEmpty())
+        return 2;
+    if (reveal)
+        folders.append(parser.value(QStringLiteral("reveal")));
+    if (!folders.isEmpty()) {
+        int exitCode = 0;
+        for (const auto &path : folders) {
+            if (path.isEmpty() || path.contains(QChar::Null)) {
+                exitCode = 2;
+                continue;
+            }
+            const QString target = QDir::cleanPath(QDir::current().absoluteFilePath(path));
+            const QString option = reveal ? QStringLiteral("--reveal") : QStringLiteral("--open");
+            if (!ApplicationCatalog::launchFiles({option, target}))
+                exitCode = 2;
         }
-        request.revealFile = QDir::cleanPath(QDir::current().absoluteFilePath(file));
-    }
-    for (auto &folder : request.folders) {
-        if (folder.isEmpty() || folder.contains(QChar::Null)) {
-            qCritical("Invalid folder argument");
-            return 2;
-        }
-        folder = QDir::cleanPath(QDir::current().absoluteFilePath(folder));
+        return exitCode;
     }
 #ifdef Q_OS_WIN
     // 全局互斥量保证托盘与配置只有一个进程管理；创建失败时退出，避免重复组件及并发写入。
@@ -82,19 +85,12 @@ int main(int argc, char* argv[])
         return 1;
     if (GetLastError() == ERROR_ALREADY_EXISTS) {
         CloseHandle(instanceMutex);
-        if (request.isEmpty()) {
-            // 旧版与新版共用单实例锁，明确解释退出原因，避免双击后无反馈。
-            qWarning("Another macdowsOS Desktop or legacy Widget instance is already running");
-            MessageBoxW(nullptr,
-                L"macdowsOS Desktop 或旧版 macdowsOS Widget 已在后台运行。\n\n"
-                L"请在系统托盘中打开已运行的程序；如需启动新版，请先从托盘菜单退出旧版，再重新打开。",
-                L"macdowsOS Desktop 已在运行", MB_OK | MB_ICONINFORMATION | MB_SETFOREGROUND);
-            return 0;
-        }
-        QString error;
-        if (FinderActivation::send(request, &error)) return 0;
-        qCritical().noquote() << error;
-        return 2;
+        qWarning("Another macdowsOS Desktop or legacy Widget instance is already running");
+        MessageBoxW(nullptr,
+            L"macdowsOS Desktop 或旧版 macdowsOS Widget 已在后台运行。\\n\\n"
+            L"请从系统托盘打开已运行的程序。",
+            L"macdowsOS Desktop 已在运行", MB_OK | MB_ICONINFORMATION | MB_SETFOREGROUND);
+        return 0;
     }
 #endif
 
@@ -102,16 +98,6 @@ int main(int argc, char* argv[])
     if (!DesktopBranding::initialize(&migrationError)) {
         qCritical().noquote() << migrationError;
         return 1;
-    }
-    FinderActivation activation;
-    if (!activation.listen()) qWarning("Finder folder activation endpoint is unavailable");
-    if (!request.isEmpty() && !activation.enqueue(request)) {
-        qCritical("Finder activation request is invalid or too large");
-#ifdef Q_OS_WIN
-        ReleaseMutex(instanceMutex);
-        CloseHandle(instanceMutex);
-#endif
-        return 2;
     }
     app.setApplicationVersion(QString::fromLatin1(AppConfig::Version));
     app.setOrganizationName(QStringLiteral("macdowsOS"));
@@ -169,7 +155,7 @@ int main(int argc, char* argv[])
         const AppSettings saved;
         RenderDiagnostics::write("render.settings", QString("renderScale=%1 liveBackdrop=%2 lowPower=%3 mouseThrough=%4 material=liquidGlass fontSmoothing=%5")
             .arg(saved.value("performance/renderScale").toDouble())
-            .arg(true)
+            .arg(saved.value("appearance/liveBackdrop").toBool())
             .arg(saved.value("interaction/lowPowerRefresh").toBool())
             .arg(saved.value("interaction/mouseThrough").toBool())
             .arg(saved.value("appearance/fontSmoothing").toInt()));
@@ -191,27 +177,8 @@ int main(int argc, char* argv[])
     if (firstRun)
         QTimer::singleShot(0, &app, &DesktopWidget::showSettingsDialog);
     auto* desktop = new DesktopController(&app);
-    activation.setHandler([desktop](const FinderActivation::Request &request) {
-        if (!request.revealFile.isEmpty())
-            desktop->revealFinderFile(request.revealFile);
-        else
-            for (const auto &path : request.folders) desktop->dispatch(QStringLiteral("finder:") + path);
-    });
-    if (app.property("finderActivationReady").toBool()) {
-        auto *integration = WindowsIntegration::instance();
-        if (!parser.isSet(QStringLiteral("no-finder-takeover")) && !integration->applyStartupDefault())
-            qWarning().noquote() << integration->lastError();
-    }
     desktop->start();
-    if (app.property("finderActivationReady").toBool()) {
-        auto *integration = WindowsIntegration::instance();
-        integration->startExplorerRouting([desktop](const ExplorerWindowState &state) {
-            return desktop->prepareExplorerWindow(state);
-        });
-    }
     const int result = app.exec();
-    WindowsIntegration::instance()->startExplorerRouting({});
-    activation.setHandler({});
     delete desktop;
     DesktopWidget::shutdown();
     if (!AppSettings::flushPendingWrites())

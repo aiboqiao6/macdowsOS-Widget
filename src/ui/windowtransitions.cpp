@@ -15,7 +15,12 @@
 #include <QSignalBlocker>
 #include <QTimer>
 #include <QChronoTimer>
+#include <algorithm>
 #include "rendering/qtglassflowscene.h"
+#ifdef Q_OS_WIN
+#include <qt_windows.h>
+#include <dwmapi.h>
+#endif
 
 namespace {
 class ClosingGlass final : public QtGlassFlowScene {
@@ -70,7 +75,9 @@ public:
         setGeometry(QRect(source->mapToGlobal(QPoint()), source->size()));
         if (!source->mask().isEmpty())
             setMask(source->mask());
-        m_id = winId();
+        winId();
+        WindowTransitions::disableNativeMotion(this);
+        m_id = internalWinId();
         NativeWindows::registerGlassWindow(m_id);
 
         const qreal dpr = source->devicePixelRatioF();
@@ -208,11 +215,19 @@ private:
         for (auto* animation : frame->findChildren<QPropertyAnimation*>(QString(), Qt::FindDirectChildrenOnly))
             delete animation;
         auto* fade = new QPropertyAnimation(frame, "windowOpacity", frame);
-        connect(fade, &QPropertyAnimation::finished, frame, &QObject::deleteLater);
+        connect(fade, &QPropertyAnimation::finished, frame, [frame] {
+            frame->hide();
+            frame->deleteLater();
+        });
         WindowTransitions::startOpacity(*fade, opacity, 0., duration, ShellMotion::curve("out"));
     }
     bool eventFilter(QObject* target, QEvent* event) override {
         if (m_shuttingDown) return false;
+        if (event->type() == QEvent::WinIdChange) {
+            if (auto* window = qobject_cast<QWidget*>(target); window && window->isWindow())
+                WindowTransitions::disableNativeMotion(window);
+            return false;
+        }
         if (event->type() != QEvent::Paint && event->type() != QEvent::Show && event->type() != QEvent::Hide
             && event->type() != QEvent::Destroy) return false;
         auto* w = qobject_cast<QWidget*>(target);
@@ -246,6 +261,7 @@ private:
         const char* metric = event->type() == QEvent::Show ? "motion.windowOpenMs" : "motion.windowCloseMs";
         const int duration = SettingsAppearance::motion(w, qRound(ShellAppearance::number(metric)));
         if (!m_states.contains(w)) {
+            m_states[w].opacity = w->windowOpacity();
             connect(w, &QObject::destroyed, this, [this, w] {
                 auto found = m_states.find(w);
                 if (found != m_states.end() && found->holdingCover && found->closing)
@@ -254,8 +270,19 @@ private:
             });
         }
         auto& state = m_states[w];
+        if (event->spontaneous() || duration <= 0) {
+            // Native state changes and disabled motion have no application fade.
+            settle(state);
+            if (event->type() == QEvent::Show)
+                w->setWindowOpacity(state.opacity);
+            return false;
+        }
         if (event->type() == QEvent::Show) {
             state.rootGlass = rootGlass != nullptr;
+            WindowTransitions::disableNativeMotion(w);
+            if (state.closing && (!state.closing->isVisible()
+                                  || state.closing->geometry() != QRect(w->mapToGlobal(QPoint()), w->size())))
+                delete state.closing.data();
             const qreal startOpacity = state.closing ? state.closing->windowOpacity() : 0.0;
             state.holdingCover = bool(state.closing);
             if (state.closing)
@@ -276,9 +303,18 @@ private:
             fade->setEasingCurve(ShellMotion::curve("out"));
             state.waitingForPaint = true;
             QObject::disconnect(state.firstGlassFrame);
-            // A GL surface can paint a transparent buffer while its backdrop is
-            // pending. Start once it publishes a complete frame.
-            if (auto* glass = rootGlass ? rootGlass : w->findChild<QtGlassFlowScene*>()) {
+            // Hidden pages cannot submit frames. Only wait for a surface that
+            // participates in the window's first composition.
+            auto* glass = rootGlass;
+            if (!glass) {
+                const auto scenes = w->findChildren<QtGlassFlowScene*>();
+                const auto visible = std::find_if(scenes.cbegin(), scenes.cend(), [w](auto* scene) {
+                    return scene->isVisibleTo(w);
+                });
+                if (visible != scenes.cend())
+                    glass = *visible;
+            }
+            if (glass) {
                 QPointer<QWidget> source = w;
                 QPointer<QtGlassFlowScene> scene = glass;
                 state.firstGlassFrame = connect(glass, &QOpenGLWidget::frameSwapped, this,
@@ -319,7 +355,50 @@ private:
 void WindowTransitions::install() {
     if (!qApp || qApp->property("windowTransitionsInstalled").toBool()) return;
     qApp->setProperty("windowTransitionsInstalled", true);
+    QApplication::setEffectEnabled(Qt::UI_AnimateTooltip, false);
+    QApplication::setEffectEnabled(Qt::UI_FadeTooltip, false);
     qApp->installEventFilter(new Transitions(qApp));
+}
+
+void WindowTransitions::disableNativeMotion(QWidget* window)
+{
+#ifdef Q_OS_WIN
+    if (const auto id = window->internalWinId()) {
+        const BOOL disabled = TRUE;
+        if (SUCCEEDED(DwmSetWindowAttribute(reinterpret_cast<HWND>(id), DWMWA_TRANSITIONS_FORCEDISABLED,
+                                            &disabled, sizeof(disabled))))
+            window->setProperty("nativeWindowMotionDisabled", true);
+    }
+#else
+    Q_UNUSED(window);
+#endif
+}
+
+WindowTransitions::FrameGate::~FrameGate()
+{
+    cancel();
+}
+
+void WindowTransitions::FrameGate::cancel()
+{
+    QObject::disconnect(m_connection);
+    m_connection = {};
+}
+
+void WindowTransitions::FrameGate::wait(QtGlassFlowScene* scene, QObject* receiver,
+                                        std::function<void()> ready)
+{
+    cancel();
+    m_connection = QObject::connect(scene, &QOpenGLWidget::frameSwapped, receiver,
+        [this, scene, ready = std::move(ready)] {
+            if (!scene->isVisible() || !scene->hasCompleteFrame())
+                return;
+            // Copy the callback before disconnecting its owning connection.
+            auto callback = ready;
+            cancel();
+            callback();
+        });
+    scene->update();
 }
 
 void WindowTransitions::startOpacity(QVariantAnimation& animation, qreal from, qreal to, int duration,
@@ -341,8 +420,7 @@ void WindowTransitions::startOpacity(QVariantAnimation& animation, qreal from, q
 
 void WindowTransitions::OpacityFade::stop()
 {
-    QObject::disconnect(m_firstFrame);
-    m_firstFrame = {};
+    m_firstFrame.cancel();
     QVariantAnimation::stop();
 }
 
@@ -352,12 +430,9 @@ void WindowTransitions::OpacityFade::begin(QWidget* window, qreal target, int du
     stop();
     auto* scene = qobject_cast<QtGlassFlowScene*>(window);
     if (target > window->windowOpacity() && scene && !scene->hasCompleteFrame()) {
-        m_firstFrame = QObject::connect(scene, &QOpenGLWidget::frameSwapped, this,
-            [this, scene, target, duration, curve] {
-                if (scene->isVisible() && scene->hasCompleteFrame())
-                    begin(scene, target, duration, curve);
-            });
-        scene->update();
+        m_firstFrame.wait(scene, this, [this, scene, target, duration, curve] {
+            begin(scene, target, duration, curve);
+        });
         return;
     }
     startOpacity(*this, window->windowOpacity(), target, duration, curve);

@@ -17,6 +17,7 @@
 #include <QPainter>
 #include <QPainterPath>
 #include <QScreen>
+#include <QSignalBlocker>
 #include <QtMath>
 #include <utility>
 #ifdef Q_OS_WIN
@@ -31,14 +32,14 @@ public:
         QRectF rect;
         QImage icon;
         bool operator==(const Badge &other) const {
-            return rect == other.rect && icon.cacheKey() == other.icon.cacheKey();
+            return rect == other.rect && (icon.cacheKey() == other.icon.cacheKey() || icon == other.icon);
         }
     };
 
-    explicit StageBadgeLayer(QWidget *strip)
+    explicit StageBadgeLayer(QWidget *strip, bool fixedCanvas = false)
         : QWidget(strip, Qt::Tool | Qt::FramelessWindowHint | Qt::NoDropShadowWindowHint
                             | Qt::WindowStaysOnTopHint | Qt::WindowTransparentForInput
-                            | Qt::WindowDoesNotAcceptFocus) {
+                            | Qt::WindowDoesNotAcceptFocus), m_fixedCanvas(fixedCanvas) {
         setObjectName(QStringLiteral("desktopStageBadges"));
         setProperty("windowTransitionsExcluded", true);
         setAttribute(Qt::WA_TranslucentBackground);
@@ -48,20 +49,24 @@ public:
 
     ~StageBadgeLayer() override { NativeWindows::unregisterGlassWindow(m_nativeId); }
 
-    void present(QList<Badge> badges, const QRect &clip) {
-        QRectF bounds;
+    void present(QList<Badge> badges, const QRect &clip, const QPainterPath &drop = {}, qreal progress = 0.) {
+        QRectF bounds = drop.boundingRect().intersected(clip);
         for (const auto &badge : std::as_const(badges))
             bounds = bounds.united(badge.rect.intersected(clip));
-        if (bounds.isEmpty()) {
+        if (clip.isEmpty() || (bounds.isEmpty() && (!m_fixedCanvas || !isVisible()))) {
             hide();
             return;
         }
-        const QRect local = bounds.toAlignedRect();
+        const QRect local = m_fixedCanvas ? clip : bounds.toAlignedRect();
         const QRect global(parentWidget()->mapToGlobal(local.topLeft()), local.size());
         for (auto &badge : badges)
             badge.rect.translate(-local.topLeft());
-        const bool changed = m_badges != badges;
-        m_badges = std::move(badges);
+        const bool changed = m_badges != badges || m_drop != drop || m_dropProgress != progress;
+        if (changed) {
+            m_badges = std::move(badges);
+            m_drop = drop;
+            m_dropProgress = progress;
+        }
         if (geometry() != global)
             setGeometry(global);
         const WId id = winId();
@@ -80,13 +85,24 @@ protected:
     void paintEvent(QPaintEvent *) override {
         QPainter painter(this);
         painter.setRenderHint(QPainter::SmoothPixmapTransform);
+        if (!m_drop.isEmpty()) {
+            painter.setRenderHint(QPainter::Antialiasing);
+            QColor accent = ShellPreferences::instance()->accent();
+            accent.setAlphaF(.18 * m_dropProgress);
+            painter.fillPath(m_drop, accent);
+            accent.setAlphaF(.85 * m_dropProgress);
+            painter.strokePath(m_drop, QPen(accent, 2., Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+        }
         for (const auto &badge : m_badges)
             painter.drawImage(badge.rect, badge.icon);
     }
 
 private:
     QList<Badge> m_badges;
+    QPainterPath m_drop;
+    qreal m_dropProgress = 0.;
     WId m_nativeId = 0;
+    bool m_fixedCanvas = false;
 };
 
 WindowOverview::WindowOverview(WindowModel *model, bool stage,
@@ -100,7 +116,35 @@ WindowOverview::WindowOverview(WindowModel *model, bool stage,
         setDesktopCaptureEnabled(false);
         setProperty("windowTransitionsExcluded", true);
         enableShapeInput();
-        m_stageBadges = std::make_unique<StageBadgeLayer>(this);
+        connect(this, &QtGlassFlowScene::frameComposing, this, [this] {
+            if (m_stagePresentationPending)
+                commitStagePresentation();
+        });
+        m_stageBadges = std::make_unique<StageBadgeLayer>(this, true);
+        m_stageDropAnimation.setEasingCurve(QEasingCurve::OutCubic);
+        connect(&m_stageDropAnimation, &QVariantAnimation::valueChanged, this, [this](const QVariant &value) {
+            m_stageDropProgress = value.toReal();
+            if (isVisible())
+                updateStageBadges();
+        });
+        m_stageDragReturn.setStartValue(0.);
+        m_stageDragReturn.setEndValue(1.);
+        m_stageDragReturn.setEasingCurve(QEasingCurve::OutCubic);
+        connect(&m_stageDragReturn, &QVariantAnimation::valueChanged, this, [this](const QVariant &value) {
+            const QRect destination = stageDragLandingBounds();
+            if (!m_stageDrag || destination.isEmpty()) {
+                finishStageDrag();
+                return;
+            }
+            const qreal progress = value.toReal();
+            const auto interpolate = [progress](const QPoint &from, const QPoint &to) {
+                return (QPointF(from) + QPointF(to - from) * progress).toPoint();
+            };
+            m_stageDrag->setGeometry(QRect(interpolate(m_stageDragReturnFrom.topLeft(), destination.topLeft()),
+                                           interpolate(m_stageDragReturnFrom.bottomRight(), destination.bottomRight())));
+            updateStageDragBadge();
+        });
+        connect(&m_stageDragReturn, &QVariantAnimation::finished, this, &WindowOverview::finishStageDrag);
         m_stageProjectionAnimation.setStartValue(0.);
         m_stageProjectionAnimation.setEndValue(qreal(DesktopWindowMotion::stageSpringSettlingMs));
         m_stageProjectionAnimation.setDuration(DesktopWindowMotion::stageSpringSettlingMs);
@@ -109,7 +153,7 @@ WindowOverview::WindowOverview(WindowModel *model, bool stage,
                     m_stageProjection = DesktopWindowMotion::stageSpringSample(
                         elapsed.toReal(), m_stageProjectionStart.position, m_stageFlattened ? 1. : 0.,
                         m_stageProjectionStart.velocity);
-                    updateStagePresentation();
+                    updateStagePresentation(true);
                 });
         m_stageVisibility.setStartValue(0.);
         m_stageVisibility.setEndValue(qreal(DesktopWindowMotion::stageSpringSettlingMs));
@@ -121,10 +165,12 @@ WindowOverview::WindowOverview(WindowModel *model, bool stage,
                         m_stageRequested ? 1. : 0., m_stageVisibilityStart.velocity);
                     m_stageProgress = sample.position;
                     m_stageVelocity = sample.velocity;
-                    updateStagePresentation();
+                    updateStagePresentation(true);
                 });
         connect(&m_stageVisibility, &QVariantAnimation::finished, this, [this] {
             if (m_stageRequested) {
+                if (m_stagePresentationPending)
+                    updateStagePresentation();
                 setHoveredHit(hitAt(mapFromGlobal(QCursor::pos())));
                 retargetStageFeedback();
             } else {
@@ -142,8 +188,17 @@ WindowOverview::WindowOverview(WindowModel *model, bool stage,
                         entry.scale = sample.position;
                         entry.scaleVelocity = sample.velocity;
                     }
-                    updateStagePresentation();
+                    updateStagePresentation(true);
                 });
+        m_stageRows.setStartValue(0.);
+        m_stageRows.setEndValue(1.);
+        m_stageRows.setEasingCurve(QEasingCurve::OutCubic);
+        connect(&m_stageRows, &QVariantAnimation::valueChanged, this, [this](const QVariant &value) {
+            const qreal remaining = 1. - value.toReal();
+            for (auto &entry : m_entries)
+                entry.rowOffset = entry.rowFrom * remaining;
+            updateStagePresentation(true);
+        });
         m_stageEdge.setInterval(50);
         m_stageEdge.setTimerType(Qt::PreciseTimer);
         connect(&m_stageEdge, &QTimer::timeout, this, &WindowOverview::updateStageVisibility);
@@ -157,24 +212,31 @@ WindowOverview::WindowOverview(WindowModel *model, bool stage,
         });
         m_stageExitHandoff.setInterval(16);
         connect(&m_stageExitHandoff, &QTimer::timeout, this, [this] {
-            if (m_stageExitSources != DesktopWindowMotion::stageExitPreviewSources())
+            if (m_stageExitSources != DesktopWindowMotion::stageMotionPreviewSources()) {
                 updateStageThumbnails();
+                update();
+            }
         });
     }
     connect(model, &WindowModel::changed, this, [this] {
-        if (isVisible())
+        if (isVisible() && (!m_stage || (m_stageScreen && m_model->stageEnabled())))
             synchronize();
     });
     connect(ShellPreferences::instance(), &ShellPreferences::changed, this,
             [this](const QString &key) {
                 if (key.startsWith("shell/overview/") || key.startsWith("shell/stage/") ||
                     key == "shell/iconStyle" || key == "shell/accent") {
-                    if (isVisible())
+                    if (isVisible() && (!m_stage || m_stageScreen))
                         synchronize();
                 }
             });
 }
 namespace {
+QSize stageWindowLayoutSize(const DesktopWindow &window) {
+    return (window.minimized && !window.lastVisibleBounds.isEmpty()
+        ? window.lastVisibleBounds : window.bounds).size();
+}
+
 constexpr int stageEdgeInset = 16;
 constexpr int stageTileGap = 30;
 constexpr int stageMinimumRows = 4;
@@ -191,9 +253,6 @@ constexpr int stageOcclusionWidth = 30;
 constexpr qreal stageCornerRadius = 8;
 constexpr qreal stageContinuousCornerExtent = 1.528664947;
 constexpr qreal stageInteractionDistance = 16;
-constexpr qreal stageIconLeftOffset = -10;
-constexpr qreal stageIconBottomOffset = 10;
-constexpr qreal stageIconSize = 28;
 constexpr qreal stagePileSpacing = 16;
 constexpr qreal stageStackDepthStep = .1;
 constexpr qreal stagePileRotation = 75;
@@ -269,20 +328,11 @@ public:
         setAttribute(Qt::WA_ShowWithoutActivating);
         setProperty("windowTransitionsExcluded", true);
         setGeometry(bounds);
-        const auto shape = stagePreviewContour(QRectF(rect()));
-        setMask(QRegion(shape.toFillPolygon().toPolygon()));
         show();
 #ifdef Q_OS_WIN
         if (SUCCEEDED(DwmRegisterThumbnail(reinterpret_cast<HWND>(winId()),
-                                          reinterpret_cast<HWND>(window.id), &m_thumbnail))) {
-            const qreal scale = devicePixelRatioF();
-            DWM_THUMBNAIL_PROPERTIES properties{};
-            properties.dwFlags = DWM_TNP_RECTDESTINATION | DWM_TNP_VISIBLE | DWM_TNP_OPACITY;
-            properties.fVisible = TRUE;
-            properties.opacity = 255;
-            properties.rcDestination = {0, 0, qRound(width() * scale), qRound(height() * scale)};
-            DwmUpdateThumbnailProperties(m_thumbnail, &properties);
-        }
+                                          reinterpret_cast<HWND>(window.id), &m_thumbnail)))
+            updateThumbnail();
 #endif
     }
     ~StageDragPreview() override {
@@ -293,6 +343,16 @@ public:
     }
 
 protected:
+    void resizeEvent(QResizeEvent *event) override {
+        QWidget::resizeEvent(event);
+        const auto shape = stagePreviewContour(QRectF(rect()));
+        setMask(QRegion(shape.toFillPolygon().toPolygon()));
+#ifdef Q_OS_WIN
+        if (m_thumbnail)
+            updateThumbnail();
+#endif
+    }
+
     void paintEvent(QPaintEvent *) override {
         QPainter painter(this);
         painter.fillRect(rect(), QColor(40, 40, 44));
@@ -303,6 +363,16 @@ protected:
 private:
     QImage m_icon;
 #ifdef Q_OS_WIN
+    void updateThumbnail() {
+        const qreal scale = devicePixelRatioF();
+        DWM_THUMBNAIL_PROPERTIES properties{};
+        properties.dwFlags = DWM_TNP_RECTDESTINATION | DWM_TNP_VISIBLE | DWM_TNP_OPACITY;
+        properties.fVisible = TRUE;
+        properties.opacity = 255;
+        properties.rcDestination = {0, 0, qRound(width() * scale), qRound(height() * scale)};
+        DwmUpdateThumbnailProperties(m_thumbnail, &properties);
+    }
+
     HTHUMBNAIL m_thumbnail = nullptr;
 #endif
 };
@@ -378,16 +448,102 @@ bool WindowOverview::stageUsesRightEdge(QScreen *screen) const {
     return stageDockIsOn(screen) && ShellPreferences::instance()->value("shell/dock/position").toInt() == 1;
 }
 
+void WindowOverview::updateStageDropPreview(quintptr id, QPoint pointer) {
+    if (id && (!m_stageScreen || !m_model->stageEnabled() || !stageBounds(m_stageScreen).contains(pointer)))
+        id = 0;
+    const auto *window = id ? m_model->stageDropCandidate(id, stageDisplay()) : nullptr;
+    if (id && (!window || window->fullscreen))
+        id = 0;
+    if (id == m_stageDropWindow)
+        return;
+
+    m_stageDropWindow = id;
+    if (id) {
+        const auto incoming = *window;
+        if (!m_stageRequested)
+            open(m_stageScreen);
+        const auto rows = stageRowLayout(height());
+        const int count = qMin(rows.capacity, int(stageVisibleGroups().size()) + 1);
+        Entry slot{incoming};
+        setStageEntryGeometry(slot, rows, 0, count, 0);
+        StagePreview preview;
+        preview.layoutSize = stageWindowLayoutSize(incoming);
+        const auto layout = stagePreviewLayout(slot, preview, 0, true);
+        m_stageDropFrame = layout.projection.mapRect(layout.frame);
+    }
+    const qreal target = id ? 1. : 0.;
+    m_stageDropAnimation.stop();
+    const int duration = ShellMotion::duration("motion.windowOpenMs", qAbs(target - m_stageDropProgress));
+    if (!duration) {
+        m_stageDropProgress = target;
+        if (isVisible())
+            updateStageBadges();
+        return;
+    }
+    {
+        const QSignalBlocker configuring(&m_stageDropAnimation);
+        m_stageDropAnimation.setDuration(duration);
+        m_stageDropAnimation.setStartValue(m_stageDropProgress);
+        m_stageDropAnimation.setEndValue(target);
+        m_stageDropAnimation.setCurrentTime(0);
+    }
+    m_stageDropAnimation.start();
+}
+
+QPainterPath WindowOverview::stageDropOutline() const {
+    if (m_stageDropProgress <= 0 || m_stageDropFrame.isEmpty())
+        return {};
+    const qreal remaining = 1. - m_stageDropProgress;
+    const QSizeF size = m_stageDropFrame.size() * (1. - remaining * .22);
+    const QPointF center = m_stageDropFrame.center()
+        + QPointF(stageOffset() + (m_stageRight ? -18. : 18.) * remaining, 0.);
+    return stagePreviewContour(QRectF(center - QPointF(size.width() / 2, size.height() / 2), size));
+}
+
 bool WindowOverview::acceptStageDrop(quintptr id, QPoint pointer, int horizontalMovement, const QRect &originalBounds) {
     if (!m_stageScreen || !m_model->stageEnabled() || !stageBounds(m_stageScreen).contains(pointer))
         return false;
-    const bool right = stageUsesRightEdge(m_stageScreen);
-    const int distance = qRound(stageInteractionDistance * m_stageScreen->devicePixelRatio());
-    const bool towardStrip = right ? horizontalMovement >= distance : horizontalMovement <= -distance;
-    if (!towardStrip)
+    Q_UNUSED(horizontalMovement);
+    if (!m_model->sendToStageStrip(id, stageDisplay(), originalBounds))
         return false;
-    const bool atEdge = atStageEdge(m_stageScreen->geometry(), pointer, right);
-    return (m_stageRequested || atEdge) && m_model->sendToStageStrip(id, stageDisplay(), originalBounds);
+    m_stageDropAnimation.stop();
+    m_stageDropWindow = 0;
+    m_stageDropProgress = 0.;
+    if (isVisible())
+        updateStageBadges();
+    return true;
+}
+
+DesktopWindowMotion::StagePreviewSlices WindowOverview::stageStripTarget(quintptr id, quintptr selected) {
+    if (!m_stageScreen || m_model->stageFullscreen(stageDisplay()))
+        return {};
+    if (!m_stageRequested) {
+        if (!m_model->stageEnabled() || !ShellPreferences::instance()->value("shell/stage/recent", true).toBool())
+            return {};
+        open(m_stageScreen);
+    }
+    const auto groups = stageVisibleGroups(selected);
+    const auto rows = stageRowLayout(height());
+    const int minimizedCount = std::count_if(groups.cbegin(), groups.cend(), [this](const auto &group) {
+        return m_model->stageWindowMinimized(group.first());
+    });
+    for (int index = 0; index < groups.size(); ++index) {
+        const auto &group = groups[index];
+        const int layers = qMin<int>(group.size(), stageMaximumPileDepth);
+        for (int member = 0; member < group.size(); ++member) {
+            if (group[member].id != id)
+                continue;
+            const int depth = qMin(member, layers - 1);
+            Entry entry{group.first()};
+            entry.behind.resize(layers - 1);
+            setStageEntryGeometry(entry, rows, index, groups.size(), minimizedCount);
+            StagePreview preview;
+            preview.layoutSize = stageWindowLayoutSize(group[member]);
+            return stageMotionSlices(stagePreviewSlices(stagePreviewLayout(entry, preview, depth, true),
+                                                       preview.layoutSize, QTransform{}));
+        }
+    }
+    return {};
 }
 
 void WindowOverview::updateStageVisibility() {
@@ -439,7 +595,9 @@ void WindowOverview::updateStageVisibilityAt(QPoint pointer) {
     const QWidget *popup = QApplication::activePopupWidget();
     const bool ownPopup = popup && isAncestorOf(popup);
     const QRect strip = stageBounds(m_stageScreen);
-    const bool interacting = isVisible() && (m_pressedStageWindow || ownPopup);
+    const bool interacting = isVisible() && (m_pressedStageWindow || m_stageDrag
+                                            || m_stageDropWindow || m_stageDropProgress > 0
+                                            || !m_stageExitSources.isEmpty() || ownPopup);
     const bool pinned = ShellPreferences::instance()->value("shell/stage/recent", true).toBool();
     if (atEdge) {
         if (!m_stageEdgeEnter.isValid())
@@ -450,11 +608,11 @@ void WindowOverview::updateStageVisibilityAt(QPoint pointer) {
     const bool edgeDwellCompleted = atEdge && m_stageEdgeEnter.elapsed() >= stageEdgeEnterDelayMs;
     const QRect edgeHoldArea(strip.left(), display.top(), strip.width(), display.height());
     const bool occluded = stageOccluded(m_stageScreen, strip);
-    const bool keptVisible = pinned && !occluded && !m_model->stageDesktopVisible(stageDisplay());
+    const bool keptVisible = pinned && !occluded && !m_model->stageWallpaperVisible(stageDisplay());
     m_stageRevealedAtEdge = !keptVisible &&
         (edgeDwellCompleted || (m_stageRevealedAtEdge && edgeHoldArea.contains(pointer)));
     if (m_stageRevealedAtEdge || interacting || keptVisible) {
-        setStageFlattened(!keptVisible && occluded);
+        setStageFlattened(!m_stageDropWindow && !keptVisible && occluded);
         if (!m_stageRequested || strip != m_stageBounds || right != m_stageRight)
             open(m_stageScreen);
     } else {
@@ -583,19 +741,20 @@ void WindowOverview::open(QScreen *target, const QString &app) {
 }
 void WindowOverview::synchronize() {
     auto previous = std::exchange(m_entries, {});
-    auto list = m_model->windows();
+    const auto hoveredWindow = m_stage && m_hover >= 0 && m_hover < previous.size()
+        ? previous[m_hover].window.id : 0;
+    auto list = m_stage ? QVector<DesktopWindow>{} : m_model->windows();
     auto *p = ShellPreferences::instance();
-    if (p->value("shell/overview/recent", true).toBool())
+    if (!m_stage && p->value("shell/overview/recent", true).toBool())
         std::stable_sort(list.begin(), list.end(),
                          [](const auto &a, const auto &b) { return a.activated > b.activated; });
-    if (p->value("shell/overview/group").toBool())
+    if (!m_stage && p->value("shell/overview/group").toBool())
         std::stable_sort(list.begin(), list.end(), [](const auto &a, const auto &b) {
             return a.executable.compare(b.executable, Qt::CaseInsensitive) < 0;
         });
     const StageRowLayout stageRows = stageRowLayout(height());
     int minimizedCount = 0;
     if (m_stage) {
-        list.clear();
         const auto groups = stageVisibleGroups();
         for (const auto &group : groups)
             minimizedCount += m_model->stageWindowMinimized(group.first());
@@ -618,9 +777,7 @@ void WindowOverview::synchronize() {
                 if (applications.contains(app))
                     continue;
                 applications.insert(app);
-                const DesktopApplication application{member.executable, QFileInfo(member.executable).completeBaseName(),
-                                                     member.executable, {}, member.icon};
-                entry.appIcons.append(ShellIcons::styled(ShellIcons::dockIcon(application), false));
+                entry.appIcons.append(ShellIcons::stageWindowIcon(member.executable, member.icon));
                 if (entry.appIcons.size() == stageMaximumPileDepth)
                     break;
             }
@@ -631,14 +788,26 @@ void WindowOverview::synchronize() {
                 entry.scaleVelocity = existing->scaleVelocity;
                 entry.scaleFromVelocity = existing->scaleFromVelocity;
             }
-            const bool samePile = existing != previous.end() && existing->behind.size() == entry.behind.size()
+            const bool samePile = existing != previous.end() && existing->behind.size() >= entry.behind.size()
                 && std::equal(entry.behind.cbegin(), entry.behind.cend(), existing->behind.cbegin(),
                               [](const auto &a, const auto &b) {
                                   return a.id == b.id && a.process == b.process;
                               });
             if (samePile) {
                 std::swap(entry.front, existing->front);
-                entry.behind.swap(existing->behind);
+                for (qsizetype layer = 0; layer < entry.behind.size(); ++layer)
+                    std::swap(entry.behind[layer], existing->behind[layer]);
+            }
+            const QSize frontSize = stageWindowLayoutSize(w);
+            entry.front.sourceSizeDirty |= entry.front.layoutSize != frontSize;
+            entry.front.layoutSize = frontSize;
+            entry.front.icon = w.icon;
+            for (qsizetype layer = 0; layer < entry.behind.size(); ++layer) {
+                auto &part = entry.behind[layer];
+                const QSize layoutSize = stageWindowLayoutSize(group[layer + 1]);
+                part.sourceSizeDirty |= part.layoutSize != layoutSize;
+                part.layoutSize = layoutSize;
+                part.icon = group[layer + 1].icon;
             }
             m_entries.append(std::move(entry));
         }
@@ -663,12 +832,6 @@ void WindowOverview::synchronize() {
         if (m_entries.size() >= 30)
             break;
     }
-    for (auto &entry : previous) {
-        unregisterPreview(entry.thumbnail);
-        entry.front.release();
-        for (auto &preview : entry.behind)
-            preview.release();
-    }
     const int count = m_entries.size();
     const int columns =
         m_stage ? 1 : qMax(1, qMin(5, qCeil(qSqrt(count * width() / qreal(qMax(1, height()))))));
@@ -679,10 +842,23 @@ void WindowOverview::synchronize() {
     m_hits.clear();
     if (m_stage)
         m_hover = -1;
+    const int reflowDuration = m_stageRequested ? ShellMotion::duration("motion.windowOpenMs", .6) : 0;
+    bool retargetRows = false;
     for (int i = 0; i < count; ++i) {
         auto &e = m_entries[i];
         if (m_stage) {
             setStageEntryGeometry(e, stageRows, i, count, minimizedCount);
+            if (reflowDuration) {
+                const auto old = std::find_if(previous.cbegin(), previous.cend(), [&e](const Entry &entry) {
+                    return entry.window.id == e.window.id && entry.window.process == e.window.process;
+                });
+                if (old != previous.cend()) {
+                    const qreal delta = old->tile.top() - e.tile.top();
+                    retargetRows |= !qFuzzyIsNull(delta);
+                    e.rowOffset = old->rowOffset + delta;
+                    e.rowFrom = old->rowFrom;
+                }
+            }
         } else {
             e.tile = QRectF(16 + (i % columns) * cellW, top + (i / columns) * cellH,
                            cellW - 10, cellH - 10);
@@ -696,19 +872,42 @@ void WindowOverview::synchronize() {
                [this] { hide(); });
     setProperty("overviewWindowCount", m_entries.size());
     if (m_stage) {
+        if (retargetRows) {
+            m_stageRows.stop();
+            for (auto &entry : m_entries)
+                entry.rowFrom = entry.rowOffset;
+            {
+                const QSignalBlocker configuring(&m_stageRows);
+                m_stageRows.setDuration(reflowDuration);
+                m_stageRows.setCurrentTime(0);
+            }
+            m_stageRows.start();
+        } else if (!reflowDuration) {
+            m_stageRows.stop();
+        }
         updateStagePresentation();
-        setHoveredHit(hitAt(mapFromGlobal(QCursor::pos())));
+        const int hit = hitAt(mapFromGlobal(QCursor::pos()));
+        // A replacement in the same row should not inherit hover from the window that left.
+        if (hit >= 0 && hit < m_entries.size() && m_entries[hit].window.id == hoveredWindow)
+            setHoveredHit(hit);
         retargetStageFeedback();
     } else {
         updateThumbnails();
         update();
+    }
+    // Configure replacement DWM thumbnails before dropping the old surfaces.
+    for (auto &entry : previous) {
+        unregisterPreview(entry.thumbnail);
+        entry.front.release();
+        for (auto &preview : entry.behind)
+            preview.release();
     }
 }
 
 QTransform WindowOverview::stageTileTransform(const Entry &entry) const {
     const QPointF pivot(m_stageRight ? entry.tile.right() : entry.tile.left(), entry.tile.center().y());
     QTransform transform;
-    transform.translate(stageOffset() + pivot.x(), pivot.y());
+    transform.translate(stageOffset() + pivot.x(), pivot.y() + entry.rowOffset);
     transform.scale(entry.scale, entry.scale);
     transform.translate(-pivot.x(), -pivot.y());
     return transform;
@@ -726,7 +925,7 @@ void WindowOverview::activateEntry(quintptr id) {
     }
     const auto entry = std::find_if(m_entries.cbegin(), m_entries.cend(),
                                     [id](const auto &item) { return item.window.id == id; });
-    if (entry == m_entries.cend() || stageSelectionLocked() || DesktopWindowMotion::stageRestorePreviewVisible(id))
+    if (entry == m_entries.cend() || DesktopWindowMotion::stageRestorePreviewVisible(id))
         return;
     auto cycle = m_model->stageWindowCycle(id);
     quintptr selected = id;
@@ -756,15 +955,47 @@ bool WindowOverview::activateStageWindow(quintptr selected, const Entry &entry, 
                                         [selected](const auto &part) { return part.id == selected; });
         preview = layer == entry.behind.cend() ? nullptr : &*layer;
     }
-    const auto slices = preview ? stageMotionSlices(preview->slices) : DesktopWindowMotion::StagePreviewSlices{};
-    if (!m_model->activateFromStage(selected, slices, stageExitTargets(selected), restoreBounds))
+    const auto transform = stageTileTransform(entry);
+    const auto motionSlices = [&](const StagePreview &part, int depth) {
+        auto slices = stageMotionSlices(part.slices);
+        if (!part.layoutSize.isEmpty() && std::none_of(slices.cbegin(), slices.cend(),
+                [](const auto &slice) { return !slice.destination.isEmpty(); })) {
+            slices = stageMotionSlices(stagePreviewSlices(stagePreviewLayout(entry, part, depth),
+                                                         part.layoutSize, transform));
+        }
+        return slices;
+    };
+    const int depth = !preview || preview == &entry.front ? 0 : int(preview - entry.behind.constData()) + 1;
+    const auto slices = preview ? motionSlices(*preview, depth) : DesktopWindowMotion::StagePreviewSlices{};
+    QList<QPair<quintptr, DesktopWindowMotion::StagePreviewSlices>> companions;
+    if (!slices.isEmpty()) {
+        auto remaining = m_model->stageGroup(selected);
+        remaining.remove(selected);
+        remaining.remove(entry.front.id);
+        for (const auto &layer : entry.behind)
+            remaining.remove(layer.id);
+        for (auto it = m_model->windows().crbegin(); it != m_model->windows().crend(); ++it) {
+            if (!remaining.contains(it->id))
+                continue;
+            StagePreview part;
+            part.layoutSize = stageWindowLayoutSize(*it);
+            companions.append({it->id, motionSlices(part, int(entry.behind.size()))});
+        }
+        for (int layer = int(entry.behind.size()) - 1; layer >= 0; --layer)
+            if (entry.behind[layer].id != selected)
+                companions.append({entry.behind[layer].id, motionSlices(entry.behind[layer], layer + 1)});
+        if (entry.front.id != selected)
+            companions.append({entry.front.id, motionSlices(entry.front, 0)});
+    }
+    const auto previousSource = std::exchange(m_stageRestoreSource, selected);
+    if (!m_model->activateFromStage(selected, slices, stageExitTargets(selected), restoreBounds, companions)) {
+        m_stageRestoreSource = previousSource;
         return false;
+    }
     m_stageRestoreSource = DesktopWindowMotion::stageRestorePreviewVisible(selected) ? selected : 0;
     if (m_stageRestoreSource)
         m_stageSelection.start();
     updateStageThumbnails();
-    if (m_stageBadges->isVisible())
-        m_stageBadges->raise();
     return true;
 }
 
@@ -806,10 +1037,12 @@ QHash<quintptr, DesktopWindowMotion::StagePreviewSlices> WindowOverview::stageEx
         setStageEntryGeometry(entry, rows, index, count, minimizedCount);
         const int layers = qMin<int>(group.size(), stageMaximumPileDepth);
         entry.behind.resize(layers - 1);
-        for (int depth = 0; depth < layers; ++depth) {
-            const auto &window = group[depth];
+        for (int layer = 0; layer < group.size(); ++layer) {
+            const auto &window = group[layer];
+            const int depth = qMin(layer, layers - 1);
             StagePreview preview;
-            preview.sourceSize = (window.minimized ? window.lastVisibleBounds : window.bounds).size();
+            preview.layoutSize = stageWindowLayoutSize(window);
+            preview.sourceSize = preview.layoutSize;
             const auto layout = stagePreviewLayout(entry, preview, depth);
             if (outgoing.contains(window.id) && !preview.sourceSize.isEmpty())
                 targets.insert(window.id, stageMotionSlices(stagePreviewSlices(layout, preview.sourceSize, motion)));
@@ -848,16 +1081,24 @@ void WindowOverview::retargetStageFeedback() {
         updateStagePresentation();
 }
 
-void WindowOverview::updateStagePresentation() {
+void WindowOverview::updateStagePresentation(bool deferNativeUpdate) {
     const qreal offset = stageOffset();
     for (int i = 0; i < m_entries.size(); ++i) {
         const auto &entry = m_entries[i];
         const auto transform = stageTileTransform(entry);
-        m_hits[i].rect = entry.tile.translated(offset, 0).united(transform.mapRect(entry.tile));
+        m_hits[i].rect = entry.tile.translated(offset, entry.rowOffset).united(transform.mapRect(entry.tile));
     }
+    if (deferNativeUpdate)
+        m_stagePresentationPending = true;
+    else
+        commitStagePresentation();
+    update();
+}
+
+void WindowOverview::commitStagePresentation() {
+    m_stagePresentationPending = false;
     synchronizeInputRegion();
     updateStageThumbnails();
-    update();
 }
 
 WindowOverview::StageRowLayout WindowOverview::stageRowLayout(int availableHeight) {
@@ -882,7 +1123,8 @@ QVector<QVector<DesktopWindow>> WindowOverview::stageVisibleGroups(std::optional
         groups.resize(rows.capacity);
         return groups;
     }
-    const int minimized = qMin<int>(groups.size() - normal, rows.capacity / 2);
+    const int minimized = qMin<int>(groups.size() - normal,
+                                    qMax(rows.capacity / 2, rows.capacity - normal));
     groups.resize(normal + minimized);
     const int excess = groups.size() - rows.capacity;
     if (excess > 0)
@@ -892,13 +1134,11 @@ QVector<QVector<DesktopWindow>> WindowOverview::stageVisibleGroups(std::optional
 
 void WindowOverview::setStageEntryGeometry(Entry &entry, const StageRowLayout &rows,
                                            int index, int count, int minimizedCount) const {
-    const int normalCount = count - minimizedCount;
     const qreal pitch = rows.height + rows.gap;
-    const qreal minimizedTop = height() - rows.gap - minimizedCount * pitch;
-    const qreal normalArea = minimizedCount ? minimizedTop : height();
-    const qreal top = index < normalCount
-        ? (normalArea - normalCount * pitch + rows.gap) / 2 + index * pitch
-        : minimizedTop + (index - normalCount) * pitch;
+    const qreal occupied = count * pitch - rows.gap;
+    const qreal first = minimizedCount == count
+        ? height() - occupied - 2 * rows.gap : (height() - occupied) / 2;
+    const qreal top = first + index * pitch;
     entry.tile = QRectF(stageEdgeInset, qMax(0., top),
                         qMax(1, width() - 2 * stageEdgeInset), rows.height);
     const qreal insetScale = qMin(1., qMin(entry.tile.width() / 42., entry.tile.height() / 46.));
@@ -968,17 +1208,21 @@ WindowOverview::StagePreviewLayout WindowOverview::stagePreviewLayout(const QRec
 
 WindowOverview::StagePreviewLayout WindowOverview::stagePreviewLayout(const Entry &entry,
                                                                       const StagePreview &preview,
-                                                                      int depth) const {
+                                                                      int depth, bool settled) const {
     const QSize displaySize = screen()->geometry().size();
     const qreal displayHeight = displaySize.height() * devicePixelRatioF();
     const auto pile = stagePileFrame(entry, depth);
-    const qreal flat = qBound(0., m_stageProjection.position, 1.);
+    const qreal flat = settled ? qreal(m_stageFlattened) : qBound(0., m_stageProjection.position, 1.);
     const qreal distance = flat == 1. ? 0. : stagePerspectiveDistance(displaySize) / (1. - flat);
-    auto result = stagePreviewLayout(pile, preview.sourceSize, entry.tile.height(),
-                                     qMax(1., displayHeight), depth, m_stageRight ? -distance : distance);
+    // The DWM thumbnail can report a different crop while its source is being
+    // minimized. Keep the preview and badge anchored to the retained window size.
+    const QSize layoutSize = preview.layoutSize.isEmpty() ? preview.sourceSize : preview.layoutSize;
+    auto result = stagePreviewLayout(pile, layoutSize, entry.tile.height(),
+                                     qMax(1., displayHeight), depth, m_stageRight ? distance : -distance);
     if (!result.frame.isEmpty()) {
         // Match the measured width change between the regular and flattened previews.
-        const qreal tiltedWidth = qMin(1., stagePerspectiveWidthRatio + .15 * (1. - m_stageProgress));
+        const qreal visibility = settled ? 1. : m_stageProgress;
+        const qreal tiltedWidth = qMin(1., stagePerspectiveWidthRatio + .15 * (1. - visibility));
         const qreal widthScale = tiltedWidth + (1. - tiltedWidth) * flat;
         result.projection *= QTransform::fromScale(widthScale, 1.);
         const QRectF bounds = result.projection.mapRect(result.frame);
@@ -1048,9 +1292,14 @@ WindowOverview::stagePreviewSlices(const StagePreviewLayout &layout, QSize sourc
 }
 
 void WindowOverview::updateStageThumbnails() {
-    const auto exits = DesktopWindowMotion::stageExitPreviewSources();
+    const auto exits = DesktopWindowMotion::stageMotionPreviewSources();
     const bool newTransition = !(exits - m_stageExitSources).isEmpty();
+    const auto completedExits = m_stageExitSources - exits;
     m_stageExitSources = exits;
+    if (completedExits.contains(m_stageRestoreSource)) {
+        m_stageRestoreSource = 0;
+        m_stageSelection.invalidate();
+    }
     if (isVisible() && !m_stageExitSources.isEmpty()) {
         if (!m_stageExitHandoff.isActive())
             m_stageExitHandoff.start(activeDisplayInterval());
@@ -1059,13 +1308,29 @@ void WindowOverview::updateStageThumbnails() {
     }
     for (auto &entry : m_entries) {
         const auto motion = stageTileTransform(entry);
-        for (int depth = int(entry.behind.size()); depth > 0; --depth)
-            updateStageThumbnail(entry.behind[depth - 1], entry, depth, motion);
+        for (int depth = int(entry.behind.size()); depth > 0; --depth) {
+            auto &preview = entry.behind[depth - 1];
+            preview.sourceSizeDirty |= completedExits.contains(preview.id);
+            updateStageThumbnail(preview, entry, depth, motion);
+        }
+        entry.front.sourceSizeDirty |= completedExits.contains(entry.front.id);
         updateStageThumbnail(entry.front, entry, 0, motion);
     }
     updateStageBadges();
-    if (newTransition && m_stageBadges->isVisible())
-        m_stageBadges->raise();
+    if (newTransition || !completedExits.isEmpty()) {
+        if (m_stageBadges->isVisible()) {
+            m_stageBadges->raise();
+            if (!completedExits.isEmpty()) {
+                m_stageBadges->repaint();
+                DesktopWindowMotion::releaseLandedStageBadges(completedExits);
+            }
+        }
+        DesktopWindowMotion::raiseStageMotionBadges();
+    }
+}
+
+bool WindowOverview::stagePreviewInMotion(quintptr id) const {
+    return id == m_stageRestoreSource || id == m_draggedStageWindow || m_stageExitSources.contains(id);
 }
 
 void WindowOverview::updateStageBadges() {
@@ -1073,22 +1338,21 @@ void WindowOverview::updateStageBadges() {
     static const QImage fallback(QStringLiteral(":/desktop/application.png"));
     for (const auto &entry : m_entries) {
         const auto front = stagePreviewLayout(entry, entry.front, 0);
-        if (front.frame.isEmpty())
+        if (front.frame.isEmpty() || stagePreviewInMotion(entry.front.id))
             continue;
         const QRectF bounds = front.projection.mapRect(front.frame);
+        const QRectF firstIcon = DesktopWindowMotion::stageBadgeRect(bounds, m_stageRight);
         const qreal spacing = entry.appIcons.size() == 3 ? -22. : -4.;
-        const qreal left = m_stageRight ? bounds.right() - stageIconLeftOffset - stageIconSize
-                                       : bounds.left() + stageIconLeftOffset;
-        const qreal step = (m_stageRight ? -1 : 1) * (stageIconSize + spacing);
-        const qreal top = bounds.bottom() + stageIconBottomOffset - stageIconSize;
+        const qreal step = (m_stageRight ? -1 : 1) * (firstIcon.width() + spacing);
         const auto motion = stageTileTransform(entry);
         for (qsizetype index = 0; index < entry.appIcons.size(); ++index) {
-            const QRectF icon(left + index * step, top, stageIconSize, stageIconSize);
+            const QRectF icon = firstIcon.translated(index * step, 0);
             const auto &image = entry.appIcons[index];
             badges.append({motion.mapRect(icon), image.isNull() ? fallback : image});
         }
     }
-    m_stageBadges->present(std::move(badges), isVisible() ? rect() : QRect{});
+    m_stageBadges->present(std::move(badges), isVisible() ? rect() : QRect{},
+                           stageDropOutline(), m_stageDropProgress);
 }
 
 void WindowOverview::updateStageThumbnail(StagePreview &preview, const Entry &entry, int depth,
@@ -1098,8 +1362,7 @@ void WindowOverview::updateStageThumbnail(StagePreview &preview, const Entry &en
     if (frame.isEmpty())
         return;
     const QRectF viewport(QPointF(0, 0), size());
-    const bool renderPreview = isVisible() && preview.id != m_stageRestoreSource
-                               && !m_stageExitSources.contains(preview.id);
+    const bool renderPreview = isVisible() && !stagePreviewInMotion(preview.id);
     if (!preview.slices.front().thumbnail) {
         if (!renderPreview || !viewport.intersects(motion.mapRect(frame)))
             return;
@@ -1115,10 +1378,14 @@ void WindowOverview::updateStageThumbnail(StagePreview &preview, const Entry &en
         }
     }
 
-    SIZE native{};
-    const auto first = reinterpret_cast<HTHUMBNAIL>(preview.slices.front().thumbnail);
-    if (SUCCEEDED(DwmQueryThumbnailSourceSize(first, &native)) && native.cx > 0 && native.cy > 0)
-        preview.sourceSize = QSize(native.cx, native.cy);
+    if (renderPreview && (preview.sourceSizeDirty || preview.sourceSize.isEmpty())) {
+        SIZE native{};
+        const auto first = reinterpret_cast<HTHUMBNAIL>(preview.slices.front().thumbnail);
+        if (SUCCEEDED(DwmQueryThumbnailSourceSize(first, &native)) && native.cx > 0 && native.cy > 0) {
+            preview.sourceSize = QSize(native.cx, native.cy);
+            preview.sourceSizeDirty = false;
+        }
+    }
     const auto slices = renderPreview
         ? stagePreviewSlices(stagePreviewLayout(entry, preview, depth), preview.sourceSize, motion)
         : std::array<PreviewSlice, stagePreviewSliceCount>{};
@@ -1213,7 +1480,7 @@ void WindowOverview::paintOverlay(QPainter &p) {
             p.setWorldTransform(stageTileTransform(e), true);
             for (int depth = int(e.behind.size()); depth >= 0; --depth) {
                 const auto &preview = depth ? e.behind[depth - 1] : e.front;
-                if (preview.id == m_stageRestoreSource || m_stageExitSources.contains(preview.id))
+                if (stagePreviewInMotion(preview.id))
                     continue;
                 const auto layout = stagePreviewLayout(e, preview, depth);
                 if (layout.frame.isEmpty())
@@ -1234,6 +1501,19 @@ void WindowOverview::paintOverlay(QPainter &p) {
                              1. / devicePixelRatioF()));
                 p.setBrush(dark ? QColor(28, 28, 31, 220) : QColor(243, 243, 246, 230));
                 p.drawPath(silhouette);
+                if (!depth && m_stageDropRow == e.window.id && m_stageDropRow != m_draggedStageWindow) {
+                    QColor border = ink();
+                    border.setAlpha(100);
+                    p.strokePath(silhouette, QPen(border, 1.5));
+                }
+                if (!preview.slices.front().thumbnail) {
+                    static const QImage fallback(QStringLiteral(":/desktop/application.png"));
+                    const auto &icon = preview.icon.isNull() ? fallback : preview.icon;
+                    const QRectF bounds = silhouette.boundingRect();
+                    const qreal extent = qMin(36., qMin(bounds.width(), bounds.height()) * .5);
+                    p.drawImage(QRectF(bounds.center() - QPointF(extent / 2, extent / 2),
+                                       QSizeF(extent, extent)), icon);
+                }
             }
             p.restore();
             continue;
@@ -1255,6 +1535,7 @@ void WindowOverview::paintOverlay(QPainter &p) {
     }
 }
 void WindowOverview::hideEvent(QHideEvent *e) {
+    m_stagePresentationPending = false;
     m_stageExitHandoff.stop();
     m_stageExitSources.clear();
     if (m_stageBadges)
@@ -1264,16 +1545,25 @@ void WindowOverview::hideEvent(QHideEvent *e) {
     m_stageFlattened = false;
     m_stageVisibility.stop();
     m_stageFeedback.stop();
+    m_stageRows.stop();
     m_stageRequested = false;
     m_stageRevealedAtEdge = false;
     m_stageProgress = 0.;
     m_stageVelocity = 0.;
     m_pressedStageWindow = 0;
+    m_stageDropAnimation.stop();
+    m_stageDropWindow = 0;
+    m_stageDropProgress = 0.;
+    m_stageDropFrame = {};
+    m_stageDragReturn.stop();
+    m_stageDragBadges.reset();
     m_stageDrag.reset();
+    m_draggedStageWindow = m_stageDropRow = m_stageDragLanding = 0;
     m_stageCycleClock.invalidate();
     for (auto &entry : m_entries) {
         entry.scale = entry.scaleFrom = entry.scaleTo = 1.;
         entry.scaleVelocity = entry.scaleFromVelocity = 0.;
+        entry.rowOffset = entry.rowFrom = 0.;
     }
     releaseThumbnails();
     ShellSurface::hideEvent(e);
@@ -1287,8 +1577,9 @@ void WindowOverview::resizeEvent(QResizeEvent *e) {
 }
 bool WindowOverview::event(QEvent *event) {
     if (m_stage && event->type() == QEvent::UngrabMouse) {
-        m_pressedStageWindow = 0;
-        m_stageDrag.reset();
+        const auto id = std::exchange(m_pressedStageWindow, 0);
+        if (id && m_stageDrag)
+            animateStageDragTo(id);
         cancelPressedHit();
         retargetStageFeedback();
     }
@@ -1301,13 +1592,20 @@ bool WindowOverview::event(QEvent *event) {
 }
 void WindowOverview::mousePressEvent(QMouseEvent *event) {
     if (m_stage && event->button() == Qt::LeftButton) {
-        if (stageSelectionLocked()) {
-            event->accept();
-            return;
-        }
         const int index = hitAt(event->position());
-        m_pressedStageWindow = index >= 0 && index < m_entries.size() ? m_entries[index].window.id : 0;
+        const auto id = index >= 0 && index < m_entries.size() ? m_entries[index].window.id : 0;
         m_stagePress = event->globalPosition().toPoint();
+        if (m_stageDragReturn.state() == QAbstractAnimation::Running) {
+            if (id && id == m_draggedStageWindow) {
+                m_stageDragReturn.stop();
+                m_stageDragGrip = m_stagePress - m_stageDrag->pos();
+                m_pressedStageWindow = id;
+                event->accept();
+                return;
+            }
+            finishStageDrag();
+        }
+        m_pressedStageWindow = id;
         setHoveredHit(index);
         retargetStageFeedback();
     }
@@ -1322,21 +1620,32 @@ void WindowOverview::mouseMoveEvent(QMouseEvent *event) {
     if (!m_pressedStageWindow || !(event->buttons() & Qt::LeftButton))
         return;
     const auto pointer = event->globalPosition().toPoint();
-    const int inward = m_stageRight ? m_stagePress.x() - pointer.x() : pointer.x() - m_stagePress.x();
-    if (!m_stageDrag && inward >= stageInteractionDistance) {
+    if (!m_stageDrag && (pointer - m_stagePress).manhattanLength() >= stageInteractionDistance) {
         const auto entry = std::find_if(m_entries.cbegin(), m_entries.cend(), [this](const auto &part) {
             return part.window.id == m_pressedStageWindow;
         });
         if (entry == m_entries.cend())
             return;
-        const auto extent = entry->preview.size().toSize();
-        m_stageDragGrip = QPoint(extent.width() / 2, qMin(16, extent.height() / 2));
+        const auto layout = stagePreviewLayout(*entry, entry->front, 0);
+        const auto source = stageTileTransform(*entry).mapRect(layout.projection.mapRect(layout.frame));
+        const QSize extent = source.isEmpty() ? entry->preview.size().toSize() : source.size().toSize();
+        m_stageDragGrip = m_stagePress - mapToGlobal(source.isEmpty() ? entry->preview.topLeft().toPoint()
+                                                                   : source.topLeft().toPoint());
         m_stageDrag = std::make_unique<StageDragPreview>(entry->window,
             QRect(pointer - m_stageDragGrip, extent));
+        m_stageDragBadges = std::make_unique<StageBadgeLayer>(m_stageDrag.get());
+        m_stageDragIcon = entry->appIcons.value(0);
+        m_draggedStageWindow = m_pressedStageWindow;
         cancelPressedHit();
+        updateStageThumbnails();
     }
-    if (m_stageDrag)
+    if (m_stageDrag) {
         m_stageDrag->move(pointer - m_stageDragGrip);
+        updateStageDragBadge();
+        const int index = hitAt(event->position());
+        m_stageDropRow = index >= 0 && index < m_entries.size() ? m_entries[index].window.id : 0;
+        update();
+    }
 }
 
 void WindowOverview::leaveEvent(QEvent *event) {
@@ -1345,10 +1654,58 @@ void WindowOverview::leaveEvent(QEvent *event) {
         retargetStageFeedback();
 }
 
-void WindowOverview::mouseReleaseEvent(QMouseEvent *event) {
-    const auto id = std::exchange(m_pressedStageWindow, 0);
-    const bool dragging = bool(m_stageDrag);
+void WindowOverview::updateStageDragBadge() {
+    static const QImage fallback(QStringLiteral(":/desktop/application.png"));
+    const auto bounds = DesktopWindowMotion::stageBadgeRect(m_stageDrag->rect(), m_stageRight);
+    m_stageDragBadges->present({{bounds, m_stageDragIcon.isNull() ? fallback : m_stageDragIcon}},
+                               bounds.toAlignedRect());
+}
+
+void WindowOverview::finishStageDrag() {
+    m_stageDragReturn.stop();
+    m_stageDragBadges.reset();
     m_stageDrag.reset();
+    m_draggedStageWindow = m_stageDropRow = m_stageDragLanding = 0;
+    updateStagePresentation();
+}
+
+QRect WindowOverview::stageDragLandingBounds() const {
+    const auto target = std::find_if(m_entries.cbegin(), m_entries.cend(), [this](const auto &entry) {
+        return entry.window.id == m_stageDragLanding
+            || std::any_of(entry.behind.cbegin(), entry.behind.cend(),
+                           [this](const auto &preview) { return preview.id == m_stageDragLanding; });
+    });
+    if (target == m_entries.cend())
+        return {};
+    const auto layer = std::find_if(target->behind.cbegin(), target->behind.cend(),
+                                   [this](const auto &preview) { return preview.id == m_draggedStageWindow; });
+    const bool behind = layer != target->behind.cend();
+    const int depth = behind ? int(layer - target->behind.cbegin()) + 1 : 0;
+    const auto layout = stagePreviewLayout(*target, behind ? *layer : target->front, depth);
+    const auto bounds = stageTileTransform(*target).mapRect(layout.projection.mapRect(layout.frame));
+    return bounds.translated(mapToGlobal(QPoint())).toAlignedRect();
+}
+
+void WindowOverview::animateStageDragTo(quintptr landing) {
+    const int duration = ShellMotion::duration("motion.windowOpenMs", .6);
+    m_stageDragLanding = landing;
+    m_stageDropRow = 0;
+    if (!duration || stageDragLandingBounds().isEmpty()) {
+        finishStageDrag();
+        return;
+    }
+    m_stageDragReturnFrom = m_stageDrag->geometry();
+    m_stageDragReturn.stop();
+    {
+        const QSignalBlocker configuring(&m_stageDragReturn);
+        m_stageDragReturn.setDuration(duration);
+        m_stageDragReturn.setCurrentTime(0);
+    }
+    m_stageDragReturn.start();
+}
+
+void WindowOverview::mouseReleaseEvent(QMouseEvent *event) {
+    const auto id = event->button() == Qt::LeftButton ? std::exchange(m_pressedStageWindow, 0) : 0;
     const QPoint end = event->globalPosition().toPoint();
     if (m_stage) {
         setHoveredHit(hitAt(event->position()));
@@ -1356,10 +1713,41 @@ void WindowOverview::mouseReleaseEvent(QMouseEvent *event) {
     }
     const bool outsideTowardDesktop = m_stageRight ? end.x() < geometry().left() : end.x() > geometry().right();
     const int travel = m_stageRight ? m_stagePress.x() - end.x() : end.x() - m_stagePress.x();
-    if (id && event->button() == Qt::LeftButton && dragging) {
-        if (m_stageScreen && m_stageScreen->availableGeometry().contains(end) && outsideTowardDesktop
-            && travel >= stageInteractionDistance)
-            m_model->addToStageGroup(id, end);
+    if (id && m_stageDrag) {
+        m_stageDrag->move(end - m_stageDragGrip);
+        updateStageDragBadge();
+        quintptr landing = id;
+        const QPoint local = mapFromGlobal(end);
+        if (geometry().contains(end) && !m_entries.isEmpty()) {
+            const auto target = std::min_element(m_entries.cbegin(), m_entries.cend(), [&](const auto &a, const auto &b) {
+                return qAbs(a.tile.center().y() + a.rowOffset - local.y())
+                     < qAbs(b.tile.center().y() + b.rowOffset - local.y());
+            });
+            const auto targetId = target->window.id;
+            const qreal center = target->tile.center().y() + target->rowOffset;
+            if (targetId != id) {
+                if (qAbs(local.y() - center) < target->tile.height() * .28) {
+                    if (m_model->mergeStageRows(id, targetId))
+                        landing = targetId;
+                } else {
+                    m_model->moveStageRow(id, targetId, local.y() > center);
+                }
+            }
+        } else if (m_stageScreen && m_stageScreen->availableGeometry().contains(end) && outsideTowardDesktop
+                   && travel >= stageInteractionDistance) {
+            const auto source = std::find_if(m_entries.cbegin(), m_entries.cend(), [id](const auto &entry) {
+                return entry.window.id == id;
+            });
+            if (source != m_entries.cend()) {
+                const DesktopWindowMotion::StagePreviewSlices preview{
+                    {QRectF(QPointF(), stageWindowLayoutSize(source->window)), m_stageDrag->geometry()}
+                };
+                if (m_model->addToStageGroup(id, end, preview))
+                    finishStageDrag();
+            }
+        }
+        if (m_stageDrag)
+            animateStageDragTo(landing);
         cancelPressedHit();
         event->accept();
         return;
@@ -1399,7 +1787,7 @@ void WindowOverview::contextMenuEvent(QContextMenuEvent *e) {
     }
     menu->addSeparator();
     add(QStringLiteral("关闭窗口"), [this, id = window.id] { m_model->closeWindow(id); });
-    menu->popup(e->globalPos());
+    menu->popupContext(e);
 }
 
 QRegion WindowOverview::popupInkFootprint() const {
@@ -1421,7 +1809,7 @@ bool WindowOverview::nativeEvent(const QByteArray &kind, void *message, qintptr 
         POINT point{GET_X_LPARAM(msg->lParam), GET_Y_LPARAM(msg->lParam)};
         ScreenToClient(msg->hwnd, &point);
         const QPointF local(point.x / devicePixelRatioF(), point.y / devicePixelRatioF());
-        *result = hitAt(local) >= 0 ? HTCLIENT : HTTRANSPARENT;
+        *result = m_stageScreen && hitAt(local) >= 0 ? HTCLIENT : HTTRANSPARENT;
         return true;
     }
 #endif

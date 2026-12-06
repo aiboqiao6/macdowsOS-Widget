@@ -31,6 +31,9 @@ extern "C" __declspec(dllexport) LRESULT CALLBACK DockMinimize(int code, WPARAM 
                              100, &accepted) || !accepted)
         return next;
 
+    if (accepted == static_cast<DWORD_PTR>(DockMinimizeHook::Result::MoveToStage))
+        return 1;
+
     BOOL disabled = TRUE;
     if (FAILED(DwmSetWindowAttribute(source, DWMWA_TRANSITIONS_FORCEDISABLED, &disabled, sizeof(disabled))))
         return next;

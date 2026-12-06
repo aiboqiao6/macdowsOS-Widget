@@ -39,7 +39,10 @@ void DesktopWidget::showSettingsDialog()
 {
     static QPointer<SettingsDialog> activeSettings;
     if (activeSettings) {
-        activeSettings->showNormal(); activeSettings->raise(); activeSettings->activateWindow();
+        activeSettings->showNormal();
+        activeSettings->show();
+        activeSettings->raise();
+        activeSettings->activateWindow();
         return;
     }
     const AppSettings saved;
@@ -51,6 +54,10 @@ void DesktopWidget::showSettingsDialog()
     connect(qApp, &QCoreApplication::aboutToQuit, &dialog, &QDialog::reject);
     dialog.setInterfaceScale(initialScale);
     DesktopSettings::populate(dialog);
+    connect(ShellPreferences::instance(), &ShellPreferences::changed, &dialog, [](const QString &key) {
+        if (key == "shell/theme" && !qApp->property("desktopShellController").value<QObject *>())
+            setGlobalDarkMode(ShellPreferences::instance()->dark());
+    });
     auto* generalGroup = dialog.addGroup(SettingsDialog::General, QStringLiteral("桌面交互"));
     auto* appearanceGroup = dialog.addGroup(SettingsDialog::Appearance, QStringLiteral("显示"));
     auto* materialGroup = dialog.addGroup(SettingsDialog::Material, QStringLiteral("材质参数"));
@@ -66,15 +73,30 @@ void DesktopWidget::showSettingsDialog()
     });
     auto* colorMode = new MacComboBox(&dialog);
     colorMode->setObjectName(QStringLiteral("colorMode"));
-    colorMode->addItem(QStringLiteral("亮色"), false);
-    colorMode->addItem(QStringLiteral("暗色"), true);
-    colorMode->setCurrentIndex(colorMode->findData(darkModeEnabled()));
+    colorMode->addItem(QStringLiteral("亮色"), 0);
+    colorMode->addItem(QStringLiteral("暗色"), 1);
+    auto* shellPreferences = ShellPreferences::instance();
+    const auto syncColorMode = [colorMode](bool dark) {
+        const QSignalBlocker blocker(colorMode);
+        colorMode->setCurrentIndex(colorMode->findData(int(dark)));
+    };
+    syncColorMode(darkModeEnabled());
     dialog.addRow(appearanceGroup, QStringLiteral("外观模式"), colorMode);
-    connect(colorMode, &QComboBox::currentIndexChanged, &dialog, [&] {
-        const bool dark = colorMode->currentData().toBool();
-        setGlobalDarkMode(dark);
-        ShellPreferences::instance()->setValue("shell/theme",dark ? 1 : 0);
+    connect(colorMode, &QComboBox::currentIndexChanged, &dialog,
+            [&dialog, colorMode, shellPreferences, syncColorMode, darkModeEnabled] {
+        const int theme = colorMode->currentData().toInt();
+        if (!shellPreferences->setValue("shell/theme", theme)) {
+            syncColorMode(darkModeEnabled());
+            return;
+        }
+        const bool dark = theme == 1;
+        if (!qApp->property("desktopShellController").value<QObject *>() && darkModeEnabled() != dark)
+            setGlobalDarkMode(dark);
         dialog.setDarkAppearance(dark);
+    });
+    connect(shellPreferences, &ShellPreferences::changed, colorMode, [syncColorMode, shellPreferences](const QString& key) {
+        if (key == "shell/theme")
+            syncColorMode(shellPreferences->dark());
     });
     auto* scaleSelector = new ScaleSelector(qRound(initialScale * 100), &dialog);
     scaleSelector->findChild<QLabel*>(QStringLiteral("scaleValue"))->setStyleSheet(
@@ -108,13 +130,32 @@ void DesktopWidget::showSettingsDialog()
     }
     qualityBox->setCurrentIndex(qualityIndex);
     dialog.addRow(renderingGroup, QStringLiteral("渲染清晰度"), qualityBox);
+    auto* materialRendering = dialog.addGroup(SettingsDialog::Material, QStringLiteral("渲染"));
+    auto* liveBackdrop = new QCheckBox(&dialog);
+    liveBackdrop->setObjectName(QStringLiteral("liveBackdrop"));
+    const auto liveBackdropKey = QStringLiteral("appearance/liveBackdrop");
+    liveBackdrop->setChecked(shellPreferences->value(liveBackdropKey, true).toBool());
+    dialog.addRow(materialRendering, QStringLiteral("实时渲染"), liveBackdrop,
+        QStringLiteral("开启后，小组件和组件库会随桌面画面与可采样的动态壁纸更新。关闭后使用静态壁纸，可减少后台渲染。"));
+    connect(liveBackdrop, &QCheckBox::toggled, &dialog, [=](bool enabled) {
+        if (!shellPreferences->setValue(liveBackdropKey, enabled)) {
+            const QSignalBlocker blocker(liveBackdrop);
+            liveBackdrop->setChecked(shellPreferences->value(liveBackdropKey, true).toBool());
+        }
+    });
+    connect(shellPreferences, &ShellPreferences::changed, &dialog, [=](const QString& key) {
+        if (key != liveBackdropKey)
+            return;
+        const QSignalBlocker blocker(liveBackdrop);
+        liveBackdrop->setChecked(shellPreferences->value(key, true).toBool());
+    });
 
     auto* fontQuality = new MacComboBox(&dialog);
     fontQuality->setObjectName(QStringLiteral("fontAntialiasing"));
     fontQuality->addItem(QStringLiteral("关闭"), 0);
-    fontQuality->addItem(QStringLiteral("标准 · 8 倍面积采样"), 2);
-    fontQuality->addItem(QStringLiteral("精细 · 16 倍面积采样（推荐）"), 4);
-    fontQuality->addItem(QStringLiteral("高精度 · 32 倍面积采样"), 5);
+    fontQuality->addItem(QStringLiteral("标准"), 2);
+    fontQuality->addItem(QStringLiteral("精细（推荐）"), 4);
+    fontQuality->addItem(QStringLiteral("高精度"), 5);
     const int savedFontQuality = globalFontSmoothing();
     if (fontQuality->findData(savedFontQuality) < 0)
         fontQuality->addItem(QStringLiteral("兼容已有设置"), savedFontQuality);
@@ -199,9 +240,21 @@ void DesktopWidget::showSettingsDialog()
     dialog.addRow(materialGroup, QStringLiteral("模糊次数"), materialIterations);
     auto* materialNoise = addMaterialNumber(QStringLiteral("materialNoise"),
         QStringLiteral("颗粒强度"), 0, 0.1, 3, 0.001, originalMaterial.noise);
+    const auto optics = LiquidGlassStyle::optics(currentStyle(), darkModeEnabled(), true);
+    auto* materialSaturation = addMaterialNumber(QStringLiteral("materialSaturation"),
+        QStringLiteral("背景饱和度"), 0, 200, 0, 1, originalMaterial.saturation.value_or(optics.saturation) * 100.);
+    auto* materialFrost = addMaterialNumber(QStringLiteral("materialFrost"),
+        QStringLiteral("磨砂洗色强度"), 0, 100, 0, 1, originalMaterial.frost.value_or(optics.frost) * 100.);
+    const bool initialLiquid = currentStyle() == LiquidGlassStyle::Style::LiquidGlass;
+    auto* materialEdge = addMaterialNumber(QStringLiteral("materialEdge"),
+        QStringLiteral("边缘反光或描边强度"), 0, initialLiquid ? 200 : 100, 0, 1,
+        originalMaterial.edge.value_or(initialLiquid ? 1.f : optics.hairline) * 100.);
+    for (auto* number : {materialSaturation, materialFrost, materialEdge})
+        number->setSuffix(QStringLiteral(" %"));
+    materialFrost->setEnabled(!initialLiquid);
     auto* materialInfo = dialog.addGroup(SettingsDialog::Material);
     dialog.addRow(materialInfo, QStringLiteral("实时应用"), nullptr,
-        QStringLiteral("调整会立即应用并自动保存。\n较高的模糊设置会增加渲染开销。"));
+        QStringLiteral("每种材质单独保存。调整会立即应用。\n较高的模糊设置会增加渲染开销。"));
     auto* materialSaveError = new AppText::Label(
         QStringLiteral("无法保存材质设置，请检查配置目录是否可写后重试。"), &dialog);
     materialSaveError->setObjectName(QStringLiteral("materialSaveError"));
@@ -236,62 +289,62 @@ void DesktopWidget::showSettingsDialog()
         transparencySaveTimer.stop();
         saveTransparency();
     });
-    const auto selectedMaterial = [=]() {
-        return MaterialParameters{float(materialOpacity->value() / 100.0),
-            float(materialRefraction->value()), float(materialBlur->value()),
-            materialIterations->value(), float(materialNoise->value())};
+    auto materialOverrides = originalMaterial;
+    const auto applyMaterial = [&] {
+        auto parameters = materialOverrides;
+        parameters.opacity = float(materialOpacity->value() / 100.);
+        parameters.refraction = float(materialRefraction->value());
+        parameters.blurRadius = float(materialBlur->value());
+        parameters.blurIterations = materialIterations->value();
+        parameters.noise = float(materialNoise->value());
+        const MaterialConfiguration configuration{currentStyle(),
+            transparencySlider->value() / float(transparencySlider->maximum()), parameters};
+        materialSaveError->setVisible(!saveMaterialConfiguration(darkModeEnabled(), configuration));
+        for (QWidget* widget : QApplication::allWidgets())
+            if (auto* surface = qobject_cast<QtGlassFlowScene*>(widget))
+                surface->applyMaterialConfiguration(configuration);
     };
-    const auto applyMaterial = [&]() {
-        const MaterialParameters parameters = selectedMaterial();
-        const LiquidGlassStyle::Style style = currentStyle();
-        AppSettings settings;
-        settings.setValue(QStringLiteral("material/style"), LiquidGlassStyle::styleIndex(style));
-        settings.setValue(QStringLiteral("material/opacity"), parameters.opacity);
-        settings.setValue(QStringLiteral("material/refraction"), parameters.refraction);
-        settings.setValue(QStringLiteral("material/blurRadius"), parameters.blurRadius);
-        settings.setValue(QStringLiteral("material/blurIterations"), parameters.blurIterations);
-        settings.setValue(QStringLiteral("material/noise"), parameters.noise);
-        materialSaveError->setVisible(!settings.sync());
-        for (QWidget* widget : QApplication::allWidgets()) {
-            auto* surface = qobject_cast<QtGlassFlowScene*>(widget);
-            if (surface) {
-                surface->applyMaterialConfiguration({style,
-                    transparencySlider->value() / float(transparencySlider->maximum()), parameters});
-            }
-        }
-    };
-    // 选中样式后把它的预设填回控件，之后仍可单独微调；改回其它样式同样如此。
-    connect(styleBox, &QComboBox::currentIndexChanged, &dialog, [&] {
-        const LiquidGlassStyle::Style style = currentStyle();
-        const MaterialParameters preset = QtGlassFlowScene::styleParameters(style, darkModeEnabled());
+    const auto showMaterial = [&](const MaterialParameters& parameters) {
+        materialOverrides = parameters;
+        const auto style = currentStyle();
+        const auto defaults = LiquidGlassStyle::optics(style, darkModeEnabled(), true);
         const QSignalBlocker opacityBlock(materialOpacity), refractionBlock(materialRefraction),
-            blurBlock(materialBlur), iterationsBlock(materialIterations), noiseBlock(materialNoise);
-        materialOpacity->setValue(preset.opacity * 100.0);
-        materialRefraction->setValue(preset.refraction);
-        materialBlur->setValue(preset.blurRadius);
-        materialIterations->setValue(preset.blurIterations);
-        materialNoise->setValue(preset.noise);
-        const bool liquidGlass = style == LiquidGlassStyle::Style::LiquidGlass;
-        materialRefraction->setEnabled(liquidGlass);
-        transparencySlider->setEnabled(liquidGlass);
+            blurBlock(materialBlur), iterationsBlock(materialIterations), noiseBlock(materialNoise),
+            saturationBlock(materialSaturation), frostBlock(materialFrost), edgeBlock(materialEdge);
+        const bool liquid = style == LiquidGlassStyle::Style::LiquidGlass;
+        materialOpacity->setValue(parameters.opacity * 100.);
+        materialRefraction->setValue(parameters.refraction);
+        materialBlur->setValue(parameters.blurRadius);
+        materialIterations->setValue(parameters.blurIterations);
+        materialNoise->setValue(parameters.noise);
+        materialSaturation->setValue(parameters.saturation.value_or(defaults.saturation) * 100.);
+        materialFrost->setValue(parameters.frost.value_or(defaults.frost) * 100.);
+        materialEdge->setMaximum(liquid ? 200 : 100);
+        materialEdge->setValue(parameters.edge.value_or(liquid ? 1.f : defaults.hairline) * 100.);
+        materialRefraction->setEnabled(liquid);
+        transparencySlider->setEnabled(liquid);
+        materialFrost->setEnabled(!liquid);
+    };
+    connect(styleBox, &QComboBox::currentIndexChanged, &dialog, [&] {
+        showMaterial(savedMaterialConfiguration(darkModeEnabled(), currentStyle()).parameters);
         applyMaterial();
     });
     for (QDoubleSpinBox* number : {materialOpacity, materialRefraction, materialBlur, materialNoise})
         connect(number, &QDoubleSpinBox::valueChanged, &dialog, applyMaterial);
     connect(materialIterations, &QSpinBox::valueChanged, &dialog, applyMaterial);
-    connect(resetMaterial, &QPushButton::clicked, &dialog, [&]() {
-        // 还原到当前样式的预设，而不是固定还原成液态玻璃。
-        const MaterialParameters defaults =
-            QtGlassFlowScene::styleParameters(currentStyle(), darkModeEnabled());
-        const QSignalBlocker opacityBlock(materialOpacity), refractionBlock(materialRefraction),
-            blurBlock(materialBlur), iterationsBlock(materialIterations), noiseBlock(materialNoise);
+    const auto bindOverride = [&](QDoubleSpinBox* editor, std::optional<float> MaterialParameters::*member) {
+        connect(editor, &QDoubleSpinBox::valueChanged, &dialog, [&, member](double percent) {
+            materialOverrides.*member = float(percent / 100.);
+            applyMaterial();
+        });
+    };
+    bindOverride(materialSaturation, &MaterialParameters::saturation);
+    bindOverride(materialFrost, &MaterialParameters::frost);
+    bindOverride(materialEdge, &MaterialParameters::edge);
+    connect(resetMaterial, &QPushButton::clicked, &dialog, [&] {
+        showMaterial(styleParameters(currentStyle(), darkModeEnabled()));
         if (currentStyle() == LiquidGlassStyle::Style::LiquidGlass)
             transparencySlider->setValue(qRound(LiquidGlassStyle::kDefaultTransparency * transparencySlider->maximum()));
-        materialOpacity->setValue(defaults.opacity * 100.0);
-        materialRefraction->setValue(defaults.refraction);
-        materialBlur->setValue(defaults.blurRadius);
-        materialIterations->setValue(defaults.blurIterations);
-        materialNoise->setValue(defaults.noise);
         applyMaterial();
     });
 
@@ -342,6 +395,7 @@ void DesktopWidget::showSettingsDialog()
     scaleTimer.setInterval(16);
     const auto applyScaleSelection = [&] {
         const qreal scale = scaleSelector->percent() / 100.0;
+        dialog.setInterfaceScale(scale);
         AppSettings().setValue(QStringLiteral("appearance/scale"), scale);
         bool changed = false;
         for (DesktopWidget* widget : s_instances) {
@@ -359,13 +413,11 @@ void DesktopWidget::showSettingsDialog()
         } else {
             scaleTimer.stop();
             applyScaleSelection();
-            dialog.setInterfaceScale(scaleSelector->percent() / 100.0);
         }
     });
     connect(scaleSelector->slider(), &QSlider::sliderReleased, &dialog, [&] {
         scaleTimer.stop();
         applyScaleSelection();
-        dialog.setInterfaceScale(scaleSelector->percent() / 100.0);
     });
     connect(qualityBox, &QComboBox::currentIndexChanged, &dialog, [=] {
         const float quality = qualityBox->currentData().toFloat();

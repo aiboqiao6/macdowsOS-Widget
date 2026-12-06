@@ -19,6 +19,7 @@
 #include <QFileSystemModel>
 #include <stdexcept>
 #include <QFontDatabase>
+#include <QScopeGuard>
 #include <QGlyphRun>
 #include <QRawFont>
 #include <QTextLayout>
@@ -39,23 +40,23 @@
 #include "widgets/musiccard.h"
 #include "media/systemmediasession.h"
 #include "rendering/cleartypetext.h"
+#include "rendering/sfnttext.h"
+#include "rendering/truetypeoutline.h"
+#include "rendering/sbixglyph.h"
+#include "rendering/sbitglyph.h"
+#include "rendering/svgglyph.h"
+#include <QBuffer>
+#include <QTemporaryFile>
+#include <QtEndian>
 #include "app/appsettings.h"
 #include "ui/liquidglassmenu.h"
 #include "ui/windowtransitions.h"
 #include <QPropertyAnimation>
+#include <QParallelAnimationGroup>
 #include <QAbstractNativeEventFilter>
 #include "widgets/desktopwidget.h"
-#include "finder/FinderHost.h"
-#include "finder/WindowsIntegration.h"
-#include "finder/WindowManager.h"
-#include "finder/FileLocations.h"
-#include "finder/NativeShell.h"
-#include "finder/WidgetGlass.h"
-#include "finder/FileFilterModel.h"
-#include <QQuickItem>
-#include <QQuickWindow>
-#include <QQmlApplicationEngine>
-#include <QQmlError>
+#include <QInputMethodEvent>
+#include <QTextCharFormat>
 #include <QJSValue>
 #include "widgets/cardink.h"
 #include "widgets/widgetgeometry.h"
@@ -77,12 +78,14 @@
 #include "shell/windowmotion.h"
 #ifdef Q_OS_WIN
 namespace DesktopWindowMotion {
+bool stageNativeMinimizeSuppressedForTest(WId id);
 QImage rasterizeGenieForTest(const QImage &source, const QList<GenieRow> &mesh, qreal scale);
 }
 #endif
 
 #include "shell/dockminimizeprotocol.h"
 #include "shell/desktopinput.h"
+#include "shell/desktopitems.h"
 #include "desktopnativefixture.h"
 #include "desktopcompositionprobe.h"
 #include "shell/systemcontrols.h"
@@ -100,6 +103,7 @@ QImage rasterizeGenieForTest(const QImage &source, const QList<GenieRow> &mesh, 
 #include "shell/notificationstore.h"
 #include "shell/notificationpanel.h"
 #include "shell/desktopcontroller.h"
+#include "shell/shellfileoperations.h"
 #include "shell/shellsettings.h"
 #include "shell/shellicons.h"
 #include "shell/windowoverview.h"
@@ -114,16 +118,13 @@ QImage rasterizeGenieForTest(const QImage &source, const QList<GenieRow> &mesh, 
 #include <QCheckBox>
 #include <QComboBox>
 #include <QContextMenuEvent>
-#include <QDragEnterEvent>
 #include <QDragLeaveEvent>
-#include <QDropEvent>
 #include <QMimeData>
 #include <QDir>
 #include <QDialog>
 #include <QDoubleSpinBox>
 #include <QDateEdit>
 #include <QTimeZone>
-#include <QKeySequenceEdit>
 #include <QLineEdit>
 #include <QFrame>
 #include <QFormLayout>
@@ -138,7 +139,6 @@ QImage rasterizeGenieForTest(const QImage &source, const QList<GenieRow> &mesh, 
 #include <QNetworkProxy>
 #include <QPainter>
 #include <QPaintEvent>
-#include <QRawFont>
 #include <QOpenGLExtraFunctions>
 #include <QPushButton>
 #include <QPointer>
@@ -152,11 +152,9 @@ QImage rasterizeGenieForTest(const QImage &source, const QList<GenieRow> &mesh, 
 #include <QSpinBox>
 #include <QSignalSpy>
 #include <QSharedMemory>
-#include <QScopeGuard>
 #include <shlobj.h>
 #include <propkey.h>
 #include <propvarutil.h>
-#include <QSemaphore>
 #include <QScrollArea>
 #include <QScrollBar>
 #include <QStandardPaths>
@@ -489,6 +487,71 @@ class SettingsUrlReceiver : public QObject {
     void receive(const QUrl &url) { urls.append(url); }
 };
 
+static void addSfntTable(QByteArray& font, const QByteArray& tag, const QByteArray& table)
+{
+    const auto write16 = [&](qsizetype at, quint16 value) { qToBigEndian(value, font.data() + at); };
+    const auto write32 = [&](qsizetype at, quint32 value) { qToBigEndian(value, font.data() + at); };
+    const int oldCount = qFromBigEndian<quint16>(font.constData() + 4);
+    int slot = 0;
+    while (slot < oldCount && font.mid(12 + 16 * slot, 4) < tag)
+        ++slot;
+    const int entry = 12 + 16 * slot;
+    if (slot < oldCount && font.mid(entry, 4) == tag) {
+        while (font.size() % 4)
+            font.append('\0');
+        write32(entry + 8, quint32(font.size()));
+        write32(entry + 12, quint32(table.size()));
+        font += table;
+        return;
+    }
+    font.insert(entry, QByteArray(16, '\0'));
+    font.replace(entry, 4, tag);
+    while (font.size() % 4)
+        font.append('\0');
+    write32(entry + 8, quint32(font.size()));
+    write32(entry + 12, quint32(table.size()));
+    font += table;
+    for (int i = 0; i <= oldCount; ++i) {
+        const int at = 12 + 16 * i + 8;
+        if (i != slot)
+            write32(at, qFromBigEndian<quint32>(font.constData() + at) + 16);
+    }
+    write16(4, quint16(oldCount + 1));
+    int range = 1;
+    int selector = 0;
+    while (range * 2 <= oldCount + 1) {
+        range *= 2;
+        ++selector;
+    }
+    write16(6, quint16(range * 16));
+    write16(8, quint16(selector));
+    write16(10, quint16((oldCount + 1 - range) * 16));
+}
+
+static void setSfntNames(QByteArray& font, const QList<QPair<quint16, QString>>& names)
+{
+    const auto u16 = [](QByteArray& bytes, int at, quint16 value) { qToBigEndian(value, bytes.data() + at); };
+    const int strings = 6 + 12 * names.size();
+    QByteArray name(strings, '\0');
+    u16(name, 2, names.size());
+    u16(name, 4, strings);
+    for (int i = 0; i < names.size(); ++i) {
+        const int at = 6 + i * 12;
+        u16(name, at, 3);
+        u16(name, at + 2, 1);
+        u16(name, at + 4, 0x409);
+        u16(name, at + 6, names[i].first);
+        u16(name, at + 8, names[i].second.size() * 2);
+        u16(name, at + 10, name.size() - strings);
+        for (const auto character : names[i].second) {
+            char bytes[2];
+            qToBigEndian<quint16>(character.unicode(), bytes);
+            name.append(bytes, 2);
+        }
+    }
+    addSfntTable(font, QByteArrayLiteral("name"), name);
+}
+
 class WidgetRegression : public QObject {
     Q_OBJECT
     QTemporaryDir settings;
@@ -574,7 +637,7 @@ private slots:
       QCOMPARE(disk().value("foreign"), seed.value("foreign"));
       DesktopWidget restored(nullptr, DesktopWidget::CardKind::Battery, false,
                              "locked-settings-restored", 0, false);
-      QVERIFY(restored.liveBackdropEnabled());
+      QVERIFY(!restored.liveBackdropEnabled());
 #endif
   }
 
@@ -709,15 +772,41 @@ private slots:
       QVERIFY(popup->windowFlags().testFlag(Qt::FramelessWindowHint));
       QCOMPARE(popup->findChildren<QPushButton *>("macCalendarDay").size(), 42);
       QVERIFY(popup->grab().save("artifacts/mac-calendar-popup.png"));
-      bool glassMonth = false;
-      QTimer::singleShot(0, popup, [&] {
-          if (auto *menu = dynamic_cast<LiquidGlassMenu *>(QApplication::activePopupWidget())) {
-              glassMonth = true;
-              QTest::keyClick(menu, Qt::Key_Escape);
-          }
-      });
-      popup->findChild<QPushButton *>("macCalendarMonth")->click();
-      QVERIFY(glassMonth);
+      auto *month = popup->findChild<QPushButton *>("macCalendarMonth");
+      QVERIFY(month);
+      month->click();
+      auto *menu = dynamic_cast<LiquidGlassMenu *>(QApplication::activePopupWidget());
+      QVERIFY(menu);
+      QVERIFY(QTest::qWaitForWindowExposed(menu));
+      const auto november = QPointer<QAction>(menu->actions().at(10));
+      QVERIFY(november && november->isChecked());
+      QSignalSpy shown(menu, &QMenu::aboutToShow);
+      QSignalSpy hidden(menu, &QMenu::aboutToHide);
+      const QPoint opener = month->mapToGlobal(month->rect().center());
+#ifdef Q_OS_WIN
+      struct CursorRestore {
+          QPoint position = QCursor::pos();
+          ~CursorRestore() { QCursor::setPos(position); }
+      } restore;
+      QCursor::setPos(opener);
+      INPUT clicks[2]{};
+      clicks[0].type = clicks[1].type = INPUT_MOUSE;
+      clicks[0].mi.dwFlags = MOUSEEVENTF_LEFTDOWN;
+      clicks[1].mi.dwFlags = MOUSEEVENTF_LEFTUP;
+      QCOMPARE(SendInput(2, clicks, sizeof(INPUT)), UINT(2));
+      QTRY_COMPARE(hidden.count(), 1);
+      QTest::qWait(100);
+#else
+      QTest::mouseClick(menu, Qt::LeftButton, {}, menu->mapFromGlobal(opener));
+      QCOMPARE(hidden.count(), 1);
+#endif
+      QCOMPARE(shown.count(), 0);
+      QCOMPARE(QApplication::activePopupWidget(), popup);
+      month->click();
+      QCOMPARE(shown.count(), 1);
+      QCOMPARE(menu->actions().at(10), november.data());
+      QTest::keyClick(menu, Qt::Key_Escape);
+      QCOMPARE(hidden.count(), 2);
       popup->setFocus();
       QTest::keyClick(popup, Qt::Key_Right);
       QTest::keyClick(popup, Qt::Key_Return);
@@ -2201,8 +2290,7 @@ private slots:
         refresh();
         QVERIFY(model.activate(first.windows[0]));
         prefs->setValue("shell/stage/allWindows",1);
-        QTRY_VERIFY(!minimized(first.windows[0]));
-        QVERIFY(minimized(first.windows[1]));
+        QTRY_VERIFY(!minimized(first.windows[0]) && minimized(first.windows[1]));
         model.setStageEnabled(false);
         QTRY_VERIFY(!minimized(first.windows[1])&&!minimized(second.windows[0]));
         QVERIFY(minimized(first.windows[2]));
@@ -2222,6 +2310,75 @@ private slots:
         model.restoreHidden();
         QTRY_VERIFY(!minimized(first.windows[1])&&!minimized(second.windows[0]));
         QVERIFY(minimized(first.windows[2])&&minimized(second.windows[1])&&minimized(second.windows[2]));
+#endif
+    }
+
+    void desktopStageMinimizeSendsWindowToStrip_data() {
+        QTest::addColumn<int>("command");
+        QTest::newRow("shell command") << 0;
+        QTest::newRow("native command") << 1;
+        QTest::newRow("native event fallback") << 2;
+    }
+
+    void desktopStageMinimizeSendsWindowToStrip() {
+#ifdef Q_OS_WIN
+        QFETCH(int, command);
+        auto *prefs = ShellPreferences::instance();
+        prefs->setValue("shell/dock/enabled", false);
+        prefs->setValue("shell/stage/allWindows", 0);
+        DesktopNativeFixture fixture;
+        QVERIFY(fixture.start());
+        const auto id = fixture.windows[1];
+        const auto hwnd = reinterpret_cast<HWND>(id);
+        const auto remaining = fixture.windows[0];
+        WindowModel model(nullptr, false);
+        QObject::disconnect(&model.m_scan, nullptr, &model, nullptr);
+        for (const auto &window : WindowModel::enumerate())
+            if (window.process == fixture.process.processId())
+                model.m_windows.append(window);
+        QVERIFY(model.windowById(id));
+        QVERIFY(model.windowById(remaining));
+        const auto display = model.windowById(id)->display;
+        model.stageWorkspace().selections.insert(display, id);
+        model.setMinimizeTarget({}, true);
+        model.setStageEnabled(true);
+        WindowOverview overview(&model, true, [](const QString &) {});
+        overview.setStageScreen(QGuiApplication::primaryScreen());
+        overview.open(QGuiApplication::primaryScreen());
+        model.setStageStripTarget([&overview](const QString &, quintptr source, quintptr selected) {
+            return overview.stageStripTarget(source, selected);
+        });
+
+        if (command) {
+            QVERIFY(DesktopWindowMotion::isNativeMinimizeAttached(id));
+            if (command == 2)
+                QVERIFY(RemovePropW(hwnd, DockMinimizeHook::receiverProperty));
+            QVERIFY(PostMessageW(hwnd, WM_SYSCOMMAND, SC_MINIMIZE, 0));
+        } else {
+            QVERIFY(model.minimize(id));
+            QVERIFY(DesktopWindowMotion::stageNativeMinimizeSuppressedForTest(id));
+        }
+        if (command != 2) {
+            QTRY_VERIFY(DesktopWindowMotion::stageExitPreviewSources().contains(id));
+            const auto widgets = QApplication::topLevelWidgets();
+            QVERIFY(std::any_of(widgets.cbegin(), widgets.cend(), [](const QWidget *widget) {
+                return widget->objectName() == QStringLiteral("desktopStageMotionBadge") && widget->isVisible();
+            }));
+        }
+        QTRY_VERIFY(IsIconic(hwnd));
+        QTRY_VERIFY(model.m_stageHidden.contains(id));
+        QCOMPARE(model.stageSelection(display), remaining);
+        QCOMPARE(model.stageGroup(id), QSet<quintptr>{id});
+        QVERIFY(!model.stageWindowMinimized(*model.windowById(id)));
+        QVERIFY(model.minimize(remaining));
+        QVERIFY(model.stageDesktopVisible(display));
+        QVERIFY(!model.stageWallpaperVisible(display));
+        QTRY_VERIFY(IsIconic(reinterpret_cast<HWND>(remaining)));
+
+        QVERIFY(model.activate(id));
+        QTRY_VERIFY(!IsIconic(hwnd));
+        QVERIFY(!model.stageDesktopVisible(display));
+        model.setStageEnabled(false);
 #endif
     }
 
@@ -2284,6 +2441,456 @@ private slots:
 #endif
     }
 
+    void desktopTakeoverUsesShellItemsAndRightAlignedColumns() {
+        auto* preferences = ShellPreferences::instance();
+        preferences->restoreGroup("shell/desktop/");
+        QVERIFY(preferences->value("shell/desktop/takeover").toBool());
+        QCOMPARE(preferences->value("shell/desktop/clickWallpaper").toInt(), 1);
+        QCOMPARE(DesktopItems::cell(QRect(10, 20, 300, 270), QSize(100, 90), 0), QRect(210, 20, 100, 90));
+        QCOMPARE(DesktopItems::cell(QRect(10, 20, 300, 270), QSize(100, 90), 2), QRect(210, 200, 100, 90));
+        QCOMPARE(DesktopItems::cell(QRect(10, 20, 300, 270), QSize(100, 90), 3), QRect(110, 20, 100, 90));
+        QVERIFY(DesktopItems::cell(QRect(10, 20, 300, 270), QSize(100, 90), 9).isEmpty());
+#ifdef Q_OS_WIN
+        const auto snapshot = DesktopItems::readDesktop();
+        QVERIFY(snapshot.valid);
+        QVERIFY(!snapshot.desktop.isEmpty());
+        QVERIFY(!snapshot.commonDesktop.isEmpty());
+        QVERIFY(!ShellFileOperations::fallbackImage(true).isNull());
+        QVERIFY(!ShellFileOperations::fallbackImage(false).isNull());
+
+        int wallpaperClicks = 0;
+        DesktopItems layer([] {}, [&] { ++wallpaperClicks; }, [](const QString&) {},
+                           [](const QString&) {}, [](const QString&) {});
+        QTRY_VERIFY(layer.ready());
+        auto* screen = QGuiApplication::primaryScreen();
+        layer.apply(screen, true, 100, 90, 48);
+        QVERIFY(layer.isVisible());
+        QTRY_VERIFY(NativeWindows::isAtDesktopLayer(layer.winId(), {}));
+        QTemporaryFile file;
+        QVERIFY(file.open());
+        const QString path = file.fileName();
+        layer.m_items = {{QStringLiteral("desktop item"), path, path, false, {}}};
+        QTest::mouseClick(&layer, Qt::LeftButton, Qt::NoModifier, layer.itemRect(0).center());
+        QCOMPARE(layer.m_selected, 0);
+        QCOMPARE(wallpaperClicks, 0);
+        QTest::mouseClick(&layer, Qt::LeftButton, Qt::NoModifier, layer.rect().center());
+        QCOMPARE(wallpaperClicks, 1);
+        const QRect firstCell = layer.itemRect(0);
+        DesktopWidget widget(nullptr, DesktopWidget::CardKind::Battery, false,
+                             QStringLiteral("avoid-desktop-files"), 0);
+        widget.move(layer.mapToGlobal(firstCell.topLeft()));
+        widget.show();
+        QTRY_VERIFY(widget.isVisible());
+        layer.refreshLayout();
+        QVERIFY(layer.itemRect(0) != firstCell);
+        const QRect occupied = widget.frameGeometry().translated(-layer.geometry().topLeft());
+        for (const QRect& cell : std::as_const(layer.m_slots))
+            QVERIFY(!cell.intersects(occupied));
+        widget.hide();
+        layer.refreshLayout();
+        QCOMPARE(layer.itemRect(0), firstCell);
+        const QPoint itemPoint = firstCell.center();
+        QContextMenuEvent itemContext(QContextMenuEvent::Mouse, itemPoint, layer.mapToGlobal(itemPoint));
+        QApplication::sendEvent(&layer, &itemContext);
+        auto* fileMenu = dynamic_cast<LiquidGlassMenu*>(QApplication::activePopupWidget());
+        QVERIFY(fileMenu);
+        const auto itemActions = fileMenu->actions();
+        const auto info = std::find_if(itemActions.cbegin(), itemActions.cend(),
+            [](const QAction* action) { return action->text() == QStringLiteral("显示简介"); });
+        QVERIFY(info != itemActions.cend());
+        fileMenu->hide();
+        (*info)->trigger();
+        auto* details = layer.findChild<QDialog*>();
+        QVERIFY(details);
+        QTRY_VERIFY(details->isVisible());
+        QVERIFY(details->windowTitle().contains(QStringLiteral("desktop item")));
+        details->close();
+        layer.apply(screen, true, 100, 90, 48, false);
+        QVERIFY(layer.isVisible());
+        QCOMPARE(layer.pageCapacity(), 0);
+        const QPoint blank = layer.rect().center();
+        QContextMenuEvent context(QContextMenuEvent::Mouse, blank, layer.mapToGlobal(blank));
+        QApplication::sendEvent(&layer, &context);
+        auto* desktopMenu = dynamic_cast<LiquidGlassMenu*>(QApplication::activePopupWidget());
+        QVERIFY(desktopMenu);
+        const auto actions = desktopMenu->actions();
+        QVERIFY(std::any_of(actions.cbegin(), actions.cend(),
+            [](const QAction* action) { return action->text() == QStringLiteral("编辑小组件…"); }));
+        desktopMenu->hide();
+        layer.apply(screen, false, 100, 90, 48);
+        QVERIFY(!layer.isVisible());
+#endif
+    }
+
+    void desktopManualPositionsAndStacksPreserveWidgetSpace() {
+#ifdef Q_OS_WIN
+        auto* prefs = ShellPreferences::instance();
+        QVERIFY(prefs->value("shell/desktop/sort").toInt() == 4);
+        DesktopItems layer([] {}, [] {}, [](const QString&) {}, [](const QString&) {}, [](const QString&) {});
+        QTRY_VERIFY(layer.ready());
+        layer.apply(QGuiApplication::primaryScreen(), true, 100, 90, 48);
+        QCOMPARE(layer.m_page, 0);
+        QVERIFY(layer.pageCapacity() >= 6);
+        layer.m_desktopItems = {{QStringLiteral("Image A"), QStringLiteral("a"), {}, false, {}},
+                                {QStringLiteral("Image B"), QStringLiteral("b"), {}, false, {}},
+                                {QStringLiteral("Note"), QStringLiteral("c"), {}, false, {}}};
+        layer.m_desktopItems[0].category = layer.m_desktopItems[1].category = QStringLiteral("图像");
+        layer.m_desktopItems[2].category = QStringLiteral("文稿");
+        layer.rebuildStacks();
+        const QRect old = layer.itemRect(0);
+        const QRect next = layer.itemRect(1);
+        const auto free = layer.m_slots.at(4);
+        QVERIFY(!layer.moveItem(0, next.topLeft()));
+        QVERIFY(layer.moveItem(0, free.topLeft()));
+        QCOMPARE(layer.itemRect(0), free);
+        QCOMPARE(layer.itemRect(1), next);
+        QCOMPARE(AppSettings().value("shell/desktop/iconPositions").toMap(), layer.m_positions);
+        layer.refreshLayout();
+        QCOMPARE(layer.itemRect(0), free);
+        QVERIFY(old != free);
+        QCOMPARE(layer.itemAt(free.center()), 0);
+
+        DesktopWidget blocker(nullptr, DesktopWidget::CardKind::Battery, false, "manual-slot-block", 0);
+        blocker.move(layer.mapToGlobal(free.topLeft()));
+        blocker.show();
+        layer.refreshLayout();
+        QVERIFY(!layer.itemRect(0).intersects(free));
+        blocker.hide();
+        layer.refreshLayout();
+        QCOMPARE(layer.itemRect(0), free);
+
+        QTRY_VERIFY(prefs->setValue("shell/desktop/stacks", true));
+        QCOMPARE(layer.m_items.size(), 2);
+        QCOMPARE(layer.m_items.front().stackSize, 2);
+        layer.toggleStack(layer.m_items.front().target);
+        QCOMPARE(layer.m_items.size(), 4);
+        QCOMPARE(layer.m_items.at(1).target, QStringLiteral("a"));
+        QCOMPARE(layer.m_items.at(2).target, QStringLiteral("b"));
+        QTRY_VERIFY(prefs->setValue("shell/desktop/stacks", false));
+        QCOMPARE(layer.itemRect(0), free);
+#endif
+    }
+
+    void desktopContextClickDismissesWithoutReplayingWallpaperAction() {
+#ifdef Q_OS_WIN
+        auto* prefs = ShellPreferences::instance();
+        QTRY_VERIFY(prefs->setValue("shell/windows/menuAnimation", 1));
+        int wallpaperClicks = 0;
+        DesktopItems desktop([] {}, [&] { ++wallpaperClicks; }, [](const QString&) {},
+                             [](const QString&) {}, [](const QString&) {});
+        QTRY_VERIFY(desktop.ready());
+        desktop.apply(QGuiApplication::primaryScreen(), true, 100, 90, 48);
+        desktop.m_items.clear();
+        NativeWindows::invalidate();
+        QVERIFY(NativeWindows::isAtDesktopLayer(desktop.winId(), {}));
+        desktop.raise();
+        NativeWindows::invalidate();
+        QTRY_VERIFY(NativeWindows::isAtDesktopLayer(desktop.winId(), {}));
+
+        // A disposable desktop hit surface keeps the test independent of other apps.
+        QWidget hit(nullptr, Qt::Tool | Qt::FramelessWindowHint | Qt::WindowStaysOnTopHint);
+        hit.setObjectName(QStringLiteral("desktopManagedItems"));
+        hit.setGeometry(QRect(desktop.geometry().center() - QPoint(200, 180), QSize(400, 360)));
+        hit.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&hit));
+
+        DesktopWidget widget(nullptr, DesktopWidget::CardKind::Battery, false, "desktop-context-guard", 0);
+        const QPoint click = hit.mapToGlobal(QPoint(18, 16));
+        const QPoint outside = hit.mapToGlobal(QPoint(378, 338));
+        widget.move(click);
+        widget.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&widget));
+        for (auto* source : {static_cast<QWidget*>(&desktop), static_cast<QWidget*>(&widget)}) {
+            QContextMenuEvent context(QContextMenuEvent::Mouse, source->mapFromGlobal(click), click);
+            QApplication::sendEvent(source, &context);
+            auto* menu = dynamic_cast<LiquidGlassMenu*>(QApplication::activePopupWidget());
+            QVERIFY(menu);
+            auto* glass = menu->findChild<QtGlassFlowScene*>();
+            QVERIFY(glass);
+            QVERIFY(menu->isVisible());
+            QVERIFY(!menu->geometry().contains(outside));
+            QCOMPARE(QApplication::widgetAt(outside), &hit);
+            QSignalSpy hidden(menu, &QMenu::aboutToHide);
+            QMouseEvent press(QEvent::MouseButtonPress, menu->mapFromGlobal(outside), outside,
+                              Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+            QVERIFY(QApplication::sendEvent(menu, &press));
+            QVERIFY(!menu->isVisible());
+            QCOMPARE(hidden.size(), 1);
+            QVERIFY(menu->testAttribute(Qt::WA_NoMouseReplay));
+            QCOMPARE(wallpaperClicks, 0);
+            for (auto* window : QApplication::topLevelWidgets())
+                QVERIFY(window->objectName() != QStringLiteral("glassMenuClosingFrame") || !window->isVisible());
+        }
+        hit.hide();
+        QTest::mouseClick(&desktop, Qt::LeftButton, Qt::NoModifier, desktop.rect().center());
+        QCOMPARE(wallpaperClicks, 1);
+#endif
+    }
+
+    void desktopSelectionMarqueeAndItemMenuUseIconAndLabelBounds() {
+#ifdef Q_OS_WIN
+        int wallpaperClicks = 0;
+        DesktopItems desktop([] {}, [&] { ++wallpaperClicks; }, [](const QString&) {},
+                             [](const QString&) {}, [](const QString&) {});
+        QTRY_VERIFY(desktop.ready());
+        desktop.apply(QGuiApplication::primaryScreen(), true, 100, 90, 48);
+        QTemporaryFile file;
+        QVERIFY(file.open());
+        desktop.m_desktopItems = {{QStringLiteral("A"), file.fileName(), file.fileName(), false, {}},
+                                  {QStringLiteral("B"), QStringLiteral("b"), {}, false, {}}};
+        desktop.rebuildStacks();
+        const QFontMetrics metrics(desktop.labelFont());
+        const auto first = desktop.itemGeometry(0, metrics, false, false);
+        const auto second = desktop.itemGeometry(1, metrics, false, false);
+        QCOMPARE(desktop.itemAt(first.label.center()), 0);
+        QCOMPARE(desktop.itemAt(first.icon.center()), 0);
+        QVERIFY(first.label.width() < desktop.itemRect(0).width() / 2);
+        QCOMPARE(desktop.itemAt(desktop.itemRect(0).topLeft()), -1);
+        const QPoint start = first.icon.topLeft() - QPoint(8, 5);
+        const QPoint end = second.label.bottomRight() + QPoint(5, 1);
+        QTest::mousePress(&desktop, Qt::LeftButton, Qt::NoModifier, start);
+        QMouseEvent drag(QEvent::MouseMove, end, desktop.mapToGlobal(end), Qt::NoButton, Qt::LeftButton, Qt::NoModifier);
+        QApplication::sendEvent(&desktop, &drag);
+        QTest::mouseRelease(&desktop, Qt::LeftButton, Qt::NoModifier, end);
+        QCOMPARE(desktop.m_selection.size(), 2);
+        QCOMPARE(wallpaperClicks, 0);
+        QTest::mouseClick(&desktop, Qt::LeftButton, Qt::NoModifier, first.label.center());
+        QCOMPARE(desktop.m_selection.size(), 1);
+
+        const auto desktopHandle = reinterpret_cast<HWND>(desktop.winId());
+        QContextMenuEvent event(QContextMenuEvent::Mouse, first.label.center(), desktop.mapToGlobal(first.label.center()));
+        QApplication::sendEvent(&desktop, &event);
+        auto* menu = dynamic_cast<LiquidGlassMenu*>(QApplication::activePopupWidget());
+        QVERIFY(menu);
+        QVERIFY(GetWindow(reinterpret_cast<HWND>(menu->winId()), GW_OWNER) != desktopHandle);
+        QCOMPARE(reinterpret_cast<HWND>(desktop.winId()), desktopHandle);
+        QVERIFY(IsWindowVisible(desktopHandle));
+        const auto actions = menu->actions();
+        const auto preview = std::find_if(actions.cbegin(), actions.cend(), [](const QAction* action) {
+            return action->text() == QStringLiteral("快速查看");
+        });
+        QVERIFY(preview != actions.cend());
+        const auto tags = std::find_if(actions.cbegin(), actions.cend(), [](const QAction* action) {
+            return action->text() == QStringLiteral("标签");
+        });
+        QVERIFY(tags != actions.cend() && (*tags)->menu());
+        const auto colors = (*tags)->menu()->actions();
+        QCOMPARE(colors.size(), 8);
+        menu->hide();
+        colors.at(1)->trigger();
+        QCOMPARE(AppSettings().value("shell/desktop/itemTags").toMap().value(file.fileName()).toInt(), 1);
+        QVERIFY(desktop.itemGeometry(0, metrics, false, false).label.width() > first.label.width());
+        (*preview)->trigger();
+        auto* window = desktop.findChild<QDialog*>(QStringLiteral("desktopQuickLook"));
+        QVERIFY(window && window->isVisible());
+        window->close();
+        auto* prefs = ShellPreferences::instance();
+        QTRY_VERIFY(prefs->setValue("shell/desktop/stackGroup", 3));
+        QTRY_VERIFY(prefs->setValue("shell/desktop/stacks", true));
+        QCOMPARE(desktop.m_items.at(1).name, QStringLiteral("红色"));
+        QCOMPARE(desktop.m_items.at(1).stackSize, 1);
+#endif
+    }
+
+    void desktopWallpaperAvoidsOnlyWindowsThatWereVisible() {
+#ifdef Q_OS_WIN
+        DesktopNativeFixture fixture;
+        QVERIFY(fixture.start());
+        const auto first = fixture.windows[0];
+        const auto second = fixture.windows[1];
+        const auto minimized = fixture.windows[2];
+        const auto iconic = [](quintptr id) { return IsIconic(reinterpret_cast<HWND>(id)); };
+        QTRY_VERIFY(iconic(minimized));
+        WindowModel model(nullptr, false);
+        QObject::disconnect(&model.m_scan, nullptr, &model, nullptr);
+        auto windows = WindowModel::enumerate();
+        windows.removeIf([&](const auto& window) { return !fixture.windows.contains(window.id); });
+        QCOMPARE(windows.size(), 3);
+        model.acceptSnapshot(windows, false);
+        auto* screen = QGuiApplication::primaryScreen();
+        model.toggleWallpaper(screen);
+        const auto exits = DesktopWindowMotion::stageExitPreviewSources();
+        QVERIFY(exits.contains(first) && exits.contains(second));
+        QVERIFY(!exits.contains(minimized));
+        QTRY_VERIFY(iconic(first) && iconic(second));
+        model.toggleWallpaper(screen);
+        QVERIFY(DesktopWindowMotion::stageRestorePreviewVisible(first));
+        QVERIFY(DesktopWindowMotion::stageRestorePreviewVisible(second));
+        QTRY_VERIFY(!iconic(first) && !iconic(second));
+        QVERIFY(iconic(minimized));
+#endif
+    }
+
+    void desktopStageAnimatesEveryWindowInTheSelectedGroup() {
+#ifdef Q_OS_WIN
+        QVERIFY(ShellPreferences::instance()->setValue("shell/stage/allWindows", 1));
+        DesktopNativeFixture fixture;
+        QVERIFY(fixture.start());
+        const auto first = fixture.windows[0];
+        const auto second = fixture.windows[1];
+        const auto foreground = fixture.windows[2];
+        const auto iconic = [](quintptr id) { return IsIconic(reinterpret_cast<HWND>(id)); };
+        ShowWindowAsync(reinterpret_cast<HWND>(foreground), SW_SHOWNOACTIVATE);
+        QTRY_VERIFY(!iconic(foreground));
+        auto windows = WindowModel::enumerate();
+        windows.removeIf([&](const auto &window) {
+            return window.id != first && window.id != second && window.id != foreground;
+        });
+        QCOMPARE(windows.size(), 3);
+        for (auto &window : windows)
+            window.active = window.id == foreground;
+
+        WindowModel model(nullptr, false);
+        QObject::disconnect(&model.m_scan, nullptr, &model, nullptr);
+        model.acceptSnapshot(windows, false);
+        model.stageWorkspace().groups.append({first, second});
+        model.setStageEnabled(true);
+        QVERIFY(DesktopWindowMotion::stageExitPreviewSources().contains(first));
+        QVERIFY(DesktopWindowMotion::stageExitPreviewSources().contains(second));
+        QTRY_VERIFY(iconic(first) && iconic(second));
+        QCOMPARE(model.stageGroup(first), (QSet<quintptr>{first, second}));
+
+        WindowOverview overview(&model, true, [](const QString &) {});
+        auto *screen = QGuiApplication::primaryScreen();
+        overview.setStageScreen(screen);
+        overview.open(screen);
+        overview.m_stageVisibility.setCurrentTime(overview.m_stageVisibility.duration());
+        QCOMPARE(overview.m_entries.size(), 1);
+        QCOMPARE(overview.m_entries.first().behind.size(), 1);
+        const auto selected = overview.m_entries.first().front.id;
+        overview.activateEntry(selected);
+        QVERIFY(DesktopWindowMotion::stageRestorePreviewVisible(first));
+        QVERIFY(DesktopWindowMotion::stageRestorePreviewVisible(second));
+        QVERIFY(iconic(first) && iconic(second));
+
+        QVector<HWND> hosts, badges;
+        for (QWidget *widget : QApplication::topLevelWidgets()) {
+            if (!widget->isVisible())
+                continue;
+            if (widget->objectName() == QStringLiteral("desktopMinimizeFrame"))
+                hosts.append(reinterpret_cast<HWND>(widget->winId()));
+            else if (widget->objectName() == QStringLiteral("desktopStageMotionBadge"))
+                badges.append(reinterpret_cast<HWND>(widget->winId()));
+        }
+        QVERIFY(hosts.size() >= 2);
+        QVERIFY(badges.size() >= 2);
+        for (HWND host : hosts) {
+            QSet<HWND> above;
+            for (HWND window = GetWindow(host, GW_HWNDPREV); window;
+                 window = GetWindow(window, GW_HWNDPREV))
+                above.insert(window);
+            for (HWND badge : badges)
+                QVERIFY(above.contains(badge));
+        }
+
+        QTRY_VERIFY(!iconic(first) && !iconic(second));
+        QTRY_VERIFY(!DesktopWindowMotion::stageRestorePreviewVisible(first)
+                    && !DesktopWindowMotion::stageRestorePreviewVisible(second));
+        const auto targets = overview.stageExitTargets(0);
+        QVERIFY(targets.contains(first) && targets.contains(second));
+        overview.toggleStageDesktop();
+        const auto exits = DesktopWindowMotion::stageExitPreviewSources();
+        QVERIFY(exits.contains(first) && exits.contains(second));
+        QTRY_VERIFY(iconic(first) && iconic(second));
+        model.setStageEnabled(false);
+        QVERIFY(DesktopWindowMotion::stageRestorePreviewVisible(first));
+        QVERIFY(DesktopWindowMotion::stageRestorePreviewVisible(second));
+        QTRY_VERIFY(!iconic(first) && !iconic(second));
+#endif
+    }
+
+    void desktopStageKeepsOwnedWindowsWithTheirMainWindow() {
+#ifdef Q_OS_WIN
+        QWidget mainWindow, independentWindow;
+        const auto owner = reinterpret_cast<HWND>(mainWindow.winId());
+        const HWND popup = CreateWindowExW(WS_EX_APPWINDOW, L"STATIC", L"Owned test window",
+            WS_POPUP, 0, 0, 200, 100, owner, nullptr, GetModuleHandleW(nullptr), nullptr);
+        QVERIFY(popup);
+        const auto destroyPopup = qScopeGuard([popup] { DestroyWindow(popup); });
+        const HWND control = CreateWindowExW(0, L"STATIC", L"Child control", WS_CHILD,
+            0, 0, 20, 20, popup, nullptr, GetModuleHandleW(nullptr), nullptr);
+        QVERIFY(control);
+        DesktopWindow main, owned, independent;
+        main.id = mainWindow.winId();
+        owned.id = reinterpret_cast<quintptr>(popup);
+        independent.id = independentWindow.winId();
+        main.process = owned.process = independent.process = GetCurrentProcessId();
+        main.display = owned.display = independent.display =
+            WindowModel::stageDisplay(QGuiApplication::primaryScreen());
+
+        WindowModel model(nullptr, false);
+        model.setStageEnabled(true);
+        QVector<DesktopWindow> snapshot{main, owned, independent};
+        WindowModel::resolveActiveWindow(snapshot, main.id);
+        model.acceptSnapshot(snapshot, false);
+        QCOMPARE(model.activeWindow().id, main.id);
+        QCOMPARE(model.stageSelection(main.display), main.id);
+
+        QSignalSpy activeChanged(&model, &WindowModel::activeChanged);
+        WindowModel::resolveActiveWindow(snapshot, reinterpret_cast<quintptr>(control));
+        QVERIFY(snapshot[1].active);
+        model.acceptSnapshot(snapshot, false);
+        QCOMPARE(model.activeWindow().id, main.id);
+        QCOMPARE(model.stageSelection(main.display), main.id);
+        QCOMPARE(model.windows().size(), 2);
+        QVERIFY(!model.windowById(owned.id));
+        QCOMPARE(activeChanged.size(), 0);
+
+        WindowModel::resolveActiveWindow(snapshot, independent.id);
+        model.acceptSnapshot(snapshot, false);
+        QCOMPARE(model.activeWindow().id, independent.id);
+        QCOMPARE(model.stageSelection(main.display), independent.id);
+        QCOMPARE(activeChanged.size(), 1);
+#endif
+    }
+
+    void desktopStageRapidSwitchPreservesExplicitGroup() {
+#ifdef Q_OS_WIN
+        auto *prefs = ShellPreferences::instance();
+        QVERIFY(prefs->setValue("shell/stage/allWindows", 1));
+        DesktopNativeFixture fixture;
+        QVERIFY(fixture.start());
+        const auto first = fixture.windows[0];
+        const auto second = fixture.windows[1];
+        const auto third = fixture.windows[2];
+        const QSet<quintptr> group{first, second};
+        const auto snapshot = [&](quintptr active) {
+            auto windows = WindowModel::enumerate();
+            windows.removeIf([&](const auto &window) {
+                return !group.contains(window.id) && window.id != third;
+            });
+            for (auto &window : windows)
+                window.active = window.id == active;
+            return windows;
+        };
+        WindowModel model(nullptr, false);
+        QObject::disconnect(&model.m_scan, nullptr, &model, nullptr);
+        model.acceptSnapshot(snapshot(first), false);
+        QVERIFY(model.windowById(second));
+        QCOMPARE(model.windowById(first)->display, model.windowById(second)->display);
+        model.stageWorkspace().groups.append(group);
+        model.setStageEnabled(true);
+
+        // Enumeration can finish with a frame taken before a native restore.
+        auto stale = snapshot(first);
+        for (auto &window : stale)
+            if (window.id == second)
+                window.minimized = true;
+        model.acceptSnapshot(stale, false);
+        QVERIFY(model.stageWorkspace().groups.contains(group));
+
+        for (int i = 0; i < 4; ++i) {
+            QVERIFY(model.activate(third));
+            model.acceptSnapshot(snapshot(third), false);
+            QVERIFY(model.activate(first));
+            model.acceptSnapshot(snapshot(first), false);
+        }
+        QTRY_VERIFY(!IsIconic(reinterpret_cast<HWND>(second)));
+        model.acceptSnapshot(snapshot(first), false);
+        QCOMPARE(model.stageGroup(first), group);
+#endif
+    }
+
     void desktopStageDropSplitsAutomaticGroupsAndPreservesMinimizedWindows_data() {
         QTest::addColumn<int>("dockPosition");
         QTest::newRow("left-strip") << 0;
@@ -2326,8 +2933,29 @@ private slots:
             QCOMPARE(strip.left(), screen->availableGeometry().left());
         const int outside = rightStrip ? strip.left() - 1 : strip.right() + 1;
         QVERIFY(!overview.acceptStageDrop(dropped, QPoint(outside, strip.center().y()), movement));
-        QVERIFY(!overview.acceptStageDrop(dropped, strip.center(), -movement));
-        QVERIFY(overview.acceptStageDrop(dropped, strip.center(), movement));
+        overview.updateStageDropPreview(dropped, strip.center());
+        QCOMPARE(overview.m_stageDropWindow, dropped);
+        auto &previewAnimation = overview.m_stageDropAnimation;
+        QVERIFY(previewAnimation.duration() > 0);
+        previewAnimation.setCurrentTime(previewAnimation.duration() / 2);
+        QVERIFY(!overview.stageDropOutline().isEmpty());
+        QVERIFY(!IsIconic(reinterpret_cast<HWND>(dropped)));
+        const qreal partial = overview.m_stageDropProgress;
+        overview.updateStageDropPreview(dropped, QPoint(outside, strip.center().y()));
+        QCOMPARE(overview.m_stageDropWindow, quintptr(0));
+        QCOMPARE(overview.m_stageDropProgress, partial);
+        previewAnimation.setCurrentTime(previewAnimation.duration());
+        QVERIFY(overview.stageDropOutline().isEmpty());
+        QVERIFY(!IsIconic(reinterpret_cast<HWND>(dropped)));
+        overview.updateStageDropPreview(dropped, strip.center());
+        previewAnimation.setCurrentTime(previewAnimation.duration());
+        QCOMPARE(overview.m_stageDropProgress, 1.);
+        model.setStageStripTarget([&overview](const QString &, quintptr id, quintptr selected) {
+            return overview.stageStripTarget(id, selected);
+        });
+        QVERIFY(overview.acceptStageDrop(dropped, strip.center(), 0));
+        overview.updateStageDropPreview(0, {});
+        QVERIFY(DesktopWindowMotion::stageExitPreviewSources().contains(dropped));
         QCOMPARE(model.stageGroup(dropped), (QSet<quintptr>{dropped}));
         QCOMPARE(model.stageGroup(retained), (QSet<quintptr>{retained}));
         QTRY_VERIFY(IsIconic(reinterpret_cast<HWND>(dropped)));
@@ -2358,6 +2986,8 @@ private slots:
         QTRY_VERIFY(IsWindowVisible(reinterpret_cast<HWND>(panel.winId())));
 
         int dropCount = 0;
+        quintptr previewWindow = 0;
+        input.setStageDragHandler([&](quintptr moved, QPoint) { previewWindow = moved; });
         QRect start;
         int horizontalMovement = 0;
         input.setStageDropHandler([&](quintptr moved, QPoint, const QRect &original, int travel) {
@@ -2377,8 +3007,11 @@ private slots:
 
         QVERIFY(SetWindowPos(hwnd, nullptr, original.x() - 48, original.y(), 0, 0,
                              SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE));
+        QTRY_COMPARE(previewWindow, id);
+        QCOMPARE(dropCount, 0);
         NotifyWinEvent(EVENT_SYSTEM_MOVESIZEEND, hwnd, OBJID_WINDOW, CHILDID_SELF);
         QTRY_COMPARE(dropCount, 1);
+        QCOMPARE(previewWindow, quintptr(0));
         QCOMPARE(start, original);
         QCOMPARE(horizontalMovement, -48);
         QCOMPARE(input.m_movingWindow, quintptr(0));
@@ -2630,6 +3263,108 @@ private slots:
         QCOMPARE(closed.count(), 2);
     }
 
+    void contextMenuReopensFromItsClosingFrame() {
+        QWidget host;
+        host.resize(460, 320);
+        host.setProperty("settingsTheme", QVariantMap{{"motionSpeed", 4}});
+        host.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&host));
+        LiquidGlassMenu menu(host.font(), &host);
+        menu.addAction(QStringLiteral("Entry"));
+        auto* surface = menu.findChild<QtGlassFlowScene*>();
+        QVERIFY(surface);
+        const QPoint anchor = host.mapToGlobal(QPoint(40, 40));
+        menu.popupContext(anchor);
+        QTRY_VERIFY(surface->glassPresentationOpacity() > .99);
+#ifdef Q_OS_WIN
+        {
+            const auto restoreCursor = qScopeGuard([oldPosition = QCursor::pos()] { QCursor::setPos(oldPosition); });
+            QCursor::setPos(anchor);
+            if (QCursor::pos() == anchor) {
+                QSignalSpy hidden(&menu, &QMenu::aboutToHide);
+                INPUT repeatedClick[2]{};
+                repeatedClick[0].type = repeatedClick[1].type = INPUT_MOUSE;
+                repeatedClick[0].mi.dwFlags = MOUSEEVENTF_RIGHTDOWN;
+                repeatedClick[1].mi.dwFlags = MOUSEEVENTF_RIGHTUP;
+                QCOMPARE(SendInput(2, repeatedClick, sizeof(INPUT)), UINT(2));
+                QTest::qWait(80);
+                QCOMPARE(hidden.count(), 0);
+                QVERIFY(menu.isVisible());
+            } else {
+                qInfo("Windows did not move the cursor to the context menu anchor");
+            }
+        }
+#endif
+        const QRect geometry = menu.geometry();
+        menu.hide();
+
+        QPointer<QtGlassFlowScene> closing;
+        for (auto* window : QApplication::topLevelWidgets()) {
+            if (window->objectName() == QStringLiteral("glassMenuClosingFrame")
+                && window->geometry() == geometry) {
+                closing = qobject_cast<QtGlassFlowScene*>(window);
+                break;
+            }
+        }
+        QTRY_VERIFY(closing && closing->hasCompleteFrame());
+        QTRY_VERIFY(closing && closing->glassPresentationOpacity() < .98);
+        const float opacity = closing->glassPresentationOpacity();
+        QVERIFY(opacity > .1);
+        menu.popupContext(anchor);
+        QCOMPARE(menu.geometry(), geometry);
+        QVERIFY(surface->glassPresentationOpacity() >= opacity - .01f);
+        QTRY_VERIFY(!closing);
+        QTRY_VERIFY(surface->glassPresentationOpacity() > .99);
+        menu.dismissFromAnchor();
+    }
+
+    void contextMenuScalesAroundClickAndShrinksOnDismissal() {
+        auto* prefs = ShellPreferences::instance();
+        QVERIFY(prefs->setValue("shell/windows/menuAnimation", 1));
+        QWidget host;
+        host.setFont(QFont(QStringLiteral("Segoe UI")));
+        host.resize(450, 300);
+        host.setProperty("settingsTheme", QVariantMap{{"motionSpeed", 4}});
+        host.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&host));
+        LiquidGlassMenu menu(host.font(), &host);
+        menu.addAction(QStringLiteral("A menu item"));
+        auto* surface = menu.findChild<QtGlassFlowScene*>();
+        QVERIFY(surface);
+        const QPoint click = host.mapToGlobal(QPoint(60, 60));
+        menu.popupContext(click);
+        const QRect finalGeometry = menu.geometry();
+        const auto panel = [surface] { return surface->glassLayout().objects.front(); };
+        QVERIFY(panel().size.width() < menu.width() / 2.);
+        QVERIFY(QLineF(panel().position, menu.mapFromGlobal(click)).length() < 4.);
+        QTRY_VERIFY(panel().size.width() > menu.width() / 2.);
+        QTRY_COMPARE(surface->glassPresentationOpacity(), 1.f);
+        const qreal fullWidth = menu.width() - 2 * qRound(ShellAppearance::number("menu.panelInset"));
+        QTRY_COMPARE(panel().size.width(), fullWidth);
+        menu.dismissFromAnchor();
+        QVERIFY(!menu.isVisible());
+        QPointer<QtGlassFlowScene> closing;
+        for (auto* window : QApplication::topLevelWidgets()) {
+            if (window->objectName() == QStringLiteral("glassMenuClosingFrame") &&
+                window->geometry() == finalGeometry) {
+                closing = qobject_cast<QtGlassFlowScene*>(window);
+                break;
+            }
+        }
+        QVERIFY(closing);
+        QTRY_VERIFY(closing && closing->glassLayout().objects.front().size.width() < fullWidth);
+        menu.popupContext(click);
+        QCOMPARE(menu.geometry(), finalGeometry);
+        QTRY_VERIFY(!closing);
+        QTRY_COMPARE(panel().size.width(), fullWidth);
+        QTRY_VERIFY(prefs->setValue("shell/windows/menuAnimation", 2));
+        menu.hide();
+        menu.popupContext(click);
+        QCOMPARE(surface->glassPresentationOpacity(), 1.f);
+        QCOMPARE(panel().size.width(), fullWidth);
+        menu.hide();
+    }
+
     void desktopMenuBarCentersBatteryAndClockInk() {
         auto *prefs = ShellPreferences::instance();
         QVERIFY(prefs->setValue("shell/bar/enabled", true));
@@ -2766,141 +3501,6 @@ private slots:
 #endif
     }
 
-
-    void desktopFinderMenuSwitchesBetweenOwnedWindowMenus() {
-        LiquidGlassMenu::installApplicationMenus();
-        QTemporaryDir directory;
-        QVERIFY(directory.isValid());
-        FinderHost host;
-        QVERIFY(host.open(directory.path(), false));
-        QQuickWindow *finder = nullptr;
-        for (auto *window : QGuiApplication::allWindows())
-            if (window->isVisible() && window->objectName() == "finderWindow")
-                finder = qobject_cast<QQuickWindow *>(window);
-        QVERIFY(finder);
-        QVERIFY(QTest::qWaitForWindowExposed(finder));
-        if (qEnvironmentVariableIsSet("MACDOWS_RECORD_FINDER_MOTION"))
-            finder->setPosition(finder->screen()->availableGeometry().topLeft());
-        finder->raise();
-        finder->requestActivate();
-        QTRY_VERIFY(finder->isActive());
-
-        auto *prefs = ShellPreferences::instance();
-        QVERIFY(prefs->setValue("shell/bar/enabled", true));
-        QVERIFY(prefs->setValue("shell/bar/reserve", true));
-        ApplicationCatalog apps(nullptr, false);
-        WindowModel windows(nullptr, false);
-        SystemControls system(nullptr, [](auto, const auto &) { return SystemControlSnapshot{}; });
-        DesktopWindow owner;
-        owner.id = finder->winId();
-        owner.process = QCoreApplication::applicationPid();
-        owner.title = finder->title();
-        owner.executable = QStringLiteral("builtin:finder");
-        owner.active = true;
-        windows.acceptSnapshot({owner}, true);
-        MenuBarWindow bar(&apps, &windows, &system, [](const QString &) {});
-        QVERIFY(QTest::qWaitForWindowExposed(&bar));
-
-        const auto holdFrame = [] {
-            if (qEnvironmentVariableIsSet("MACDOWS_RECORD_FINDER_MOTION"))
-                QTest::qWait(450);
-        };
-        holdFrame();
-        const QPoint filePoint = bar.mapFromGlobal(bar.anchorFor("file").center());
-        QTest::mouseClick(&bar, Qt::LeftButton, {}, filePoint);
-        QVERIFY(bar.m_menu && bar.m_menu->isVisible());
-        const auto actions = bar.m_menu->actions();
-        QVERIFY(actions.size() > 2);
-        const auto firstRow = bar.m_menu->actionGeometry(actions[0]);
-        const auto secondRow = bar.m_menu->actionGeometry(actions[1]);
-        QVERIFY(qAbs(firstRow.height() - 24) <= 1);
-        QCOMPARE(secondRow.top() - firstRow.top(), firstRow.height());
-        const int surfaceInset = qRound(ShellAppearance::number("menu.panelInset"));
-        QVERIFY(bar.m_menu->width() - 2 * surfaceInset >= 244);
-        QCOMPARE(bar.m_menu->geometry().left() + surfaceInset, bar.anchorFor("file").left() - 5);
-        QCOMPARE(bar.m_menu->geometry().top() + surfaceInset, bar.frameGeometry().bottom() + 2);
-        QVERIFY(std::any_of(actions.cbegin(), actions.cend(), [](QAction *action) {
-            return action->text().startsWith(QStringLiteral("全部关闭"));
-        }));
-        holdFrame();
-
-        QSignalSpy closed(bar.m_menu, &QMenu::aboutToHide);
-        const QPoint editPoint = bar.anchorFor("edit").center();
-        QMouseEvent hover(QEvent::MouseMove, bar.m_menu->mapFromGlobal(editPoint), editPoint,
-                          Qt::NoButton, Qt::NoButton, Qt::NoModifier);
-        QCoreApplication::sendEvent(bar.m_menu, &hover);
-        QTRY_COMPARE(bar.m_openMenu, QStringLiteral("edit"));
-        QVERIFY(bar.m_menu->isVisible());
-        QCOMPARE(closed.count(), 0);
-        const auto editActions = bar.m_menu->actions();
-        QVERIFY(std::any_of(editActions.cbegin(), editActions.cend(), [](QAction *action) {
-            return action->text().startsWith(QStringLiteral("取消全选"));
-        }));
-        holdFrame();
-        QTest::keyClick(bar.m_menu, Qt::Key_Right);
-        QTRY_COMPARE(bar.m_openMenu, QStringLiteral("view"));
-        const auto viewActions = bar.m_menu->actions();
-        QVERIFY(viewActions.size() >= 8);
-        QCOMPARE(viewActions[6]->text(), QStringLiteral("整理方式"));
-        QVERIFY(viewActions[6]->menu());
-        QCOMPARE(viewActions[7]->text(), QStringLiteral("排序方式"));
-        QVERIFY(viewActions[7]->menu());
-        QVERIFY(bar.m_menu->activeAction());
-        QVERIFY(bar.m_menu->activeAction()->isEnabled());
-        QVERIFY(!bar.m_menu->activeAction()->isSeparator());
-        const auto statusAction = [&bar]() -> QAction * {
-            for (auto *action : bar.m_menu->actions())
-                if (action->data().toString() == QStringLiteral("status"))
-                    return action;
-            return nullptr;
-        };
-        QVERIFY(statusAction());
-        const auto statusLabel = statusAction()->text();
-        const bool statusWasVisible = finder->property("statusBarVisible").toBool();
-        QVERIFY(finder->setProperty("statusBarVisible", !statusWasVisible));
-        QTRY_VERIFY(statusAction() && statusAction()->text() != statusLabel);
-        QCOMPARE(closed.count(), 0);
-        QVERIFY(finder->setProperty("statusBarVisible", statusWasVisible));
-        QTRY_VERIFY(statusAction() && statusAction()->text() == statusLabel);
-
-        auto *sharedMenu = bar.m_menu;
-        auto *surface = sharedMenu->findChild<QtGlassFlowScene*>();
-        QVERIFY(surface);
-        const QPoint systemPoint = bar.anchorFor("system").center();
-        QMouseEvent systemHover(QEvent::MouseMove, sharedMenu->mapFromGlobal(systemPoint), systemPoint,
-                                Qt::NoButton, Qt::NoButton, Qt::NoModifier);
-        QCoreApplication::sendEvent(sharedMenu, &systemHover);
-        QTRY_COMPARE(bar.m_openMenu, QStringLiteral("system"));
-        QCOMPARE(bar.m_menu, sharedMenu);
-        QCOMPARE(sharedMenu->findChild<QtGlassFlowScene*>(), surface);
-        QCOMPARE(closed.count(), 0);
-        QCOMPARE(sharedMenu->actions().constFirst()->text(), QStringLiteral("关于本机"));
-        const QRect finalGeometry = sharedMenu->geometry();
-        QVERIFY(QTest::qWaitFor([&] { return surface->frameRevision() > 0; }));
-        QTest::qWait(qRound(ShellAppearance::number("menu.fadeInMs")));
-        QCOMPARE(sharedMenu->geometry(), finalGeometry);
-        QKeyEvent escape(QEvent::KeyPress, Qt::Key_Escape, Qt::NoModifier);
-        QCoreApplication::sendEvent(bar.m_menu, &escape);
-        QTRY_VERIFY(bar.m_openMenu.isEmpty());
-        holdFrame();
-        if (!qEnvironmentVariableIsSet("MACDOWS_RECORD_FINDER_MOTION")) {
-            QTest::mouseClick(&bar, Qt::LeftButton, {}, filePoint);
-            QVERIFY(bar.m_menu->isVisible());
-            const QPoint global = bar.anchorFor("file").center();
-            QMouseEvent secondPress(QEvent::MouseButtonDblClick, bar.m_menu->mapFromGlobal(global), global,
-                                    Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
-            QCoreApplication::sendEvent(bar.m_menu, &secondPress);
-            QMouseEvent release(QEvent::MouseButtonRelease, filePoint, global,
-                                Qt::LeftButton, Qt::NoButton, Qt::NoModifier);
-            QCoreApplication::sendEvent(&bar, &release);
-            QVERIFY(!bar.m_menu->isVisible());
-            QVERIFY(!bar.m_popupTitlePress);
-            QTest::mouseClick(&bar, Qt::LeftButton, {}, filePoint);
-            QVERIFY(bar.m_menu->isVisible());
-            finder->hide();
-            QTRY_VERIFY(bar.m_openMenu.isEmpty());
-        }
-    }
 
     void desktopAboutUsesReferenceSizeAndInteractiveClose() {
         DesktopController controller(nullptr, false);
@@ -4194,12 +4794,20 @@ private slots:
         struct SliderState {
             std::atomic_bool available{true};
             std::atomic_int value{50};
+            std::atomic_bool delayWrites{false};
+            std::atomic_int writesStarted{0};
+            QSemaphore writes;
         };
         const auto fixture = std::make_shared<SliderState>();
         SystemControls system(nullptr, [fixture, writeCommand](SystemControls::Command command,
                                                                const QVariant &argument) {
-            if (command == writeCommand)
+            if (command == writeCommand) {
+                if (fixture->delayWrites) {
+                    ++fixture->writesStarted;
+                    fixture->writes.acquire();
+                }
                 fixture->value.store(argument.toInt());
+            }
             SystemControlSnapshot state;
             state.audioAvailable = state.brightnessAvailable = fixture->available.load();
             state.volume = state.brightness = fixture->value.load();
@@ -4212,6 +4820,26 @@ private slots:
         const auto slider = center.findChild<QSlider *>(sliderName);
         QVERIFY(slider);
         QTRY_VERIFY(slider->isEnabled());
+        const auto currentLevel = [&system, writeCommand] {
+            const auto &state = system.snapshot();
+            return writeCommand == SystemControls::Command::Volume ? state.volume : state.brightness;
+        };
+        {
+            fixture->delayWrites = true;
+            const auto unblock = qScopeGuard([fixture] {
+                fixture->delayWrites = false;
+                fixture->writes.release(2);
+            });
+            slider->setValue(32);
+            QTRY_COMPARE(fixture->writesStarted.load(), 1);
+            slider->setValue(82);
+            fixture->writes.release();
+            QTRY_COMPARE(fixture->writesStarted.load(), 2);
+            QCOMPARE(currentLevel(), 32);
+            QCOMPARE(slider->value(), 82);
+            fixture->writes.release();
+            QTRY_COMPARE(currentLevel(), 82);
+        }
         const auto thumbPixel = [slider] {
             const QImage image = slider->grab().toImage();
             const QPoint point(slider->width() / 2, slider->height() / 2 - 5);
@@ -4336,11 +4964,11 @@ private slots:
         QVERIFY(!center.m_current.contains(QPointF(target) / center.m_scale));
         QVERIFY(center.containsPopupPress(center.mapToGlobal(target)));
         QVERIFY(center.windowHandle()->mask().contains(target));
+        const QRectF beforeRetarget = center.m_current;
         QTest::mouseClick(&center, Qt::LeftButton, Qt::NoModifier, target);
-        QVERIFY(center.m_pendingTransitionAction);
-        center.m_animation.resume();
-        center.m_animation.setCurrentTime(center.m_animation.duration());
         QCOMPARE(center.detail(), QStringLiteral("bluetooth"));
+        QCOMPARE(center.m_current, beforeRetarget);
+        QTRY_COMPARE(center.transitionProgress(), 1.);
     }
 
     void desktopControlCenterSharesShapeAndReversesMidflight() {
@@ -4395,7 +5023,9 @@ private slots:
         // The incoming velocity is retained, so give the spring time to turn.
         center.m_animation.setCurrentTime(qMin(120, center.m_animation.duration()/2));
         QVERIFY(center.transitionProgress() > returningProgress);
+        const QRectF shapeBeforeRetarget = center.m_current;
         center.openDetail("bluetooth");
+        QCOMPARE(center.m_current, shapeBeforeRetarget);
         QTRY_COMPARE_WITH_TIMEOUT(center.transitionProgress(), 1., 1000);
         QCOMPARE(center.detail(), QStringLiteral("bluetooth"));
         QVERIFY(center.desktopCaptureEnabled());
@@ -5288,7 +5918,8 @@ private slots:
         panel.open(screen);
         QVERIFY(panel.isVisible());
         QCOMPARE(panel.geometry(), panel.m_openGeometry);
-        QCOMPARE(panel.windowOpacity(), 1.);
+        if (!panel.hasCompleteFrame())
+            QCOMPARE(panel.windowOpacity(), 0.);
         QVERIFY(panel.m_hits.isEmpty());
         const qreal slideTravel = ShellAppearance::number("notificationPanel.preferredWidth");
         panel.m_panelMotion.setCurrentTime(100);
@@ -5303,15 +5934,32 @@ private slots:
         QVERIFY(noticeHit != panel.m_hits.cend());
         QCOMPARE(noticeHit->rect, openingRect.intersected(panel.contentRect()));
         QTRY_COMPARE(panel.m_presentation, 1.);
+        QCOMPARE(panel.windowOpacity(), 1.);
         panel.setDesktopCaptureEnabled(false);
 
         panel.dismiss();
         QVERIFY(panel.isClosing());
         QTRY_VERIFY(panel.m_presentation < 1);
         const QRectF closing = panel.displayRect(panel.m_rows.constFirst());
+        const qreal closingProgress = panel.m_presentation;
+        QVERIFY(panel.m_presentationVelocity < 0);
         panel.open(screen);
         QCOMPARE(panel.geometry(), panel.m_openGeometry);
         QCOMPARE(panel.displayRect(panel.m_rows.constFirst()), closing);
+        panel.m_panelMotion.setCurrentTime(16);
+        QVERIFY(panel.m_presentation >= closingProgress);
+        QTRY_COMPARE(panel.m_presentation, 1.);
+
+        for (int i = 0; i < 8; ++i) {
+            panel.dismiss();
+            panel.m_panelMotion.setCurrentTime(32);
+            const qreal beforeReopen = panel.m_presentation;
+            panel.open(screen);
+            QCOMPARE(panel.m_presentation, beforeReopen);
+            panel.m_panelMotion.setCurrentTime(16);
+            QVERIFY(panel.m_presentation >= beforeReopen);
+            QVERIFY(panel.isVisible());
+        }
         QTRY_COMPARE(panel.m_presentation, 1.);
 
         const auto notice = panel.m_notices.constFirst();
@@ -5745,71 +6393,131 @@ private slots:
     }
 
     void desktopSettingsExposeRealControlsAndPreserveChanges() {
-        SettingsDialog dialog(true);DesktopSettings::populate(dialog);auto* toggle=dialog.findChild<QCheckBox*>("shell/dock/enabled");QVERIFY(toggle);toggle->setChecked(false);QVERIFY(!AppSettings().value("shell/dock/enabled").toBool());
-        auto* choice=dialog.findChild<QComboBox*>("shell/bar/autoHide");QVERIFY(choice);choice->setCurrentIndex(2);QCOMPARE(AppSettings().value("shell/bar/autoHide").toInt(),2);
-        for(const auto& row:ShellPreferences::schema())QVERIFY2(dialog.findChild<QWidget*>(row.key),qPrintable(row.key));dialog.selectPage(SettingsDialog::Desktop);dialog.show();QVERIFY(QTest::qWaitForWindowExposed(&dialog));QTest::qWait(70);dialog.grab().save("artifacts/desktop-dock-settings.png");
-        dialog.selectPage(SettingsDialog::MenuBar);QTest::qWait(260);dialog.grab().save("artifacts/desktop-menubar-settings.png");
+        SettingsDialog dialog(true);
+        DesktopSettings::populate(dialog);
+        auto *prefs = ShellPreferences::instance();
+        auto *pages = dialog.findChild<QStackedWidget *>("settingsPages");
+        QVERIFY(pages);
+
+        auto *theme = dialog.findChild<QComboBox *>("shell/theme");
+        QVERIFY(theme);
+        QVERIFY(pages->widget(SettingsDialog::Appearance)->isAncestorOf(theme));
+        theme->setCurrentIndex(theme->findData(1));
+        QCOMPARE(prefs->value("shell/theme").toInt(), 1);
+        QVERIFY(prefs->setValue("shell/theme", 2));
+        QCOMPARE(theme->currentData().toInt(), 2);
+        QVERIFY(!dialog.findChild<QWidget *>("glassAppearancePreview"));
+
+        auto *magnification = dialog.findChild<QSlider *>("shell/dock/magnification");
+        auto *effect = dialog.findChild<QComboBox *>("shell/dock/minimizeAnimation");
+        QVERIFY(magnification && effect);
+        QVERIFY(pages->widget(SettingsDialog::Desktop)->isAncestorOf(magnification));
+        magnification->setValue(magnification->minimum());
+        DesktopSettings::flushPending(dialog);
+        QVERIFY(!prefs->value("shell/dock/magnificationEnabled").toBool());
+        magnification->setValue(200);
+        DesktopSettings::flushPending(dialog);
+        QVERIFY(prefs->value("shell/dock/magnificationEnabled").toBool());
+        QCOMPARE(prefs->value("shell/dock/magnification").toInt(), 200);
+        effect->setCurrentIndex(effect->findData(DesktopWindowMotion::Genie));
+        QCOMPARE(prefs->value("shell/dock/minimizeAnimation").toInt(), DesktopWindowMotion::Genie);
+
+        auto *bar = dialog.findChild<QComboBox *>("shell/bar/autoHide");
+        QVERIFY(bar);
+        QVERIFY(pages->widget(SettingsDialog::MenuBar)->isAncestorOf(bar));
+        bar->setCurrentIndex(bar->findData(2));
+        QCOMPARE(prefs->value("shell/bar/autoHide").toInt(), 2);
+        QVERIFY(!dialog.findChild<QWidget *>("editDesktopControls"));
+        QVERIFY(!dialog.findChild<QWidget *>("shell/bar/battery"));
+        QVERIFY(!dialog.findChild<QWidget *>("shell/clock/style"));
+        for (const auto &setting : ShellPreferences::schema()) {
+            if (setting.key.startsWith("shell/shortcuts/"))
+                QVERIFY(!dialog.findChild<QWidget *>(setting.key));
+        }
+        for (auto *label : pages->widget(SettingsDialog::Windows)->findChildren<QLabel *>())
+            QVERIFY(label->text() != QStringLiteral("系统能力"));
     }
 
-    void desktopSettingsTextControlsTrackPreferenceChanges_data() {
-        QTest::addColumn<QString>("key");
-        for (const QString &name : {"search", "control", "overview", "notifications"})
-            QTest::newRow(qPrintable(name)) << ("shell/shortcuts/" + name);
-        QTest::newRow("display") << QString("shell/display");
-        QTest::newRow("search-directories") << QString("shell/search/directories");
+    void desktopSettingsDisplayMenuUsesScreenNamesAndTracksPreferences() {
+        SettingsDialog dialog(true);
+        DesktopSettings::populate(dialog);
+        auto *prefs = ShellPreferences::instance();
+        auto *pages = dialog.findChild<QStackedWidget *>("settingsPages");
+        auto *display = dynamic_cast<MacComboBox *>(dialog.findChild<QComboBox *>("shell/display"));
+        QVERIFY(pages && display);
+        QVERIFY(pages->widget(SettingsDialog::Windows)->isAncestorOf(display));
+        QVERIFY(!display->isEditable());
+        QCOMPARE(display->currentData().toString(), QString{});
+        for (const auto *screen : QGuiApplication::screens()) {
+            if (!screen->name().isEmpty())
+                QVERIFY(display->findData(screen->name()) > 0);
+        }
+
+        const auto *screen = QGuiApplication::primaryScreen();
+        QVERIFY(screen && !screen->name().isEmpty());
+        dialog.selectPage(SettingsDialog::Windows);
+        dialog.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&dialog));
+        QTest::keyClick(display, Qt::Key_Space);
+        auto *menu = dynamic_cast<LiquidGlassMenu *>(QApplication::activePopupWidget());
+        QVERIFY(menu);
+        const int screenIndex = display->findData(screen->name());
+        QCOMPARE(menu->actions().size(), display->count());
+        menu->actions().at(screenIndex)->trigger();
+        menu->close();
+        QCOMPARE(prefs->value("shell/display").toString(), screen->name());
+        QCOMPARE(AppSettings().value("shell/display").toString(), screen->name());
+
+        const QString disconnected = QStringLiteral("offline-test-display");
+        QVERIFY(prefs->setValue("shell/display", disconnected));
+        QCOMPARE(display->currentData().toString(), disconnected);
+        const auto item = display->model()->index(display->currentIndex(), 0);
+        QVERIFY(!display->model()->flags(item).testFlag(Qt::ItemIsEnabled));
+
+        display->setCurrentIndex(display->findData(QString{}));
+        QCOMPARE(prefs->value("shell/display").toString(), QString{});
+        QCOMPARE(AppSettings().value("shell/display").toString(), QString{});
     }
 
     void desktopSettingsTextControlsTrackPreferenceChanges() {
-        QFETCH(QString, key);
+        const QString key = QStringLiteral("shell/search/directories");
         auto *prefs = ShellPreferences::instance();
-        const bool shortcut = key.startsWith("shell/shortcuts/");
-        const QString initial = shortcut ? QString("Ctrl+Alt+F18") : QString("first-display");
-        const QString replacement = shortcut ? QString("Ctrl+Alt+F19") : QString("second-display");
+        const QString initial = QStringLiteral("first-directory");
+        const QString replacement = QStringLiteral("second-directory");
         QVERIFY(prefs->setValue(key, initial));
         SettingsDialog dialog(true);
         DesktopSettings::populate(dialog);
-        auto *editor = dialog.findChild<QKeySequenceEdit *>(key);
         auto *text = dialog.findChild<QLineEdit *>(key);
-        QVERIFY(shortcut ? editor != nullptr : text != nullptr);
-        auto read = [&] {
-            return editor ? editor->keySequence().toString(QKeySequence::PortableText) : text->text();
-        };
-        QCOMPARE(read(), initial);
+        QVERIFY(text);
+        QCOMPARE(text->text(), initial);
         QVERIFY(prefs->setValue(key, replacement));
-        QCOMPARE(read(), replacement);
+        QCOMPARE(text->text(), replacement);
         QVERIFY(prefs->setValue(key, QString{}));
-        QCOMPARE(read(), QString{});
+        QCOMPARE(text->text(), QString{});
         // A late focus-loss notification must not re-save the obsolete field value.
-        QVERIFY(QMetaObject::invokeMethod(editor ? static_cast<QObject *>(editor) : text,
-                                          "editingFinished", Qt::DirectConnection));
+        QVERIFY(QMetaObject::invokeMethod(text, "editingFinished", Qt::DirectConnection));
         QCOMPARE(prefs->value(key).toString(), QString{});
         QCOMPARE(AppSettings().value(key).toString(), QString{});
     }
+
     void desktopSettingsPendingTextSavesOnClose_data() {
-        QTest::addColumn<QString>("key");
         QTest::addColumn<bool>("destroy");
-        for (const QString &name : {"shell/display", "shell/shortcuts/search", "shell/search/directories"}) {
-            QTest::newRow(qPrintable(name + "-hide")) << name << false;
-            QTest::newRow(qPrintable(name + "-destroy")) << name << true;
-        }
+        QTest::newRow("hide") << false;
+        QTest::newRow("destroy") << true;
     }
+
     void desktopSettingsPendingTextSavesOnClose() {
-        QFETCH(QString, key);
         QFETCH(bool, destroy);
+        const QString key = QStringLiteral("shell/search/directories");
+        const QString replacement = QStringLiteral("  latest-value  ");
         auto *prefs = ShellPreferences::instance();
-        const QString replacement = key.startsWith("shell/shortcuts/")
-            ? QString("Ctrl+Alt+F20") : QString("  latest-value  ");
         auto dialog = std::make_unique<SettingsDialog>(true);
         DesktopSettings::populate(*dialog);
         dialog->show();
         QVERIFY(QTest::qWaitForWindowExposed(dialog.get()));
-        if (auto *editor = dialog->findChild<QKeySequenceEdit *>(key))
-            editor->setKeySequence(QKeySequence(replacement));
-        else {
-            auto *text = dialog->findChild<QLineEdit *>(key);
-            QVERIFY2(text, qPrintable(key));
-            text->setText(replacement);
-        }
+        auto *text = dialog->findChild<QLineEdit *>(key);
+        QVERIFY(text);
+        text->setText(replacement);
         // No editingFinished is sent: close must preserve a just-entered choice.
         if (destroy) dialog.reset();
         else dialog->hide();
@@ -6109,7 +6817,7 @@ private slots:
         const QImage normal = widget.grabFramebuffer();
         QVERIFY(!normal.isNull());
         QVERIFY(!widget.m_shellDimmed);
-        QCOMPARE(widget.windowOpacity(), qreal(1));
+        QTRY_COMPARE(widget.windowOpacity(), qreal(1));
 
         DesktopWindow external;
         external.id = 0x1234;
@@ -6228,6 +6936,50 @@ private slots:
     }
 #endif
 
+    void shellAnimationComposesCompleteFramesBeforeShrinkingNativeMask() {
+        ShellSurface surface(QStringLiteral("frameCompositionRegression"));
+        surface.setDesktopCaptureEnabled(false);
+        surface.enableShapeInput();
+        const auto center = QGuiApplication::primaryScreen()->availableGeometry().center();
+        surface.resize(320, 240);
+        surface.move(center - surface.rect().center());
+        QImage backdrop(surface.size(), QImage::Format_RGB32);
+        backdrop.fill(QColor(45, 72, 110));
+        surface.setBackgroundImage(backdrop);
+        surface.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&surface));
+
+        const QRectF wide(26, 30, 240, 155);
+        const QRectF narrow(26, 30, 94, 155);
+        const QPoint removed(220, 100);
+        const QPoint retained(70, 100);
+        surface.setSurfaceRect(wide);
+        QTRY_VERIFY(surface.windowHandle()->mask().contains(removed));
+
+        quint64 lastRendered = 0, lastComposed = 0;
+        bool sawNarrowComposition = false;
+        bool coveredAtComposition = false;
+        connect(&surface, &QtGlassFlowScene::frameRendered, &surface, [&] {
+            lastRendered = surface.frameRevision();
+        });
+        connect(&surface, &QtGlassFlowScene::frameComposing, &surface, [&] {
+            QVERIFY(surface.hasCompleteFrame());
+            QCOMPARE(surface.frameRevision(), lastRendered);
+            QVERIFY(lastRendered > lastComposed);
+            lastComposed = lastRendered;
+            if (!surface.presentedFootprintContains(removed)) {
+                sawNarrowComposition = true;
+                coveredAtComposition = surface.windowHandle()->mask().contains(removed);
+            }
+        });
+
+        surface.setSurfaceRect(narrow);
+        QTRY_VERIFY(sawNarrowComposition);
+        QVERIFY(coveredAtComposition);
+        QTRY_VERIFY(!surface.windowHandle()->mask().contains(removed));
+        QVERIFY(surface.windowHandle()->mask().contains(retained));
+    }
+
     void dockHoverRendersCompleteFramesBeforeUpdatingInputRegion_data() {
         QTest::addColumn<int>("position");
         QTest::newRow("bottom") << 0;
@@ -6253,7 +7005,13 @@ private slots:
         dock.setDesktopCaptureEnabled(false);
         dock.setNoiseAmount(0);
         dock.m_edgePoll.stop();
+        dock.m_trashPoll.stop();
         QVERIFY(QTest::qWaitForWindowExposed(&dock));
+        QTRY_VERIFY(dock.m_trashQuery.isFinished());
+        // The finished signal can still be queued when the future is complete.
+        if (const auto count = dock.m_trashQuery.result())
+            dock.setTrashFull(*count > 0);
+        QTRY_VERIFY(!dock.m_itemTransition.isValid());
         dock.m_tick.stop();
         dock.setDesktopCaptureEnabled(false);
         QImage backdrop(256, 128, QImage::Format_RGB32);
@@ -6263,7 +7021,12 @@ private slots:
         const QRect geometry = dock.geometry();
         const qreal first = dock.m_items.first().restCenter;
         const qreal last = dock.m_items.last().restCenter;
+        // Compare the same stabilized zoom at the ends of the hover sweep.
+        // The time-based zoom entrance runs independently of the pointer sweep.
+        dock.m_zoomClock.invalidate();
+        dock.m_zoomLevel = dock.m_zoomTarget = 1.;
         QImage firstFrame;
+        QRectF firstShelf;
         QSignalSpy presented(&dock, &QOpenGLWidget::frameSwapped);
         for (int step = 0; step <= 24; ++step) {
             const qreal phase = step <= 12 ? step / 12. : (24 - step) / 12.;
@@ -6277,6 +7040,7 @@ private slots:
             dock.tick();
             dock.m_tick.stop();
             dock.setDesktopCaptureEnabled(false); // tick normally resumes live Dock capture.
+            dock.setBackgroundImage(backdrop);
 #ifdef Q_OS_WIN
             QCOMPARE(dock.m_nativeInputRegion, published); // Layout cannot reclip the old frame.
 #endif
@@ -6309,10 +7073,18 @@ private slots:
                 for (int x = 0; x < frame.width(); x += 3)
                     if (!coverage.contains(QPoint(x, y)))
                         QCOMPARE(frame.pixelColor(x, y).alpha(), 0); // No trails from the previous icons.
-            if (step == 0)
+            if (step == 0) {
                 firstFrame = frame;
-            if (step == 24)
+                firstShelf = dock.m_shelf;
+            }
+            if (step == 24) {
+                QCOMPARE(dock.m_shelf, firstShelf);
+                if (frame != firstFrame) {
+                    firstFrame.save(QStringLiteral("artifacts/dock-hover-before-%1.png").arg(position));
+                    frame.save(QStringLiteral("artifacts/dock-hover-after-%1.png").arg(position));
+                }
                 QCOMPARE(frame, firstFrame);
+            }
         }
 #ifdef Q_OS_WIN
         QTRY_COMPARE(dock.m_nativeInputRegion, dock.m_composedInputRegion);
@@ -6578,11 +7350,13 @@ private slots:
         QCOMPARE(tip->accessibleName(), longTitle);
         QVERIFY(tip->m_surfaceRect.width() > 240);
         const auto singleLineHeight = tip->m_surfaceRect.height();
-        const auto wrappedTitle = QString(512, QLatin1Char('W'));
-        dock.m_items.first().app.name = wrappedTitle;
+        const auto oversizedTitle = QString(512, QLatin1Char('W')) + QStringLiteral("\n第二行");
+        dock.m_items.first().app.name = oversizedTitle;
         dock.updateTooltip();
-        QCOMPARE(tip->accessibleName(), wrappedTitle);
-        QVERIFY(tip->m_surfaceRect.height() > singleLineHeight);
+        QCOMPARE(tip->accessibleName(), oversizedTitle);
+        QCOMPARE(tip->m_surfaceRect.height(), singleLineHeight);
+        QVERIFY(dock.screen()->availableGeometry().contains(
+            tip->m_surfaceRect.translated(tip->pos()).toAlignedRect()));
         dock.m_items.first().app.name = shortTitle;
         dock.updateTooltip();
         if (tip->materialStyle() == LiquidGlassStyle::Style::LiquidGlass) {
@@ -6695,12 +7469,136 @@ private slots:
             QCOMPARE(stack.geometry(), geometry);
             const auto collapsing = view == DockFolderStack::View::Grid
                 ? stack.m_surfaceRect : stack.fanPresentation(stack.m_rows).mapRect(stack.imageRect(stack.m_rows));
-            if (!recording)
+            if (!recording) {
                 QVERIFY(collapsing.width() < expanded.width());
+                const qreal interruptedExpansion = stack.m_expansion;
+                const qreal interruptedOpacity = stack.fanIconOpacity();
+                stack.openFolder(directory.path(), anchor, 0);
+                QVERIFY(stack.isOpen());
+                QCOMPARE(stack.geometry(), geometry);
+                QCOMPARE(stack.m_expansion, interruptedExpansion);
+                if (view == DockFolderStack::View::Fan)
+                    QCOMPARE(stack.fanIconOpacity(), interruptedOpacity);
+                stack.m_presentation.setCurrentTime(stack.m_presentation.duration() / 3);
+                QVERIFY(stack.m_expansion > interruptedExpansion);
+                const qreal reopeningExpansion = stack.m_expansion;
+                QTest::keyClick(&stack, Qt::Key_Escape);
+                QVERIFY(!stack.isOpen());
+                QCOMPARE(stack.m_expansion, reopeningExpansion);
+            }
             QTRY_VERIFY(!stack.isVisible());
             if (recording)
                 QTest::qWait(400);
         }
+    }
+
+    void dockFolderStackCachesIconsAtTheStartAndReopensWithoutScanning() {
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        QDir root(directory.path());
+        QVERIFY(root.mkdir(QStringLiteral("Folder")));
+        QFile note(root.filePath(QStringLiteral("Note.txt")));
+        QVERIFY(note.open(QIODevice::WriteOnly));
+        note.write("test");
+        note.close();
+        const QRect area = QGuiApplication::primaryScreen()->availableGeometry();
+        const QRect anchor(QPoint(area.center().x() - 24, area.bottom() - 48), QSize(48, 48));
+        QWidget owner;
+        ApplicationCatalog applications(nullptr, false);
+        DockFolderStack stack(&applications, &owner);
+        stack.setDismissOnOutside(false);
+        QVERIFY(DockFolderStack::savePreferences(root.path(), {DockFolderStack::View::Grid}));
+        stack.openFolder(root.path(), anchor, 0);
+        QTRY_VERIFY(!stack.m_loading && !stack.m_scanBusy);
+        QCOMPARE(stack.m_entries.size(), 2);
+        stack.closeStack(false);
+        stack.openFolder(root.path(), anchor, 0);
+        QVERIFY(!stack.m_loading && !stack.m_scanBusy);
+        QCOMPARE(stack.m_entries.size(), 2);
+
+        stack.m_expansion = 0;
+        stack.m_gridAnimationInk = {};
+        QImage frame(stack.size(), QImage::Format_ARGB32_Premultiplied);
+        frame.fill(Qt::transparent);
+        QPainter paint(&frame);
+        stack.paintGridInk(paint);
+        paint.end();
+        QVERIFY(!stack.m_gridAnimationInk.isNull());
+        for (int i = 0; i < stack.m_entries.size(); ++i) {
+            const auto imageRect = stack.imageRect(i).translated(-stack.m_gridAnimationBounds.topLeft());
+            const qreal dpr = stack.m_gridAnimationInk.devicePixelRatio();
+            const QRect imagePixels(imageRect.topLeft().toPoint() * dpr, (imageRect.size() * dpr).toSize());
+            bool hasInk = false;
+            for (int y = imagePixels.top(); y <= imagePixels.bottom() && !hasInk; ++y)
+                for (int x = imagePixels.left(); x <= imagePixels.right() && !hasInk; ++x)
+                    hasInk = qAlpha(stack.m_gridAnimationInk.pixel(x, y)) != 0;
+            QVERIFY(hasInk);
+        }
+        QVERIFY(root.mkdir(QStringLiteral("New Folder")));
+        QTRY_COMPARE(stack.m_entries.size(), 3);
+        stack.closeStack(false);
+    }
+
+    void dockFolderStackConnectsChildAndParentPresentations() {
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        QDir root(directory.path());
+        QVERIFY(root.mkpath(QStringLiteral("Child/Grandchild")));
+        for (int index = 0; index < 8; ++index)
+            QVERIFY(root.mkdir(QStringLiteral("Folder %1").arg(index)));
+
+        const QRect area = QGuiApplication::primaryScreen()->availableGeometry();
+        const QRect anchor(QPoint(area.center().x() - 24, area.bottom() - 48), QSize(48, 48));
+        QWidget owner;
+        ApplicationCatalog applications(nullptr, false);
+        DockFolderStack stack(&applications, &owner);
+        stack.setDismissOnOutside(false);
+        QVERIFY(DockFolderStack::savePreferences(root.path(), {DockFolderStack::View::Grid}));
+        stack.openFolder(root.path(), anchor, 0);
+        QTRY_VERIFY(!stack.m_loading && stack.m_expansion == 1.
+                    && stack.m_presentation.state() == QAbstractAnimation::Stopped);
+        const QRectF parentFrame = stack.m_panel.translated(stack.pos());
+        stack.navigate(root.filePath(QStringLiteral("Child")));
+        QVERIFY(stack.m_waitingForNavigation && stack.m_loading);
+        QVERIFY(!stack.m_outgoingPage.isNull());
+        QCOMPARE(stack.m_panel.translated(stack.pos()), parentFrame);
+        QTRY_COMPARE(stack.m_navigation.state(), QAbstractAnimation::Running);
+        QVERIFY(!stack.m_loading);
+        stack.m_navigation.setCurrentTime(0);
+        QCOMPARE(stack.m_surfaceRect.translated(stack.pos()).toAlignedRect(), parentFrame.toAlignedRect());
+        stack.m_navigation.setCurrentTime(stack.m_navigation.duration() / 2);
+        const QRectF blended = stack.m_surfaceRect.translated(stack.pos());
+        QVERIFY(blended.width() < parentFrame.width() && blended.width() > stack.m_panel.width());
+        QImage frame(stack.size(), QImage::Format_ARGB32_Premultiplied);
+        QPainter painter(&frame);
+        stack.paintOverlay(painter);
+        QVERIFY(!stack.m_gridAnimationInk.isNull());
+        const auto inkRevision = stack.m_gridAnimationInk.cacheKey();
+        stack.m_navigation.setCurrentTime(stack.m_navigation.duration() * 2 / 3);
+        stack.paintOverlay(painter);
+        QCOMPARE(stack.m_gridAnimationInk.cacheKey(), inkRevision);
+        painter.end();
+        stack.m_navigation.setCurrentTime(stack.m_navigation.duration() / 2);
+
+        QTest::keyClick(&stack, Qt::Key_Backspace);
+        QVERIFY(stack.m_waitingForNavigation);
+        QTRY_COMPARE(stack.m_navigation.state(), QAbstractAnimation::Running);
+        QVERIFY(!stack.m_loading);
+        QCOMPARE(stack.m_navigationDirection, -1);
+        stack.m_navigation.setCurrentTime(0);
+        QCOMPARE(stack.m_surfaceRect.translated(stack.pos()).toAlignedRect(), blended.toAlignedRect());
+        QTRY_VERIFY(stack.m_outgoingPage.isNull());
+        QCOMPARE(stack.m_path, root.path());
+        QCOMPARE(stack.m_panel.translated(stack.pos()), parentFrame);
+
+        stack.dismiss();
+        stack.m_presentation.setCurrentTime(stack.m_presentation.duration() / 2);
+        const qreal closingProgress = stack.m_expansion;
+        QVERIFY(closingProgress > 0 && closingProgress < 1);
+        stack.openFolder(root.path(), anchor, 0);
+        QCOMPARE(stack.m_expansion, closingProgress);
+        QVERIFY(stack.isOpen() && !stack.m_loading);
+        QTRY_COMPARE(stack.m_expansion, qreal(1));
     }
 
     void dockFolderStackKeepsTileMagnifiedUntilDismissed() {
@@ -7117,6 +8015,110 @@ private slots:
         }
     }
 
+    void dockRepeatedNativeRightClickKeepsOneMenu_data() {
+        QTest::addColumn<QString>("opener");
+        QTest::newRow("folder") << QStringLiteral("下载");
+        QTest::newRow("app") << QStringLiteral("builtin:finder");
+        QTest::newRow("divider") << QString();
+    }
+
+    void dockRepeatedNativeRightClickKeepsOneMenu() {
+#ifdef Q_OS_WIN
+        QFETCH(QString, opener);
+        auto* preferences = ShellPreferences::instance();
+        preferences->restoreGroup("shell/dock/");
+        QVERIFY(preferences->setValue("shell/dock/magnificationEnabled", false));
+        QVERIFY(preferences->setValue("shell/dock/autoHide", false));
+
+        ApplicationCatalog applications(nullptr, false);
+        WindowModel windows(nullptr, false);
+        DockWindow dock(&applications, &windows, [](const QString&) {});
+        QVERIFY(QTest::qWaitForWindowExposed(&dock));
+        QPoint local;
+        if (opener.isEmpty()) {
+            QVERIFY(!dock.m_separators.isEmpty());
+            local = dock.m_separators.first().center().toPoint();
+            QCOMPARE(dock.indexAt(local), -1);
+        } else {
+            const auto tile = std::find_if(dock.m_items.cbegin(), dock.m_items.cend(), [&](const auto &item) {
+                return item.app.id == opener || (item.app.folder && item.app.name == opener);
+            });
+            QVERIFY(tile != dock.m_items.cend());
+            local = tile->rect.center().toPoint();
+        }
+        const QPoint point = dock.mapToGlobal(local);
+        struct CursorRestore {
+            QPoint position = QCursor::pos();
+            ~CursorRestore() { QCursor::setPos(position); }
+        } restore;
+        // Exposure can precede the first composed HWND input region.
+        const HWND hwnd = reinterpret_cast<HWND>(dock.winId());
+        POINT native{qRound(local.x() * dock.devicePixelRatioF()), qRound(local.y() * dock.devicePixelRatioF())};
+        QVERIFY(ClientToScreen(hwnd, &native));
+        QTRY_COMPARE(GetAncestor(WindowFromPoint(native), GA_ROOT), hwnd);
+        QCursor::setPos(point);
+        QTRY_COMPARE(QCursor::pos(), point);
+
+        INPUT clicks[2]{};
+        clicks[0].type = clicks[1].type = INPUT_MOUSE;
+        clicks[0].mi.dwFlags = MOUSEEVENTF_RIGHTDOWN;
+        clicks[1].mi.dwFlags = MOUSEEVENTF_RIGHTUP;
+        QCOMPARE(SendInput(2, clicks, sizeof(INPUT)), UINT(2));
+        QTRY_VERIFY_WITH_TIMEOUT(dock.m_menu && dock.m_menu->isVisible(), 15000);
+
+        auto* menu = dock.m_menu;
+        QVERIFY(QTest::qWaitForWindowExposed(menu));
+        QCOMPARE(QApplication::activePopupWidget(), static_cast<QWidget*>(menu));
+        QSignalSpy shown(menu, &QMenu::aboutToShow);
+        QSignalSpy hidden(menu, &QMenu::aboutToHide);
+        const auto firstAction = QPointer<QAction>(menu->actions().first());
+        const QRect frame = menu->geometry();
+        QCursor::setPos(point);
+        QTRY_COMPARE(QCursor::pos(), point);
+        QCOMPARE(SendInput(2, clicks, sizeof(INPUT)), UINT(2));
+        QTest::qWait(220);
+        QVERIFY(menu->isVisible());
+        QCOMPARE(shown.count(), 0);
+        QCOMPARE(hidden.count(), 0);
+        QCOMPARE(menu->geometry(), frame);
+        QVERIFY(firstAction && menu->actions().first() == firstAction.data());
+
+        QTest::keyClick(menu, Qt::Key_Escape);
+        QTRY_COMPARE(hidden.count(), 1);
+        QCursor::setPos(point);
+        QTRY_COMPARE(QCursor::pos(), point);
+        INPUT rapidClicks[] = {clicks[0], clicks[1], clicks[0], clicks[1]};
+        QCOMPARE(SendInput(4, rapidClicks, sizeof(INPUT)), UINT(4));
+        QTRY_COMPARE(shown.count(), 1);
+        QTest::qWait(220);
+        QCOMPARE(shown.count(), 1);
+        QCOMPARE(hidden.count(), 1);
+        QVERIFY(menu->isVisible());
+#endif
+    }
+
+    void dockLeftPressDismissesContextWithoutAnAfterimage() {
+        ApplicationCatalog apps(nullptr, false);
+        WindowModel windows(nullptr, false);
+        DockWindow dock(&apps, &windows, [](const QString&) {});
+        QVERIFY(QTest::qWaitForWindowExposed(&dock));
+        QVERIFY(!dock.m_items.isEmpty());
+        const QPoint point = dock.mapToGlobal(dock.m_items.first().rect.center().toPoint());
+        dock.menu(0, point);
+        auto* menu = dock.m_menu;
+        QVERIFY(menu && menu->isVisible());
+        auto* glass = menu->findChild<QtGlassFlowScene*>();
+        QVERIFY(glass);
+        QTRY_VERIFY(glass->glassPresentationOpacity() > .99);
+        QVERIFY(!menu->geometry().contains(point));
+        QMouseEvent outside(QEvent::MouseButtonPress, menu->mapFromGlobal(point), point,
+                            Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+        QCoreApplication::sendEvent(menu, &outside);
+        QVERIFY(!menu->isVisible());
+        for (auto* window : QApplication::topLevelWidgets())
+            QVERIFY(window->objectName() != QStringLiteral("glassMenuClosingFrame"));
+    }
+
     void dockDividerMenuPreservesConfiguredMagnification() {
         auto* preferences = ShellPreferences::instance();
         preferences->restoreGroup("shell/dock/");
@@ -7400,6 +8402,83 @@ private slots:
         qInfo() << "native_launch_reports" << 4 << "original_documents_intact" << true;
     }
 
+    void dockFolderAcceptsDockShortcutsButRejectsSystemIcons() {
+#ifdef Q_OS_WIN
+        QTemporaryDir files;
+        QVERIFY(files.isValid());
+        const auto destination = files.filePath("destination");
+        QVERIFY(QDir().mkpath(destination));
+        const auto source = files.filePath("document.txt");
+        QFile original(source);
+        QVERIFY(original.open(QIODevice::WriteOnly));
+        QCOMPARE(original.write("original"), qint64(8));
+        original.close();
+
+        ApplicationCatalog apps(nullptr, false);
+        QWidget owner;
+        DockFolderStack stack(&apps, &owner);
+        const auto screen = QGuiApplication::primaryScreen()->availableGeometry();
+        stack.openFolder(destination, QRect(QPoint(screen.center().x(), screen.bottom() - 50), QSize(48, 48)), 0, true);
+        QTRY_VERIFY(!stack.m_loading);
+        QMimeData mime;
+        const auto point = stack.m_panel.center();
+        mime.setData(DockFolderStack::dockIconMimeType, QByteArray("builtin:finder"));
+        QDropEvent systemIcon(point, Qt::MoveAction | Qt::LinkAction, &mime, Qt::LeftButton, Qt::NoModifier);
+        stack.dropEvent(&systemIcon);
+        QVERIFY(!systemIcon.isAccepted());
+        QCOMPARE(QDir(destination).entryList(QDir::Files).size(), 0);
+
+        mime.setData(DockFolderStack::dockIconMimeType, source.toUtf8());
+        for (int i = 0; i < 2; ++i) {
+            QDropEvent drop(point, Qt::MoveAction | Qt::LinkAction, &mime, Qt::LeftButton, Qt::NoModifier);
+            stack.dropEvent(&drop);
+            QVERIFY(drop.isAccepted());
+            QCOMPARE(drop.dropAction(), Qt::LinkAction);
+        }
+        QCOMPARE(QDir(destination).entryList({"*.lnk"}, QDir::Files).size(), 2);
+        QVERIFY(original.open(QIODevice::ReadOnly));
+        QCOMPARE(original.readAll(), QByteArray("original"));
+
+        auto *prefs = ShellPreferences::instance();
+        QVERIFY(prefs->setValue("shell/dock/enabled", false));
+        QVERIFY(prefs->setValue("shell/dock/pins", QStringList{"builtin:finder"}));
+        WindowModel windows(nullptr, false);
+        DockWindow dock(&apps, &windows, [](const QString &) {});
+        QMimeData entry;
+        entry.setUrls({QUrl::fromLocalFile(source)});
+        entry.setData(DockFolderStack::entryMimeType, source.toUtf8());
+        QDropEvent pin(dock.itemRect(0).center(), Qt::MoveAction | Qt::CopyAction,
+                       &entry, Qt::LeftButton, Qt::NoModifier);
+        dock.dropEvent(&pin);
+        QVERIFY(pin.isAccepted());
+        QCOMPARE(pin.dropAction(), Qt::CopyAction);
+        QVERIFY(dock.pinned().contains(source));
+#endif
+    }
+
+    void desktopDockTransferUsesExternalFiles() {
+        if (ApplicationCatalog::filesExecutable().isEmpty())
+            QSKIP("External macdowsOS Files build is not installed");
+        QTemporaryDir files;
+        QVERIFY(files.isValid());
+        const QString source = files.filePath(QStringLiteral("file.txt"));
+        QFile original(source);
+        QVERIFY(original.open(QIODevice::WriteOnly));
+        QCOMPARE(original.write("source"), qint64(6));
+        original.close();
+        const QString destination = files.filePath(QStringLiteral("destination"));
+        QVERIFY(QDir().mkpath(destination));
+        QWidget owner;
+        owner.show();
+        const auto result = ShellFileOperations::transfer({source}, destination, Qt::CopyAction, owner.winId());
+        QVERIFY2(result.completed, qPrintable(result.error));
+        QVERIFY(!result.skipped);
+        QVERIFY(QFileInfo::exists(source));
+        QFile copy(QDir(destination).filePath(QStringLiteral("file.txt")));
+        QVERIFY(copy.open(QIODevice::ReadOnly));
+        QCOMPARE(copy.readAll(), QByteArray("source"));
+    }
+
     void desktopDockDocumentDropUsesCurrentPositionAndRejectsUnsupportedTargets() {
         auto *prefs = ShellPreferences::instance();
         prefs->setValue("shell/dock/enabled", false);
@@ -7580,6 +8659,9 @@ private slots:
         QCOMPARE(DockWindow::launchBounceFraction(700), 0.);
         QCOMPARE(DockWindow::launchBounceFraction(1050), 1.);
         QCOMPARE(DockWindow::launchBounceFraction(1400), 0.);
+        QVERIFY(DockWindow::launchBounceFraction(0.5) > 0.);
+        QVERIFY(DockWindow::launchBounceFraction(699.5) > 0.);
+        QVERIFY(DockWindow::launchBounceFraction(700.5) > 0.);
         QCOMPARE(DockWindow::launchBounceHeight(43), 13.);
         QCOMPARE(DockWindow::attentionBounceFraction(0), 0.);
         QCOMPARE(DockWindow::attentionBounceFraction(1000), .75);
@@ -8110,6 +9192,43 @@ private slots:
         QVERIFY(panel.quickButtonRect(0).isEmpty());
     }
 
+    void spotlightDismissesItsMenuBeforeHandingOffAndCanReopen() {
+        ApplicationCatalog apps(nullptr, false);
+        SearchPanel panel(&apps, [](const QString &) {});
+        panel.setDesktopCaptureEnabled(false);
+        auto *screen = QGuiApplication::primaryScreen();
+        panel.open(false, screen);
+        QImage input(panel.size(), QImage::Format_RGB32);
+        input.fill(QColor(52, 89, 155));
+        panel.setBackgroundImage(input);
+        QTRY_VERIFY(!panel.m_invoking);
+        auto *menu = LiquidGlassMenu::reusable(&panel, QStringLiteral("context"));
+        QVERIFY(menu);
+        menu->addAction(QStringLiteral("打开"));
+        menu->popup(panel.mapToGlobal(panel.rect().center()));
+        QVERIFY(menu->isVisible());
+
+        bool hiddenAfterComposition = false;
+        panel.dismiss();
+        QVERIFY(!menu->isVisible());
+        auto *exit = qobject_cast<QtGlassFlowScene*>(panel.m_transition.data());
+        QVERIFY(exit);
+        connect(exit, &QOpenGLWidget::frameSwapped, &panel, [&] {
+            if (exit->hasCompleteFrame() && !panel.isVisible())
+                hiddenAfterComposition = true;
+        });
+        QTRY_VERIFY(!panel.isVisible());
+        QVERIFY(hiddenAfterComposition);
+
+        QPointer<QtGlassFlowScene> cover(exit);
+        panel.open(false, screen);
+        QVERIFY(panel.m_invoking);
+        QCOMPARE(panel.m_transitionCover.data(), cover.data());
+        QTRY_VERIFY(!panel.m_invoking);
+        QVERIFY(!cover && !panel.m_transitionCover);
+        QVERIFY(panel.isVisible());
+    }
+
     void spotlightExitKeepsSamplingWhileItsPanelIsHidden() {
         ApplicationCatalog apps(nullptr, false);
         SearchPanel panel(&apps, [](const QString &) {});
@@ -8129,9 +9248,9 @@ private slots:
                 ++samples;
         });
         panel.dismiss();
-        QVERIFY(!panel.isVisible());
         exit = qobject_cast<QtGlassFlowScene*>(panel.m_transition.data());
         QVERIFY(exit);
+        QTRY_VERIFY(!panel.isVisible());
         QCOMPARE(panel.snapshotReadbacks(), readbacks);
         QTRY_VERIFY(samples >= 2);
         QTRY_VERIFY(!exit);
@@ -8718,7 +9837,7 @@ private slots:
         overview.updateStageVisibilityAt(center);
         QVERIFY(!overview.isVisible());
         model.m_windows[0].fullscreen = false;
-        model.stageWorkspace().desktopDisplays.insert(display);
+        model.stageWorkspace().desktopDisplays.insert(display, WindowModel::StageDesktop::Wallpaper);
         overview.updateStageVisibilityAt(center);
         QVERIFY(!overview.m_stageRequested);
         model.stageWorkspace().desktopDisplays.clear();
@@ -8757,7 +9876,7 @@ private slots:
 
         model.acceptSnapshot({first, shared}, false, firstSpace, workspaces);
         model.stageWorkspace().groups = {QSet<quintptr>{first.id, shared.id}};
-        model.stageWorkspace().desktopDisplays.insert(display);
+        model.stageWorkspace().desktopDisplays.insert(display, WindowModel::StageDesktop::Wallpaper);
         model.stageWorkspace().recency.insert(shared.id, 10);
         QCOMPARE(model.stageSelection(display), first.id);
 
@@ -9084,6 +10203,17 @@ private slots:
         QCOMPARE(overview.stageTileTransform(overview.m_entries[0]).mapRect(first).width(),
                  first.width() + 16.);
         QVERIFY(overview.m_hits[0].rect.right() > first.right());
+
+        overview.setStageScreen(nullptr);
+        QVERIFY(overview.isVisible());
+        QVERIFY(!overview.m_stageRequested);
+        overview.m_stageVisibility.setCurrentTime(120);
+        const auto closingPosition = overview.stageOffset();
+        overview.setStageScreen(screen);
+        QVERIFY(overview.m_stageRequested);
+        QCOMPARE(overview.stageOffset(), closingPosition);
+        overview.m_stageVisibility.setCurrentTime(overview.m_stageVisibility.duration());
+        QCOMPARE(overview.stageOffset(), 0.);
     }
 
     void desktopStageRestoreStartsWithTheVisiblePerspectiveSlices() {
@@ -9151,7 +10281,7 @@ private slots:
         QCOMPARE(overview.m_entries.first().window.id, incoming);
         QCOMPARE(overview.m_entries.last().window.id, fixture.windows[2]);
         QVERIFY(model.stageWindowMinimized(overview.m_entries.last().window));
-        QVERIFY(!overview.m_entries.first().front.slices.front().destination.isEmpty());
+        QTRY_VERIFY(!overview.m_entries.first().front.slices.front().destination.isEmpty());
         overview.activateEntry(incoming);
         QCOMPARE(overview.m_stageRestoreSource, incoming);
         QVERIFY(DesktopWindowMotion::stageRestorePreviewVisible(incoming));
@@ -9162,7 +10292,7 @@ private slots:
         overview.updateStageVisibility();
         QCOMPARE(overview.m_stageRestoreSource, quintptr(0));
         QVERIFY(!DesktopWindowMotion::stageRestorePreviewVisible(incoming));
-        QVERIFY(!overview.m_entries.first().front.slices.front().destination.isEmpty());
+        QTRY_VERIFY(!overview.m_entries.first().front.slices.front().destination.isEmpty());
         QTest::qWait(650);
         QVERIFY(IsIconic(handle));
 
@@ -9241,7 +10371,7 @@ private slots:
         const auto preview = overview.stagePreviewLayout(entry, entry.front, 0);
         const QPointF left(preview.frame.left(), preview.frame.top());
         const QPointF right(preview.frame.right(), preview.frame.top());
-        QVERIFY(preview.projection.map(left).y() < preview.projection.map(right).y());
+        QVERIFY(preview.projection.map(left).y() > preview.projection.map(right).y());
     }
 
     void desktopStageLayoutMatchesNativeRowAndPreviewLimits() {
@@ -9271,6 +10401,85 @@ private slots:
         QCOMPARE(wide.frame.height(), 55.);
         const auto behind = WindowOverview::stagePreviewLayout(frame, QSize(180, 480), 150, 1000, 1, -1750.);
         QVERIFY(qFuzzyCompare(behind.frame.height(), 96. * .9));
+    }
+
+    void desktopStageFillsRowsWithMinimizedWindows() {
+        auto *screen = QGuiApplication::primaryScreen();
+        QVERIFY(screen);
+        WindowModel model(nullptr, false);
+        WindowOverview overview(&model, true, [](const QString &) {});
+        overview.m_stageScreen = screen;
+        overview.resize(150, 1300);
+        for (int i = 0; i < 7; ++i) {
+            DesktopWindow window;
+            window.id = 1000 + i;
+            window.display = WindowModel::stageDisplay(screen);
+            window.executable = QStringLiteral("fixture%1.exe").arg(i);
+            window.minimized = i > 0;
+            window.bounds = QRect(50, 50, 450, 320);
+            model.m_windows.append(window);
+        }
+        const auto groups = overview.stageVisibleGroups(0);
+        const auto rows = WindowOverview::stageRowLayout(overview.height());
+        QCOMPARE(groups.size(), rows.capacity);
+        QCOMPARE(groups.first().first().id, quintptr(1000));
+        QRectF previous;
+        for (int i = 0; i < groups.size(); ++i) {
+            WindowOverview::Entry entry{groups[i].first()};
+            overview.setStageEntryGeometry(entry, rows, i, groups.size(), groups.size() - 1);
+            QVERIFY(overview.rect().contains(entry.tile.toAlignedRect()));
+            if (i > 0)
+                QCOMPARE(entry.tile.top() - previous.bottom(), rows.gap);
+            previous = entry.tile;
+        }
+    }
+
+    void desktopStageDragReordersRowsAndMergesOnTheirCenters() {
+        auto *screen = QGuiApplication::primaryScreen();
+        QVERIFY(screen);
+        QVERIFY(ShellPreferences::instance()->setValue("shell/stage/allWindows", 1));
+        WindowModel model(nullptr, false);
+        model.m_stage = true;
+        const auto display = WindowModel::stageDisplay(screen);
+        for (quintptr id = 1; id <= 4; ++id) {
+            DesktopWindow window;
+            window.id = id;
+            window.display = display;
+            window.executable = QStringLiteral("%1.exe").arg(id);
+            window.bounds = QRect(0, 0, 450, 320);
+            window.activated = 10 - id;
+            model.m_windows.append(window);
+        }
+        model.m_active = 1;
+        WindowOverview overview(&model, true, [](const QString &) {});
+        overview.open(screen);
+        overview.m_stageVisibility.setCurrentTime(overview.m_stageVisibility.duration());
+        QCOMPARE(overview.m_entries.size(), 3);
+        const auto drag = [&](const QPointF &from, const QPointF &to) {
+            const auto send = [&](QEvent::Type type, const QPointF &point, Qt::MouseButton button, Qt::MouseButtons down) {
+                QMouseEvent event(type, point, overview.mapToGlobal(point), button, down, Qt::NoModifier);
+                QCoreApplication::sendEvent(&overview, &event);
+            };
+            send(QEvent::MouseButtonPress, from, Qt::LeftButton, Qt::LeftButton);
+            send(QEvent::MouseMove, to, Qt::NoButton, Qt::LeftButton);
+            QVERIFY(overview.m_stageDrag);
+            QVERIFY(overview.stagePreviewInMotion(overview.m_draggedStageWindow));
+            send(QEvent::MouseButtonRelease, to, Qt::LeftButton, Qt::NoButton);
+        };
+        const QRectF first = overview.m_entries.first().tile;
+        const QRectF last = overview.m_entries.last().tile;
+        drag(last.center(), QPointF(first.center().x(), first.top() + 3));
+        QCOMPARE(overview.m_entries.first().window.id, quintptr(4));
+        QVERIFY(overview.m_stageRows.state() == QAbstractAnimation::Running);
+        QVERIFY(overview.m_entries.first().rowOffset > 0);
+        const QRect initialLanding = overview.stageDragLandingBounds();
+        QVERIFY(!initialLanding.isEmpty());
+        overview.m_stageRows.setCurrentTime(overview.m_stageRows.duration());
+        QVERIFY(overview.stageDragLandingBounds() != initialLanding);
+        overview.m_stageDragReturn.setCurrentTime(overview.m_stageDragReturn.duration());
+        drag(overview.m_entries.first().tile.center(), overview.m_entries[1].tile.center());
+        QCOMPARE(model.stageGroup(4), (QSet<quintptr>{2, 4}));
+        QCOMPARE(overview.m_entries.size(), 2);
     }
 
     void desktopStagePerspectiveUsesNativeDisplayAreaInterpolation() {
@@ -9327,7 +10536,7 @@ private slots:
                 QCOMPARE(slices[i - 1].source.right() + 1, slices[i].source.left());
             }
         }
-        QVERIFY(slices[2].destination.height() < slices[9].destination.height());
+        QVERIFY(slices[2].destination.height() > slices[9].destination.height());
         QVERIFY(slices[0].destination.top() > slices[1].destination.top());
         QVERIFY(slices.back().destination.top() > slices[slices.size() - 2].destination.top());
         auto *badge = overview.findChild<QWidget *>(QStringLiteral("desktopStageBadges"));
@@ -9347,8 +10556,14 @@ private slots:
         };
         QVERIFY(above());
         const quintptr handle = slices.front().thumbnail;
+        const QRect badgeBounds = badge->geometry();
         overview.synchronize();
         QCOMPARE(overview.m_entries.first().front.slices.front().thumbnail, handle);
+        model.m_windows.removeLast();
+        overview.synchronize();
+        QCOMPARE(overview.m_entries.first().front.slices.front().thumbnail, handle);
+        QCOMPARE(badge->geometry(), badgeBounds);
+        QVERIFY(badge->isVisible());
         overview.hide();
         QVERIFY(!badge->isVisible());
         for (const auto &slice : overview.m_entries.first().front.slices)
@@ -9363,8 +10578,8 @@ private slots:
         QVERIFY(bundled.open(QIODevice::ReadOnly));
         const auto defaults = QJsonDocument::fromJson(bundled.readAll()).object();
         const QJsonObject overrides{{"schemaVersion", 999},
-            {"metricBounds", QJsonObject{{"finder.rowHeight", QJsonArray{-100, 1000}}}},
-            {"metricRelations", QJsonArray{}}, {"finder.rowHeight", -1},
+            {"metricBounds", QJsonObject{{"about.width", QJsonArray{-100, 1000}}}},
+            {"metricRelations", QJsonArray{}}, {"about.width", 100},
             {"widget.dictionary.definitionTop", .55}, {"widget.dictionary.footerTop", .65},
             {"widget.dictionary.footerHeight", .32}, {"motion.windowOpenMs", 217},
             {"widget.dictionary.titleInk", "#ff34aabb"}};
@@ -9385,12 +10600,32 @@ private slots:
         const auto effective = QJsonDocument::fromJson(output.readAll()).object();
         // A late body-height rejection restores footerTop; this must cause the
         // earlier footer-sum rule to be re-evaluated and restore footerHeight.
-        for (const auto& key : {"schemaVersion", "metricBounds", "metricRelations", "finder.rowHeight",
+        for (const auto& key : {"schemaVersion", "metricBounds", "metricRelations", "about.width",
                                "widget.dictionary.definitionTop", "widget.dictionary.footerTop",
                                "widget.dictionary.footerHeight"})
             QCOMPARE(effective.value(key), defaults.value(key));
         QCOMPARE(effective.value("motion.windowOpenMs").toInt(), 217);
         QCOMPARE(effective.value("widget.dictionary.titleInk").toString(), QString("#ff34aabb"));
+    }
+
+    void desktopMaximizeAnimatesThenCommitsAndCanBeCanceled() {
+#ifdef Q_OS_WIN
+        QWidget window;
+        window.setWindowFlags(Qt::Window | Qt::WindowSystemMenuHint | Qt::WindowMinMaxButtonsHint);
+        window.setProperty("windowTransitionsExcluded", true);
+        window.setGeometry(120, 120, 360, 240);
+        window.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&window));
+        const auto handle = reinterpret_cast<HWND>(window.winId());
+        auto cleanup = qScopeGuard([] { DesktopWindowMotion::cancelAll(); });
+        QVERIFY(DesktopWindowMotion::maximize(window.winId()));
+        QVERIFY(!IsZoomed(handle));
+        DesktopWindowMotion::cancelMaximize(window.winId());
+        QVERIFY(!IsZoomed(handle));
+        QVERIFY(DesktopWindowMotion::maximize(window.winId()));
+        QVERIFY(!DesktopWindowMotion::dockTransitionVisible(window.winId()));
+        QTRY_VERIFY_WITH_TIMEOUT(IsZoomed(handle), 1500);
+#endif
     }
 
     void desktopGenieRasterHasSubpixelCoverageWithoutStripSeams() {
@@ -9747,6 +10982,43 @@ private slots:
         prefs->setValue("shell/notifications/banner",false);
         controller.notifications()->post("History only","Banner disabled");
         QVERIFY(!banner());
+    }
+
+    void desktopNotificationCenterAndBannerDoNotOverlap() {
+        auto *prefs = ShellPreferences::instance();
+        QVERIFY(prefs->setValue("shell/dock/enabled", false));
+        QVERIFY(prefs->setValue("shell/bar/enabled", false));
+        QVERIFY(prefs->setValue("shell/notifications/enabled", true));
+        QVERIFY(prefs->setValue("shell/notifications/banner", true));
+        QVERIFY(prefs->setValue("shell/notifications/sound", false));
+        DesktopController controller(nullptr, false);
+        const auto visibleWindow = [](const QString &name) -> QWidget * {
+            for (auto *widget : QApplication::topLevelWidgets())
+                if (widget->isVisible() && widget->objectName() == name)
+                    return widget;
+            return nullptr;
+        };
+        const QString banner = QStringLiteral("desktopNotificationBanner");
+        const QString center = QStringLiteral("desktopNotificationCenter");
+        controller.notifications()->post(QStringLiteral("Before opening"), QStringLiteral("First"));
+        QTRY_VERIFY(visibleWindow(banner));
+        controller.notifications()->post(QStringLiteral("Queued before opening"), QStringLiteral("Second"));
+
+        controller.dispatch(QStringLiteral("notifications"));
+        QVERIFY(visibleWindow(center));
+        QVERIFY(!visibleWindow(banner));
+        controller.notifications()->post(QStringLiteral("While open"), QStringLiteral("Third"));
+        const auto history = controller.notifications()->notifications();
+        QVERIFY(std::any_of(history.cbegin(), history.cend(), [](const auto &notice) {
+            return notice.title == QStringLiteral("While open");
+        }));
+        QVERIFY(!visibleWindow(banner));
+
+        controller.dispatch(QStringLiteral("notifications"));
+        QTRY_VERIFY(!visibleWindow(center));
+        QVERIFY(!visibleWindow(banner));
+        controller.notifications()->post(QStringLiteral("After closing"), QStringLiteral("Fourth"));
+        QTRY_VERIFY(visibleWindow(banner));
     }
 
     void desktopNotificationBannerExpandsAndDropsPrivateDetails() {
@@ -10275,8 +11547,7 @@ private slots:
         auto *prefs = ShellPreferences::instance();
         const QString key = NotificationStore::relayBannerSetting;
         QCOMPARE(prefs->value(key).toInt(), int(NotificationStore::RelayAlways));
-        for (const int mode : {NotificationStore::RelayOff, NotificationStore::RelayAlways,
-                               NotificationStore::RelayWithFinder}) {
+        for (const int mode : {NotificationStore::RelayOff, NotificationStore::RelayAlways}) {
             QVERIFY(prefs->setValue(key, mode));
             QVERIFY(AppSettings::flushPendingWrites());
             prefs->reload();
@@ -11479,7 +12750,18 @@ private slots:
         QCOMPARE(pages->currentIndex(), int(SettingsDialog::Appearance));
         forward->click();
         QCOMPARE(pages->currentIndex(), int(SettingsDialog::About));
-        for (int i=0;i<SettingsDialog::PageCount;++i) QVERIFY(dialog.findChild<QPushButton*>(QStringLiteral("settingsNav%1").arg(i)));
+        for (int i = 0; i < SettingsDialog::PageCount; ++i) {
+            auto* navigation = dialog.findChild<QPushButton*>(QStringLiteral("settingsNav%1").arg(i));
+            QVERIFY(navigation && !navigation->icon().isNull());
+        }
+        const auto navigationIcon = [&dialog](SettingsDialog::Page page) {
+            return dialog.findChild<QPushButton*>(QStringLiteral("settingsNav%1").arg(page))
+                ->icon().pixmap(24, 24).toImage();
+        };
+        for (int i = SettingsDialog::Desktop; i < SettingsDialog::PageCount; ++i) {
+            for (int other = SettingsDialog::About; other < i; ++other)
+                QVERIFY(navigationIcon(SettingsDialog::Page(i)) != navigationIcon(SettingsDialog::Page(other)));
+        }
         QVERIFY(!dialog.findChild<QPushButton*>(QStringLiteral("settingsNav%1").arg(SettingsDialog::PageCount)));
         search->setText(QStringLiteral("软件更新"));
         QCOMPARE(pages->currentIndex(), int(SettingsDialog::About));
@@ -11575,8 +12857,13 @@ private slots:
             const QSize original = dialog->size();
             auto* slider = dialog->findChild<QSlider*>("scaleSlider");
             QVERIFY(slider);
-            dialog->selectPage(SettingsDialog::Appearance);
+            dialog->selectPage(SettingsDialog::Widgets);
+            slider->setSliderDown(true);
             slider->setValue(percent);
+            QTRY_COMPARE(dialog->property("settingsInterfaceScale").toDouble(), percent / 100.);
+            QVERIFY(slider->isSliderDown());
+            QVERIFY(dialog->size() != original);
+            slider->setSliderDown(false);
             QCoreApplication::processEvents();
             QCOMPARE(dialog->property("settingsInterfaceScale").toDouble(), percent / 100.);
             const qreal effective = dialog->property("settingsEffectiveScale").toDouble();
@@ -11729,7 +13016,7 @@ private slots:
         QVERIFY(red->isDown());
         QVERIFY(dialog.isVisible());
         QTest::mouseRelease(red, Qt::LeftButton);
-        QCOMPARE(closed.count(), 1);
+        QTRY_COMPARE(closed.count(), 1);
         QVERIFY(!dialog.isVisible());
     }
 
@@ -11844,7 +13131,7 @@ private slots:
                 QVERIFY(!AppSettings().value("interaction/mouseThrough").toBool());
                 QVERIFY(!AppSettings().value("interaction/lowPowerRefresh").toBool());
 
-                dialog->selectPage(SettingsDialog::Appearance);
+                dialog->selectPage(SettingsDialog::Material);
                 auto* pages = dialog->findChild<QStackedWidget*>("settingsPages");
                 auto* scroll = qobject_cast<QScrollArea*>(pages->currentWidget());
                 scroll->ensureWidgetVisible(quality);
@@ -11989,7 +13276,7 @@ private slots:
             auto close = qScopeGuard([dialog] { dialog->reject(); });
             auto* slider = dialog->findChild<QSlider*>("scaleSlider");
             QVERIFY(slider);
-            dialog->selectPage(SettingsDialog::Appearance);
+            dialog->selectPage(SettingsDialog::Widgets);
             slider->setSliderDown(true);
             slider->setValue(140);
             QTRY_COMPARE_WITH_TIMEOUT(widget.m_widgetScale, CardMetrics::desktopScale(1.4), 500);
@@ -12611,6 +13898,15 @@ private slots:
         QVERIFY(gallery);
         gallery->hide();
         QPointer<DesktopWidget> guardedCard(card);
+        // The card is intentionally placed below ordinary desktop windows.
+        // Supply a drawable frame for testing transitions independently of desktop occlusion.
+        card->setDesktopLayerEnabled(false);
+        card->setDesktopCaptureEnabled(false);
+        card->setRenderingSuspended(false);
+        QImage backdrop(card->size(), QImage::Format_RGB32);
+        backdrop.fill(QColor(38, 66, 95));
+        card->setBackgroundImage(backdrop);
+        card->raise();
         QVERIFY(QTest::qWaitForWindowExposed(card));
         QTRY_VERIFY(card->windowOpacity() > .99);
         const auto desktopCardGhosts = [card] {
@@ -12621,10 +13917,30 @@ private slots:
             });
         };
         DesktopWidget::toggleWidgetVisibility();
-        QVERIFY(!card->isVisible());
+        QVERIFY(card->isVisible());
+        QVERIFY(!card->wantsVisible());
+        card->m_visibilityFade.pause();
+        card->m_visibilityFade.setCurrentTime(card->m_visibilityFade.duration() / 2);
+        const qreal opacity = card->windowOpacity();
+        QVERIFY(opacity > 0. && opacity < 1.);
         QCOMPARE(desktopCardGhosts(), 0);
+
         DesktopWidget::toggleWidgetVisibility();
+        QVERIFY(card->wantsVisible());
+        QCOMPARE(card->windowOpacity(), opacity);
+        card->m_visibilityFade.pause();
+        card->m_visibilityFade.setCurrentTime(card->m_visibilityFade.duration() / 2);
+        const qreal reopeningOpacity = card->windowOpacity();
+        QVERIFY(reopeningOpacity > opacity && reopeningOpacity < 1.);
+
+        DesktopWidget::setShellVisibility([](const QScreen*) { return false; });
+        QVERIFY(card->wantsVisible());
+        QCOMPARE(card->windowOpacity(), reopeningOpacity);
+        DesktopWidget::setShellVisibility([](const QScreen*) { return true; });
+        QCOMPARE(card->windowOpacity(), reopeningOpacity);
         QTRY_VERIFY(card->windowOpacity() > .99);
+        QVERIFY(card->isVisible());
+        QCOMPARE(desktopCardGhosts(), 0);
         QContextMenuEvent context(QContextMenuEvent::Mouse, card->rect().center(),
                                   card->mapToGlobal(card->rect().center()));
         QApplication::sendEvent(card, &context);
@@ -12669,1919 +13985,6 @@ private slots:
         QVERIFY(card);
         QCOMPARE(card->m_widgetScale, CardMetrics::desktopScale(.7));
         if (DesktopWidget::m_visibilityAction) QVERIFY(DesktopWidget::m_visibilityAction->isEnabled());
-    }
-
-    void integratedFinderQuickLookReadsSelectedMarkdownAndWorkbook() {
-        QTemporaryDir directory;
-        QVERIFY(directory.isValid());
-        QFile markdown(directory.filePath("a.md"));
-        QVERIFY(markdown.open(QIODevice::WriteOnly));
-        const QString body = QStringLiteral("# 实际内容\n<plain text>\n");
-        QCOMPARE(markdown.write(body.toUtf8()), body.toUtf8().size());
-        markdown.close();
-
-        // Minimal OPC workbook with a named worksheet, inline text and a sparse numeric cell.
-        const auto workbook = QByteArray::fromBase64(
-            "UEsDBBQAAAAIAJaDfF2Fce2wywAAAK0BAAATAAAAW0NvbnRlbnRfVHlwZXNdLnhtbK2Ru07EQAxFfyWaFu14RbEFStIA"
-            "LWzBD5iJk4wyL429S/h7nAANDUKi8uPe61O4fXkvxM0aQ+LOzCLlDoDdTBHZ5kJJlTHXiKJjnaCgW3AiuD0eT+ByEkpy"
-            "kO2G6dsHGvESpHlcdc0+p85UCmya+0/jxuoMlhK8Q1Edrmn4QTl8Eawmdw/PvvCNGgz07fOVavUDNWes8oRRz8Ea4DXn"
-            "xW6WP5HyOHpHQ3aXqBHLpRIOPBNJDHavNqJPv7An3f0z+y3XZe+/0bB/qf8AUEsDBBQAAAAIAJaDfF0xYsWfhgAAAOwA"
-            "AAALAAAAX3JlbHMvLnJlbHONzz0OAiEQBeCrEA6ws7GwMEBlY2u8AOLwkwWGAJustxe71VhYTt7L9zLiilH3QLn5UBrb"
-            "UsxNct97OQE04zHpNlHBPBJLNek+zuqgaLNoh3CY5yPUvcGV2Jvs8pD8TrRwdnsW/Mcma4PBM5k1Ye4/Jr4aQ9bVYZd8"
-            "i/CemgbIQQn4eE69AFBLAwQUAAAACACWg3xdRoh1XpIAAADlAAAACwAAAHhsL2Jvb2sueG1sjY9BDoMwDAS/EvkBNe2h"
-            "hwg4VZX6jBQMiSBxZAeV5xdBufdk7648K9cflunNPJk1zkkb8KVki6idp+j0wpnSlgws0ZVNyoiahVyvnqjEGW9Vdcfo"
-            "QoKDYOUfBg9D6OjB3RIplQMiNLsSOKkPWaGt9wb9TZNcpAaeYS2LEJjdfPUNXMGIDdsySugB2xrPOzxfa79QSwMEFAAA"
-            "AAgAloN8XcUB/MKHAAAA5AAAABYAAAB4bC9fcmVscy9ib29rLnhtbC5yZWxzjc8xCgIxEAXQq4QcYGexsJBsKhtb8QIh"
-            "O5uE3WRCZkS9vQGbFSwsPx/e55srbk4SFY6psnrmrfCko0g9AbCPmB0PVLH0ZqGWnfTYAlTnVxcQDuN4hLY3tDV7U13m"
-            "SYeWZq1ur4r/2LQsyeOZ/D1jkR8T8KC2ckSUjroWUD4TQ4c0WANfp+wbUEsDBBQAAAAIAJaDfF2QggDmngAAANgAAAAL"
-            "AAAAeGwvZ3JpZC54bWxNj0sOwjAMRK8SZdFl3Q9iQdNICG7ACaIQ2gjno8RqOT5pQYiNZc/TzMhiDemZZ2OIvRz6PPKZ"
-            "KJ4Asp6NU7kO0fhCHiE5ReVME+SYjLrvJofQNc0RnLKeS7FrV0VKihRWlkbeFlVvy7nljEZuPVpvbpSKbrMUJCukoeQh"
-            "0waxmmgQQFLABkF/zZctZpH9oe56AcuHQKko868Tfs/IN1BLAQIUABQAAAAIAJaDfF2Fce2wywAAAK0BAAATAAAAAAAA"
-            "AAAAAACAAQAAAABbQ29udGVudF9UeXBlc10ueG1sUEsBAhQAFAAAAAgAloN8XTFixZ+GAAAA7AAAAAsAAAAAAAAAAAAA"
-            "AIAB/AAAAF9yZWxzLy5yZWxzUEsBAhQAFAAAAAgAloN8XUaIdV6SAAAA5QAAAAsAAAAAAAAAAAAAAIABqwEAAHhsL2Jv"
-            "b2sueG1sUEsBAhQAFAAAAAgAloN8XcUB/MKHAAAA5AAAABYAAAAAAAAAAAAAAIABZgIAAHhsL19yZWxzL2Jvb2sueG1s"
-            "LnJlbHNQSwECFAAUAAAACACWg3xdkIIA5p4AAADYAAAACwAAAAAAAAAAAAAAgAEhAwAAeGwvZ3JpZC54bWxQSwUGAAAA"
-            "AAUABQAwAQAA6AMAAAAA");
-        QFile spreadsheet(directory.filePath("b.xlsx"));
-        QVERIFY(spreadsheet.open(QIODevice::WriteOnly));
-        QCOMPARE(spreadsheet.write(workbook), workbook.size());
-        spreadsheet.close();
-
-        FinderHost host;
-        auto *engine = host.findChild<QQmlApplicationEngine *>();
-        QStringList warnings;
-        connect(engine, &QQmlEngine::warnings, &host, [&](const QList<QQmlError> &errors) {
-            for (const auto &error : errors) warnings.append(error.toString());
-        });
-        QVERIFY(host.open(directory.path(), false));
-        QQuickWindow *window = nullptr;
-        for (auto *candidate : QGuiApplication::allWindows()) {
-            if (candidate->objectName() == "finderWindow")
-                window = qobject_cast<QQuickWindow *>(candidate);
-        }
-        QVERIFY(window);
-        QVERIFY(QTest::qWaitForWindowExposed(window));
-        auto *browser = window->findChild<QQuickItem *>("fileBrowser");
-        auto *quickLook = window->findChild<QQuickWindow *>("quickLookWindow");
-        QVERIFY(browser);
-        QVERIFY(quickLook);
-        auto *editor = quickLook->findChild<QQuickItem *>("documentPreviewText");
-        QVERIFY(editor);
-        QTRY_COMPARE(browser->property("count").toInt(), 2);
-        window->requestActivate();
-        QTRY_VERIFY(window->isActive());
-        browser->forceActiveFocus();
-        QTest::keyClick(window, Qt::Key_Home);
-        QTRY_VERIFY2(window->property("canQuickLook").toBool(), qPrintable(warnings.join(QChar(10))));
-        QTest::keyClick(window, Qt::Key_Space);
-        QTRY_VERIFY2(quickLook->isVisible(), qPrintable(warnings.join(QChar(10))));
-        QTRY_COMPARE(editor->property("text").toString(), body);
-        QCOMPARE(editor->property("readOnly").toBool(), true);
-        QVERIFY(window->screen()->availableGeometry().contains(quickLook->geometry()));
-        QTest::keyClick(quickLook, Qt::Key_Escape);
-        QTRY_VERIFY(!quickLook->isVisible());
-
-        window->requestActivate();
-        QTRY_VERIFY(window->isActive());
-        browser->forceActiveFocus();
-        QTest::keyClick(window, Qt::Key_End);
-        QVERIFY(QMetaObject::invokeMethod(window, "performFinderCommand", Q_ARG(QVariant, QString("quickLook"))));
-        QTRY_VERIFY(quickLook->isVisible());
-        QTRY_VERIFY(editor->property("text").toString().contains("34.23"));
-        const QString table = editor->property("text").toString();
-        QVERIFY(table.contains("&lt;real cell&gt;"));
-        QVERIFY(window->screen()->availableGeometry().contains(quickLook->geometry()));
-        QVERIFY2(warnings.isEmpty(), qPrintable(warnings.join(QChar(10))));
-    }
-
-    void integratedFinderRecentResolvesFileLinksAndSearchesTargets() {
-        QTemporaryDir directory;
-        QVERIFY(directory.isValid());
-        QVERIFY(QDir(directory.path()).mkdir("links"));
-        const QString target = directory.filePath("真实目标.md");
-        QFile markdown(target);
-        QVERIFY(markdown.open(QIODevice::WriteOnly));
-        markdown.write("recent target");
-        markdown.close();
-        const QString links = directory.filePath("links");
-        QVERIFY(QFile::link(target, links + "/recent.lnk"));
-        QVERIFY(QFile::link(target, links + "/duplicate.lnk"));
-
-        FinderHost host;
-        QVERIFY(host.open(links, false));
-        auto *manager = host.findChild<WindowManager *>();
-        auto *finder = manager->findChild<QQuickWindow *>("finderWindow");
-        QVERIFY(finder);
-        auto *model = finder->findChild<FileFilterModel *>();
-        QVERIFY(model);
-        model->setRecent(true);
-        QTRY_VERIFY(!model->searching());
-        QCOMPARE(model->count(), 1);
-        QCOMPARE(model->get(0, "fileName").toString(), QStringLiteral("真实目标.md"));
-        QCOMPARE(model->get(0, "fileUrl").toUrl().toLocalFile(), target);
-        QVERIFY(model->get(0, "fileOpened").toDateTime().isValid());
-
-        model->setSearchText(QStringLiteral("真实"));
-        QTRY_VERIFY(!model->searching());
-        QCOMPARE(model->count(), 1);
-        model->setSearchText("recent.lnk");
-        QTRY_VERIFY(!model->searching());
-        QCOMPARE(model->count(), 0);
-    }
-
-    void integratedFinderStartupTakesOverAndRemembersRestoration() {
-        QTemporaryDir directory;
-        QVERIFY(directory.isValid());
-        const QString root = QStringLiteral("Software\\macdowsOS\\Test-") + QUuid::createUuid().toString(QUuid::WithoutBraces);
-        const auto cleanup = qScopeGuard([root] { RegDeleteTreeW(HKEY_CURRENT_USER, root.toStdWString().c_str()); });
-        const QVariant previous = qApp->property("finderActivationReady");
-        const auto resetReady = qScopeGuard([previous] { qApp->setProperty("finderActivationReady", previous); });
-        const QString backup = directory.filePath("association.ini");
-        QSettings original(QStringLiteral("HKEY_CURRENT_USER\\") + root + QStringLiteral("\\Directory\\shell"), QSettings::NativeFormat);
-        original.setValue("Default", "macdowsOSFiles");
-        original.sync();
-        const QString oldCommand = QStringLiteral("old-desktop.exe --open \"%1/\"");
-        QSettings handler(original.fileName() + QStringLiteral("\\macdowsOSFiles\\command"), QSettings::NativeFormat);
-        handler.setValue("Default", oldCommand);
-        handler.sync();
-        QSettings drive(QStringLiteral("HKEY_CURRENT_USER\\") + root + QStringLiteral("\\Drive\\shell"), QSettings::NativeFormat);
-        drive.setValue("Default", "anotherFileManager");
-        drive.sync();
-        {
-            QSettings legacy(backup, QSettings::IniFormat);
-            const auto previousVerb = QStringLiteral("originalFolderAction").toStdWString();
-            legacy.setValue("Directory/exists", true);
-            legacy.setValue("Directory/type", uint(REG_SZ));
-            legacy.setValue("Directory/data", QByteArray(reinterpret_cast<const char *>(previousVerb.c_str()),
-                (previousVerb.size() + 1) * sizeof(wchar_t)));
-            legacy.setValue("command", oldCommand);
-            legacy.setValue("active", true);
-            legacy.sync();
-        }
-        qApp->setProperty("finderActivationReady", false);
-        WindowsIntegration integration(root, backup);
-        QVERIFY(!integration.applyStartupDefault());
-        QVERIFY(!integration.canRestore());
-        qApp->setProperty("finderActivationReady", true);
-        QVERIFY(integration.applyStartupDefault());
-        QVERIFY(integration.enabled());
-        QVERIFY(!integration.canRestore());
-        QVERIFY(integration.setEnabled(false));
-        QSettings restored(original.fileName(), QSettings::NativeFormat);
-        QCOMPARE(restored.value("Default").toString(), QStringLiteral("originalFolderAction"));
-        QCOMPARE(drive.value("Default").toString(), QStringLiteral("anotherFileManager"));
-        HKEY oldHandler = nullptr;
-        const auto legacyKey = (root + QStringLiteral("\\Directory\\shell\\macdowsOSFiles")).toStdWString();
-        const auto legacyStatus = RegOpenKeyExW(HKEY_CURRENT_USER, legacyKey.c_str(), 0, KEY_READ, &oldHandler);
-        if (oldHandler) RegCloseKey(oldHandler);
-        QCOMPARE(legacyStatus, LSTATUS(ERROR_FILE_NOT_FOUND));
-
-        WindowsIntegration restarted(root, backup);
-        QVERIFY(restarted.applyStartupDefault());
-        QVERIFY(!restarted.enabled());
-        QVERIFY(restarted.setEnabled(true));
-        QVERIFY(restarted.enabled());
-        QVERIFY(restarted.setEnabled(false));
-    }
-
-    void integratedFinderRoutesRegisteredExplorerFolder_data() {
-        QTest::addColumn<int>("entry");
-        QTest::newRow("explorer") << 0;
-        QTest::newRow("default-verb") << 1;
-        QTest::newRow("reveal-file") << 2;
-        QTest::newRow("deferred-close") << 3;
-        QTest::newRow("stale-tab-snapshot") << 4;
-        QTest::newRow("explorer-select") << 5;
-        QTest::newRow("preexisting-window") << 6;
-        QTest::newRow("reveal-files") << 7;
-    }
-
-    void integratedFinderRoutesRegisteredExplorerFolder() {
-        QFETCH(int, entry);
-        const bool explorerSelect = entry == 5;
-        const bool preexisting = entry == 6;
-        const bool selectsFiles = entry == 7;
-        const bool selectsFile = entry == 2 || explorerSelect || selectsFiles;
-        QTemporaryDir directory;
-        QVERIFY(directory.isValid());
-        const QDir rootDirectory(QDir(directory.path()).canonicalPath());
-        QVERIFY(rootDirectory.mkdir("Explorer routing fixture"));
-        const QString folder = rootDirectory.filePath("Explorer routing fixture");
-        const QString filePath = QDir(folder).filePath(QStringLiteral("reveal this file.txt"));
-        QStringList expectedFiles;
-        if (selectsFile)
-            expectedFiles.append(filePath);
-        if (selectsFiles)
-            expectedFiles.append(QDir(folder).filePath(QStringLiteral("second selected file.txt")));
-        for (const auto &path : expectedFiles) {
-            QFile file(path);
-            QVERIFY(file.open(QIODevice::WriteOnly));
-            QCOMPARE(file.write("reveal fixture"), qint64(14));
-        }
-        const QString root = QStringLiteral("Software\\macdowsOS\\Test-") + QUuid::createUuid().toString(QUuid::WithoutBraces);
-        const auto cleanup = qScopeGuard([root] { RegDeleteTreeW(HKEY_CURRENT_USER, root.toStdWString().c_str()); });
-        const QVariant previous = qApp->property("finderActivationReady");
-        const auto resetReady = qScopeGuard([previous] { qApp->setProperty("finderActivationReady", previous); });
-        qApp->setProperty("finderActivationReady", true);
-        WindowsIntegration integration(root, directory.filePath("routing.ini"));
-        QVERIFY(integration.applyStartupDefault());
-        QStringList selection;
-        HMONITOR sourceMonitor = nullptr;
-        quintptr sourceWindow = 0;
-        int preparedCount = 0;
-        int openCount = 0;
-        const bool deferClose = entry == 3;
-        const bool staleTabs = entry == 4;
-        bool stalePrepared = false;
-        bool staleAccepted = false;
-        const auto restoreFixture = qScopeGuard([&] {
-            if (deferClose && sourceWindow && IsWindow(reinterpret_cast<HWND>(sourceWindow)))
-                EnableWindow(reinterpret_cast<HWND>(sourceWindow), TRUE);
-        });
-        FinderHost host;
-        const auto prepareWindow = [&](const ExplorerWindowState &state) -> ExplorerWindowActivation {
-            if (state.tabs.size() != 1
-                || QDir(state.tabs.first().path).canonicalPath().compare(folder, Qt::CaseInsensitive) != 0)
-                return {};
-            if (staleTabs && !stalePrepared) {
-                stalePrepared = true;
-                auto stale = state;
-                stale.nativeTabs.insert(0);
-                staleAccepted = bool(host.prepareExplorerWindow(stale));
-                return {};
-            }
-            const auto frame = reinterpret_cast<HWND>(state.sourceWindow);
-            sourceMonitor = MonitorFromWindow(frame, MONITOR_DEFAULTTONULL);
-            auto activate = host.prepareExplorerWindow(state);
-            if (!activate)
-                return {};
-            selection = state.tabs.first().selection;
-            sourceWindow = state.sourceWindow;
-            ++preparedCount;
-            if (deferClose && preparedCount == 1)
-                EnableWindow(frame, FALSE);
-            return [&, activate = std::move(activate)] {
-                activate();
-                ++openCount;
-            };
-        };
-        if (!preexisting)
-            integration.startExplorerRouting(prepareWindow);
-
-        if (entry == 0 || deferClose || staleTabs || explorerSelect || preexisting) {
-            wchar_t windows[MAX_PATH]{};
-            QVERIFY(GetWindowsDirectoryW(windows, MAX_PATH) > 0);
-            const QString explorer = QDir(QString::fromWCharArray(windows)).filePath("explorer.exe");
-            if (explorerSelect) {
-                QProcess reveal;
-                reveal.setProgram(explorer);
-                reveal.setNativeArguments(QStringLiteral(R"(/select,"%1")").arg(QDir::toNativeSeparators(filePath)));
-                QVERIFY(reveal.startDetached());
-            } else {
-                QVERIFY(QProcess::startDetached(explorer, {QDir::toNativeSeparators(folder)}));
-            }
-        } else if (entry == 1) {
-            const auto shellPath = QDir::toNativeSeparators(folder).toStdWString();
-            SHELLEXECUTEINFOW openFolder{sizeof(SHELLEXECUTEINFOW)};
-            openFolder.fMask = SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI;
-            openFolder.lpFile = shellPath.c_str();
-            openFolder.nShow = SW_SHOWNORMAL;
-            QVERIFY(ShellExecuteExW(&openFolder));
-        } else {
-            const auto nativeFolder = QDir::toNativeSeparators(folder).toStdWString();
-            std::atomic<HRESULT> result{E_PENDING};
-            const std::unique_ptr<QThread> reveal(QThread::create([&] {
-                const HRESULT apartment = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
-                if (FAILED(apartment)) {
-                    result.store(apartment);
-                    return;
-                }
-                const auto releaseApartment = qScopeGuard([] { CoUninitialize(); });
-                PIDLIST_ABSOLUTE parent = nullptr;
-                const HRESULT parsedParent = SHParseDisplayName(nativeFolder.c_str(), nullptr, &parent, 0, nullptr);
-                const auto freeParent = qScopeGuard([parent] { CoTaskMemFree(parent); });
-                if (FAILED(parsedParent)) {
-                    result.store(parsedParent);
-                    return;
-                }
-                QList<PIDLIST_ABSOLUTE> items;
-                QList<PCUITEMID_CHILD> children;
-                const auto freeItems = qScopeGuard([&items] {
-                    for (auto item : items)
-                        CoTaskMemFree(item);
-                });
-                for (const auto &path : expectedFiles) {
-                    const auto nativePath = QDir::toNativeSeparators(path).toStdWString();
-                    PIDLIST_ABSOLUTE item = nullptr;
-                    const HRESULT parsed = SHParseDisplayName(nativePath.c_str(), nullptr, &item, 0, nullptr);
-                    items.append(item);
-                    if (FAILED(parsed)) {
-                        result.store(parsed);
-                        return;
-                    }
-                    children.append(ILFindLastID(item));
-                }
-                result.store(SHOpenFolderAndSelectItems(parent, UINT(children.size()), children.data(), 0));
-            }));
-            reveal->start();
-            QTRY_VERIFY_WITH_TIMEOUT(reveal->isFinished(), 24000);
-            QCOMPARE(result.load(), S_OK);
-        }
-
-        if (preexisting) {
-            const QString expected = QFileInfo(folder).fileName();
-            const auto existingFixture = [&] {
-                struct Query { QString title; HWND window = nullptr; } query{expected};
-                EnumWindows([](HWND hwnd, LPARAM data) -> BOOL {
-                    auto &query = *reinterpret_cast<Query *>(data);
-                    wchar_t title[256]{};
-                    wchar_t kind[64]{};
-                    if (!IsWindowVisible(hwnd) || !GetClassNameW(hwnd, kind, int(std::size(kind)))
-                        || wcscmp(kind, L"CabinetWClass") != 0 || !GetWindowTextW(hwnd, title, int(std::size(title))))
-                        return TRUE;
-                    if (!QString::fromWCharArray(title).contains(query.title, Qt::CaseInsensitive))
-                        return TRUE;
-                    query.window = hwnd;
-                    return FALSE;
-                }, reinterpret_cast<LPARAM>(&query));
-                return query.window;
-            };
-            HWND beforeRouting = nullptr;
-            QTRY_VERIFY_WITH_TIMEOUT((beforeRouting = existingFixture()) != nullptr, 15000);
-            integration.startExplorerRouting(prepareWindow);
-            QTRY_COMPARE_WITH_TIMEOUT(sourceWindow, quintptr(beforeRouting), 15000);
-        }
-
-        QTRY_COMPARE_WITH_TIMEOUT(preparedCount, 1, 15000);
-        const auto frame = reinterpret_cast<HWND>(sourceWindow);
-        if (deferClose) {
-            QVERIFY(IsWindowVisible(frame));
-            QVERIFY(!IsWindowEnabled(frame));
-            QTest::qWait(500);
-            QCOMPARE(openCount, 0);
-            const auto windows = QGuiApplication::allWindows();
-            QVERIFY(std::none_of(windows.cbegin(), windows.cend(), [](const QWindow *window) {
-                return window->objectName() == "finderWindow" && window->isVisible();
-            }));
-            EnableWindow(frame, TRUE);
-        }
-        QTRY_COMPARE_WITH_TIMEOUT(openCount, 1, 15000);
-        QTRY_VERIFY(!IsWindowVisible(frame));
-        QCOMPARE(preparedCount, 1);
-        QCOMPARE(openCount, 1);
-        if (staleTabs) {
-            QVERIFY(stalePrepared);
-            QVERIFY(!staleAccepted);
-        }
-        QVERIFY(sourceMonitor);
-        const auto windows = QGuiApplication::allWindows();
-        const auto finder = std::find_if(windows.cbegin(), windows.cend(), [](const QWindow *window) {
-            return window->objectName() == "finderWindow" && window->isVisible();
-        });
-        QVERIFY(finder != windows.cend());
-        const auto *screen = (*finder)->screen();
-        QVERIFY(screen);
-        QCOMPARE(MonitorFromWindow(reinterpret_cast<HWND>((*finder)->winId()), MONITOR_DEFAULTTONULL), sourceMonitor);
-        QCOMPARE((*finder)->property("workArea").toRect(), screen->availableGeometry());
-        QVERIFY(screen->availableGeometry().contains((*finder)->geometry()));
-        if (!selectsFile)
-            return;
-
-        QSet<QString> expectedSelection;
-        for (const auto &path : expectedFiles)
-            expectedSelection.insert(QFileInfo(path).canonicalFilePath().toCaseFolded());
-        const auto canonicalSelection = [](const QStringList &urls) {
-            QSet<QString> paths;
-            for (const auto &url : urls)
-                paths.insert(QFileInfo(QUrl(url).toLocalFile()).canonicalFilePath().toCaseFolded());
-            return paths;
-        };
-        QCOMPARE(canonicalSelection(selection), expectedSelection);
-        QTRY_VERIFY(([&] {
-            for (auto *window : QGuiApplication::allWindows()) {
-                if (window->objectName() != "finderWindow") continue;
-                const QVariant files = window->property("files");
-                auto *browser = files.canConvert<QObject *>() ? files.value<QObject *>() : files.value<QJSValue>().toQObject();
-                if (!browser) continue;
-                QVariant selected;
-                if (!QMetaObject::invokeMethod(browser, "selectedPaths", Q_RETURN_ARG(QVariant, selected)))
-                    continue;
-                if (selected.metaType() == QMetaType::fromType<QJSValue>())
-                    selected = selected.value<QJSValue>().toVariant();
-                QStringList urls;
-                for (const auto &url : selected.toList())
-                    urls.append(url.toString());
-                if (canonicalSelection(urls) == expectedSelection)
-                    return true;
-            }
-            return false;
-        })());
-    }
-
-    void integratedFinderRoutesPinnedExplorerShortcut() {
-        const auto shortcut = qEnvironmentVariable("WIDGET_REGRESSION_EXPLORER_SHORTCUT");
-        if (shortcut.isEmpty())
-            QSKIP("Set WIDGET_REGRESSION_EXPLORER_SHORTCUT to the pinned File Explorer shortcut.");
-        const auto nativeShortcut = QDir::toNativeSeparators(shortcut).toStdWString();
-        const DWORD attributes = GetFileAttributesW(nativeShortcut.c_str());
-        QVERIFY(attributes != INVALID_FILE_ATTRIBUTES && !(attributes & FILE_ATTRIBUTE_DIRECTORY));
-        QTemporaryDir directory;
-        QVERIFY(directory.isValid());
-        const auto root = QStringLiteral("Software\\macdowsOS\\Test-") + QUuid::createUuid().toString(QUuid::WithoutBraces);
-        const auto previous = qApp->property("finderActivationReady");
-        const auto resetReady = qScopeGuard([previous] { qApp->setProperty("finderActivationReady", previous); });
-        qApp->setProperty("finderActivationReady", true);
-
-        QSet<HWND> existing;
-        EnumWindows([](HWND hwnd, LPARAM data) -> BOOL {
-            reinterpret_cast<QSet<HWND> *>(data)->insert(hwnd);
-            return TRUE;
-        }, reinterpret_cast<LPARAM>(&existing));
-
-        FinderHost host;
-        WindowsIntegration integration(root, directory.filePath("routing.ini"));
-        QVERIFY(integration.applyStartupDefault());
-        ExplorerWindowState routed;
-        integration.startExplorerRouting([&](const ExplorerWindowState &state) -> ExplorerWindowActivation {
-            if (existing.contains(reinterpret_cast<HWND>(state.sourceWindow)) || state.tabs.size() != 1)
-                return {};
-            auto activate = host.prepareExplorerWindow(state);
-            if (!activate)
-                return {};
-            return [&, state, activate = std::move(activate)] {
-                activate();
-                routed = state;
-            };
-        });
-
-        SHELLEXECUTEINFOW launch{sizeof(SHELLEXECUTEINFOW)};
-        launch.fMask = SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI;
-        launch.lpFile = nativeShortcut.c_str();
-        launch.nShow = SW_SHOWNORMAL;
-        QVERIFY(ShellExecuteExW(&launch));
-        QTRY_VERIFY_WITH_TIMEOUT(routed.sourceWindow != 0, 15000);
-        QTRY_VERIFY(!IsWindowVisible(reinterpret_cast<HWND>(routed.sourceWindow)));
-        const auto windows = QGuiApplication::allWindows();
-        QVERIFY(std::any_of(windows.cbegin(), windows.cend(),
-            [](const QWindow *window) { return window->isVisible() && window->objectName() == "finderWindow"; }));
-    }
-
-    void integratedFinderRoutesComputerAndTransfersExplorerTabs() {
-        QTemporaryDir directory;
-        QVERIFY(directory.isValid());
-        QVERIFY(QDir(directory.path()).mkdir("Explorer tab fixture"));
-        const auto folderPath = directory.filePath("Explorer tab fixture");
-        const auto filePath = directory.filePath("Explorer tab fixture/keep selected.txt");
-        QFile file(filePath);
-        QVERIFY(file.open(QIODevice::WriteOnly));
-        file.write("selected file fixture");
-        file.close();
-        const auto root = QStringLiteral("Software\\macdowsOS\\Test-") + QUuid::createUuid().toString(QUuid::WithoutBraces);
-        const auto cleanup = qScopeGuard([root] { RegDeleteTreeW(HKEY_CURRENT_USER, root.toStdWString().c_str()); });
-        const QVariant previous = qApp->property("finderActivationReady");
-        const auto resetReady = qScopeGuard([previous] { qApp->setProperty("finderActivationReady", previous); });
-        qApp->setProperty("finderActivationReady", true);
-        WindowsIntegration integration(root, directory.filePath("routing.ini"));
-        QVERIFY(integration.applyStartupDefault());
-
-        auto visibleExplorer = [](HWND window) {
-            wchar_t name[64]{};
-            return window && IsWindowVisible(window) && GetClassNameW(window, name, int(std::size(name)))
-                && wcscmp(name, L"CabinetWClass") == 0;
-        };
-        QSet<HWND> originalWindows;
-        EnumWindows([](HWND hwnd, LPARAM data) -> BOOL {
-            reinterpret_cast<QSet<HWND> *>(data)->insert(hwnd);
-            return TRUE;
-        }, reinterpret_cast<LPARAM>(&originalWindows));
-        auto press = [](WORD modifier, WORD key) {
-            INPUT keys[4]{};
-            const WORD codes[]{modifier, key, key, modifier};
-            for (int i = 0; i < int(std::size(keys)); ++i) {
-                keys[i].type = INPUT_KEYBOARD;
-                keys[i].ki.wVk = codes[i];
-                if (i >= 2) keys[i].ki.dwFlags = KEYEVENTF_KEYUP;
-            }
-            return SendInput(UINT(std::size(keys)), keys, sizeof(INPUT)) == std::size(keys);
-        };
-
-        wchar_t windowsDirectory[MAX_PATH]{};
-        QVERIFY(GetWindowsDirectoryW(windowsDirectory, MAX_PATH) > 0);
-        const auto explorer = QDir(QString::fromWCharArray(windowsDirectory)).filePath("explorer.exe");
-        FinderHost host;
-        ExplorerWindowState routed;
-        integration.startExplorerRouting([&](const ExplorerWindowState &state) -> ExplorerWindowActivation {
-            if (originalWindows.contains(reinterpret_cast<HWND>(state.sourceWindow)) || state.tabs.size() != 1)
-                return {};
-            auto activate = host.prepareExplorerWindow(state);
-            if (!activate)
-                return {};
-            return [&, state, activate = std::move(activate)] {
-                activate();
-                routed = state;
-            };
-        });
-        QVERIFY(press(VK_LWIN, 'E'));
-        QTRY_COMPARE_WITH_TIMEOUT(routed.tabs.size(), 1, 12000);
-        QTRY_VERIFY(!IsWindowVisible(reinterpret_cast<HWND>(routed.sourceWindow)));
-        for (auto *window : QGuiApplication::allWindows()) {
-            if (window->objectName() == "finderWindow") window->close();
-        }
-        routed = {};
-        integration.startExplorerRouting([&](const ExplorerWindowState &state) -> ExplorerWindowActivation {
-            if (originalWindows.contains(reinterpret_cast<HWND>(state.sourceWindow)) || state.tabs.size() != 1
-                || state.tabs.first().path != FileLocations::computerUrl())
-                return {};
-            auto activate = host.prepareExplorerWindow(state);
-            if (!activate)
-                return {};
-            return [&, state, activate = std::move(activate)] {
-                activate();
-                routed = state;
-            };
-        });
-        QVERIFY(QProcess::startDetached(explorer, {QStringLiteral("/n,shell:MyComputerFolder")}));
-        QTRY_COMPARE_WITH_TIMEOUT(routed.tabs.size(), 1, 12000);
-        QTRY_VERIFY(!IsWindowVisible(reinterpret_cast<HWND>(routed.sourceWindow)));
-        QQuickWindow *computerWindow = nullptr;
-        for (auto *window : QGuiApplication::allWindows()) {
-            if (window->objectName() == "finderWindow") {
-                computerWindow = qobject_cast<QQuickWindow *>(window);
-                break;
-            }
-        }
-        QVERIFY(computerWindow);
-        const auto computerTab = computerWindow->property("tabs").value<QJSValue>().property(0).toQObject();
-        QVERIFY(computerTab);
-        QCOMPARE(computerTab->property("currentPath").toString(), FileLocations::computerUrl());
-        const auto driveView = computerTab->property("browser").value<QObject *>();
-        QVERIFY(driveView);
-        QTRY_VERIFY(driveView->property("count").toInt() > 0);
-        integration.startExplorerRouting({});
-        QVERIFY(computerWindow->close());
-
-        QProcess folderExplorer;
-        folderExplorer.setProgram(explorer);
-        folderExplorer.setNativeArguments(QStringLiteral("/n,\"%1\"").arg(QDir::toNativeSeparators(folderPath)));
-        QVERIFY(folderExplorer.startDetached());
-        HWND frame = nullptr;
-        QTRY_VERIFY_WITH_TIMEOUT(([&] {
-            frame = GetForegroundWindow();
-            if (!visibleExplorer(frame) || originalWindows.contains(frame)) return false;
-            wchar_t title[256]{};
-            GetWindowTextW(frame, title, int(std::size(title)));
-            return QString::fromWCharArray(title).contains(QFileInfo(folderPath).fileName(), Qt::CaseInsensitive);
-        })(), 12000);
-        const auto closeFrame = qScopeGuard([frame] { if (IsWindow(frame)) PostMessageW(frame, WM_SYSCOMMAND, SC_CLOSE, 0); });
-        const auto focusFrame = [frame] {
-            if (GetForegroundWindow() != frame) SetForegroundWindow(frame);
-            return GetForegroundWindow() == frame;
-        };
-        QTest::qWait(800);
-        QTRY_VERIFY(focusFrame());
-        QVERIFY(press(VK_CONTROL, 'A'));
-        QTest::qWait(300);
-        QTRY_VERIFY(focusFrame());
-        QVERIFY(press(VK_CONTROL, 'T'));
-        QTRY_VERIFY_WITH_TIMEOUT(([&] {
-            int tabs = 0;
-            EnumChildWindows(frame, [](HWND child, LPARAM parameter) -> BOOL {
-                wchar_t name[64]{};
-                if (GetClassNameW(child, name, int(std::size(name))) && wcscmp(name, L"ShellTabWindowClass") == 0)
-                    ++*reinterpret_cast<int *>(parameter);
-                return TRUE;
-            }, reinterpret_cast<LPARAM>(&tabs));
-            return tabs == 2;
-        })(), 12000);
-        integration.startExplorerRouting([&](const ExplorerWindowState &state) -> ExplorerWindowActivation {
-            if (state.sourceWindow != quintptr(frame) || state.tabs.size() != 2
-                || QDir::cleanPath(state.tabs.first().path) != QDir::cleanPath(folderPath))
-                return {};
-            auto activate = host.prepareExplorerWindow(state);
-            if (!activate)
-                return {};
-            return [&, state, activate = std::move(activate)] {
-                activate();
-                routed = state;
-            };
-        });
-        QTRY_COMPARE_WITH_TIMEOUT(routed.tabs.size(), 2, 12000);
-        QTRY_VERIFY(!IsWindowVisible(frame));
-        QCOMPARE(QDir::cleanPath(routed.tabs.first().path), QDir::cleanPath(folderPath));
-        QCOMPARE(routed.tabs.first().selection, QStringList{QUrl::fromLocalFile(filePath).toString()});
-        QCOMPARE(routed.activeTab, qsizetype(1));
-
-        QQuickWindow *finder = nullptr;
-        for (auto *window : QGuiApplication::allWindows()) {
-            if (window->objectName() != "finderWindow") continue;
-            const auto tabs = window->property("tabs").value<QJSValue>();
-            if (tabs.property("length").toInt() == 2) {
-                finder = qobject_cast<QQuickWindow *>(window);
-                break;
-            }
-        }
-        QVERIFY(finder);
-        const auto tabs = finder->property("tabs").value<QJSValue>();
-        QCOMPARE(finder->property("activeTab").value<QObject *>(), tabs.property(1).toQObject());
-    }
-
-    void integratedFinderRestoresExplorerTabSelection() {
-        QTemporaryDir directory;
-        QVERIFY(directory.isValid());
-        QVERIFY(QDir(directory.path()).mkdir("Explorer tab fixture"));
-        const QString folderPath = directory.filePath("Explorer tab fixture");
-        const QString filePath = directory.filePath("Explorer tab fixture/keep selected.txt");
-        const QString delayedPath = directory.filePath("Explorer tab fixture/also selected.txt");
-        QFile fixture(filePath);
-        QVERIFY(fixture.open(QIODevice::WriteOnly));
-        QCOMPARE(fixture.write("fixture"), qint64(7));
-        fixture.close();
-
-        FinderHost host;
-        ExplorerWindowState state;
-        state.tabs = {{folderPath, {QUrl::fromLocalFile(filePath).toString(),
-                                    QUrl::fromLocalFile(delayedPath).toString()}},
-                      {FileLocations::computerUrl(), {}}};
-        state.activeTab = 1;
-        auto activate = host.prepareExplorerWindow(state);
-        QVERIFY(activate);
-        activate();
-
-        QQuickWindow *finder = nullptr;
-        for (auto *window : QGuiApplication::allWindows()) {
-            if (window->objectName() == "finderWindow" && window->isVisible()) {
-                finder = qobject_cast<QQuickWindow *>(window);
-                if (finder) break;
-            }
-        }
-        QVERIFY(finder);
-        const auto firstTab = finder->property("tabs").value<QJSValue>().property(0).toQObject();
-        QVERIFY(firstTab);
-        const auto browser = firstTab->property("browser").value<QObject *>();
-        QVERIFY(browser);
-        QTRY_COMPARE(browser->property("count").toInt(), 1);
-        QTRY_COMPARE(QUrl(browser->property("selectedPath").toString()).toLocalFile().toCaseFolded(), filePath.toCaseFolded());
-
-        QFile delayed(delayedPath);
-        QVERIFY(delayed.open(QIODevice::WriteOnly));
-        QCOMPARE(delayed.write("late item"), qint64(9));
-        delayed.close();
-        QTRY_COMPARE(browser->property("count").toInt(), 2);
-        QTRY_COMPARE(browser->property("selectedCount").toInt(), 2);
-
-        QVariant result;
-        QVERIFY(QMetaObject::invokeMethod(browser, "selectedPaths", Q_RETURN_ARG(QVariant, result)));
-        QStringList selected;
-        for (const QVariant &value : result.value<QJSValue>().toVariant().toList())
-            selected.append(QUrl(value.toString()).toLocalFile().toCaseFolded());
-        selected.sort();
-        QStringList expected{filePath.toCaseFolded(), delayedPath.toCaseFolded()};
-        expected.sort();
-        QCOMPARE(selected, expected);
-    }
-
-    void integratedFinderSharesSelectionAcrossItemViewsAndKeyboard() {
-        QTemporaryDir directory;
-        QVERIFY(directory.isValid());
-        for (int i = 0; i < 5; ++i) {
-            QFile file(directory.filePath(QStringLiteral("item-%1.txt").arg(i)));
-            QVERIFY(file.open(QIODevice::WriteOnly));
-            QCOMPARE(file.write("fixture"), qint64(7));
-        }
-        FinderHost host;
-        QStringList warnings;
-        auto* engine = host.findChild<QQmlApplicationEngine*>();
-        QVERIFY(engine);
-        connect(engine, &QQmlEngine::warnings, &host, [&](const QList<QQmlError>& errors) {
-            for (const auto& error : errors) warnings.append(error.toString());
-        });
-        QVERIFY(host.open(directory.path(), false));
-        QQuickWindow* window = nullptr;
-        for (auto* candidate : QGuiApplication::allWindows())
-            if (candidate->objectName() == "finderWindow" && candidate->property("desktopApplicationId").toString() == "builtin:finder") {
-                window = qobject_cast<QQuickWindow*>(candidate);
-                if (window) break;
-            }
-        QVERIFY(window);
-        QVERIFY(QTest::qWaitForWindowExposed(window));
-        auto* browser = window->findChild<QQuickItem*>("fileBrowser");
-        QVERIFY(browser);
-        QTRY_COMPARE(browser->property("count").toInt(), 5);
-        browser->forceActiveFocus();
-        QTest::keyClick(window, Qt::Key_Home);
-        QCOMPARE(browser->property("selectedCount").toInt(), 1);
-        QTest::keyClick(window, Qt::Key_Down, Qt::ShiftModifier);
-        QTest::keyClick(window, Qt::Key_Down, Qt::ShiftModifier);
-        QCOMPARE(browser->property("selectedCount").toInt(), 3);
-        auto* gridButton = window->findChild<QQuickItem*>("gridButton");
-        QVERIFY(gridButton);
-        QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier,
-            gridButton->mapToScene(QPointF(gridButton->width() / 2, gridButton->height() / 2)).toPoint());
-        QVERIFY(browser->property("iconView").toBool());
-        QCOMPARE(browser->property("selectedCount").toInt(), 3);
-        QVERIFY(browser->setProperty("viewMode", 3));
-        QCOMPARE(browser->property("selectedCount").toInt(), 3);
-        auto* strip = browser->findChild<QQuickItem*>("galleryStrip");
-        QVERIFY(strip);
-        QTRY_VERIFY(strip->isVisible());
-        QTRY_COMPARE(strip->property("count").toInt(), 5);
-
-        browser->forceActiveFocus();
-        QTest::keyClick(window, Qt::Key_A, Qt::ControlModifier);
-        QCOMPARE(browser->property("selectedCount").toInt(), 5);
-        QTest::keyClick(window, Qt::Key_Escape);
-        QCOMPARE(browser->property("selectedCount").toInt(), 0);
-        QCOMPARE(browser->property("selectedPath").toString(), QString());
-        QVERIFY2(warnings.isEmpty(), qPrintable(warnings.join(QChar(10))));
-    }
-
-    void integratedFinderTabsRetainIndependentModelsAndRecycleClosedState() {
-        QTemporaryDir directory;
-        QVERIFY(directory.isValid());
-        for (int index = 0; index < 31; ++index) {
-            QFile file(directory.filePath(index < 30 ? QStringLiteral("top-%1.txt").arg(index) : QStringLiteral("other.txt")));
-            QVERIFY(file.open(QIODevice::WriteOnly));
-            file.write("fixture");
-        }
-        FinderHost host;
-        QVERIFY(host.open(directory.path(), false));
-        QQuickWindow* window = nullptr;
-        for (auto* candidate : QGuiApplication::allWindows())
-            if (candidate->objectName() == "finderWindow" && candidate->property("desktopApplicationId").toString() == "builtin:finder")
-                if ((window = qobject_cast<QQuickWindow*>(candidate))) break;
-        QVERIFY(window);
-        QVERIFY(QTest::qWaitForWindowExposed(window));
-        window->requestActivate();
-        QTRY_VERIFY(window->isActive());
-        auto object = [](const QVariant& value) -> QObject* {
-            if (value.canConvert<QObject*>()) return value.value<QObject*>();
-            return value.value<QJSValue>().toQObject();
-        };
-        auto* first = object(window->property("activeTab"));
-        QVERIFY(first);
-        auto* firstBrowser = qobject_cast<QQuickItem*>(object(first->property("browser")));
-        QVERIFY(firstBrowser);
-        QVERIFY(first->setProperty("searchText", "top"));
-        QTRY_COMPARE(firstBrowser->property("count").toInt(), 30);
-        QVERIFY(firstBrowser->setProperty("viewMode", 0));
-        firstBrowser->forceActiveFocus();
-        QTest::keyClick(window, Qt::Key_Home);
-        QCOMPARE(firstBrowser->property("selectedCount").toInt(), 1);
-        const auto selected = firstBrowser->property("selectedPath").toString();
-        auto* firstGrid = firstBrowser->findChild<QQuickItem*>("fileGrid");
-        QVERIFY(firstGrid);
-        QTRY_VERIFY(firstGrid->property("contentHeight").toReal() > firstGrid->height());
-        QVERIFY(firstGrid->setProperty("contentY", 80.0));
-        const auto scrollY = firstGrid->property("contentY").toReal();
-        QTest::keyClick(window, Qt::Key_T, Qt::ControlModifier);
-        auto* tabStrip = window->findChild<QQuickItem*>("finderTabStrip");
-        QVERIFY(tabStrip);
-        QTRY_COMPARE(tabStrip->property("count").toInt(), 2);
-        auto* second = object(window->property("activeTab"));
-        QVERIFY(second && second != first);
-        QVERIFY(object(second->property("folderModel")) != object(first->property("folderModel")));
-        QCOMPARE(second->property("searchText").toString(), QString());
-        auto* secondBrowser = object(second->property("browser"));
-        QVERIFY(secondBrowser);
-        QTRY_COMPARE(secondBrowser->property("count").toInt(), 31);
-        QCOMPARE(secondBrowser->property("viewMode").toInt(), 1);
-        QTest::keyClick(window, Qt::Key_Tab, Qt::ControlModifier | Qt::ShiftModifier);
-        QTRY_COMPARE(object(window->property("activeTab")), first);
-        QCOMPARE(first->property("searchText").toString(), QString("top"));
-        QCOMPARE(firstBrowser->property("viewMode").toInt(), 0);
-        QCOMPARE(firstBrowser->property("selectedPath").toString(), selected);
-        QCOMPARE(firstGrid->property("contentY").toReal(), scrollY);
-        QTest::keyClick(window, Qt::Key_W, Qt::ControlModifier);
-        QTRY_COMPARE(tabStrip->property("count").toInt(), 1);
-        QCOMPARE(object(window->property("activeTab")), second);
-        QTest::keyClick(window, Qt::Key_T, Qt::ControlModifier);
-        QTRY_COMPARE(tabStrip->property("count").toInt(), 2);
-        auto* reopened = object(window->property("activeTab"));
-        QVERIFY(reopened);
-        QCOMPARE(reopened->property("searchText").toString(), QString());
-        auto* reopenedBrowser = object(reopened->property("browser"));
-        QVERIFY(reopenedBrowser);
-        QTRY_COMPARE(reopenedBrowser->property("count").toInt(), 31);
-        QCOMPARE(reopenedBrowser->property("selectedCount").toInt(), 0);
-        QCOMPARE(reopenedBrowser->property("viewMode").toInt(), 1);
-    }
-
-    void integratedFinderDetachesAndMergesTabsWithNavigationState() {
-        QTemporaryDir directory;
-        QVERIFY(directory.isValid());
-        QVERIFY(QDir(directory.path()).mkdir("child"));
-        FinderHost host;
-        auto *manager = host.findChild<WindowManager *>();
-        QVERIFY(manager);
-        QVERIFY(host.open(directory.path(), false));
-        const auto finderWindow = [](QWindow *except) -> QQuickWindow * {
-            for (auto *window : QGuiApplication::allWindows())
-                if (window != except && window->isVisible() && window->objectName() == "finderWindow")
-                    return qobject_cast<QQuickWindow *>(window);
-            return nullptr;
-        };
-        auto *original = finderWindow(nullptr);
-        QVERIFY(original);
-        const auto tabs = [](QQuickWindow *window) {
-            return window->property("tabs").value<QJSValue>();
-        };
-        const auto state = [](QObject *tab) {
-            QVariant value;
-            QMetaObject::invokeMethod(tab, "transferState", Q_RETURN_ARG(QVariant, value));
-            return value.metaType() == QMetaType::fromType<QJSValue>()
-                ? value.value<QJSValue>().toVariant().toMap() : value.toMap();
-        };
-        const QVariant base = QUrl::fromLocalFile(directory.path()).toString();
-        const QVariant child = QUrl::fromLocalFile(directory.filePath("child")).toString();
-        QVERIFY(QMetaObject::invokeMethod(original, "addTab", Q_ARG(QVariant, base)));
-        QCOMPARE(tabs(original).property("length").toInt(), 2);
-        auto *moving = tabs(original).property(1).toQObject();
-        QVERIFY(moving);
-        const QVariant push = true;
-        QVERIFY(QMetaObject::invokeMethod(moving, "navigateTo", Q_ARG(QVariant, child), Q_ARG(QVariant, push)));
-        QVERIFY(QMetaObject::invokeMethod(moving, "goBack"));
-        QVERIFY(moving->setProperty("searchText", "needle"));
-        QVERIFY(moving->setProperty("searchExpanded", true));
-        auto *browser = moving->property("browser").value<QObject *>();
-        QVERIFY(browser && browser->setProperty("viewMode", 3));
-        const auto expected = state(moving);
-        QCOMPARE(expected.value("historyIndex").toInt(), 0);
-        QCOMPARE(expected.value("history").toList().size(), 2);
-        QCOMPARE(expected.value("viewMode").toInt(), 3);
-        QVERIFY(QMetaObject::invokeMethod(original, "performFinderCommand",
-                                          Q_ARG(QVariant, QVariant(QStringLiteral("detachTab")))));
-        QPointer<QQuickWindow> detached = finderWindow(original);
-        QVERIFY(detached);
-        QCOMPARE(tabs(original).property("length").toInt(), 1);
-        QCOMPARE(tabs(detached).property("length").toInt(), 1);
-        QCOMPARE(state(tabs(detached).property(0).toQObject()), expected);
-        QVERIFY(manager->canMergeFinderWindows(original));
-        QVERIFY(QMetaObject::invokeMethod(original, "performFinderCommand",
-                                          Q_ARG(QVariant, QVariant(QStringLiteral("mergeWindows")))));
-        QTRY_VERIFY(detached.isNull());
-        QVERIFY(!manager->canMergeFinderWindows(original));
-        QCOMPARE(tabs(original).property("length").toInt(), 2);
-        auto *merged = tabs(original).property(1).toQObject();
-        QCOMPARE(state(merged), expected);
-        QVERIFY(QMetaObject::invokeMethod(merged, "goForward"));
-        QCOMPARE(merged->property("currentPath").toString(), child.toString());
-    }
-
-    void integratedFinderColumnsNavigateRealFoldersAndKeepParentSelection() {
-        QTemporaryDir directory;
-        QVERIFY(directory.isValid());
-        QVERIFY(QDir(directory.path()).mkdir("child"));
-        QFile file(directory.filePath("child/note.txt"));
-        QVERIFY(file.open(QIODevice::WriteOnly));
-        file.write("fixture");
-        file.close();
-        FinderHost host;
-        QVERIFY(host.open(directory.path(), false));
-        QQuickWindow* window = nullptr;
-        for (auto* candidate : QGuiApplication::allWindows())
-            if (candidate->objectName() == "finderWindow" && candidate->property("desktopApplicationId").toString() == "builtin:finder")
-                if ((window = qobject_cast<QQuickWindow*>(candidate))) break;
-        QVERIFY(window);
-        QVERIFY(QTest::qWaitForWindowExposed(window));
-        auto* browser = window->findChild<QQuickItem*>("fileBrowser");
-        QVERIFY(browser);
-        QVERIFY(browser->setProperty("viewMode", 2));
-        QTRY_COMPARE(browser->property("count").toInt(), 1);
-        browser->forceActiveFocus();
-        QTest::keyClick(window, Qt::Key_Home);
-        QTRY_VERIFY(browser->property("selectedIsDir").toBool());
-        const auto childPath = QUrl::fromLocalFile(directory.filePath("child")).toString();
-        QCOMPARE(QUrl(browser->property("selectedPath").toString()).toLocalFile().toLower(), QUrl(childPath).toLocalFile().toLower());
-        QTest::keyClick(window, Qt::Key_Right);
-        QTRY_COMPARE(browser->property("selectedCount").toInt(), 0);
-        QTRY_COMPARE(browser->property("count").toInt(), 1);
-        QTest::keyClick(window, Qt::Key_Home);
-        QCOMPARE(browser->property("selectedName").toString(), QString("note.txt"));
-        QVERIFY(!browser->property("selectedIsDir").toBool());
-        QTest::keyClick(window, Qt::Key_Left);
-        QTRY_COMPARE(QUrl(browser->property("selectedPath").toString()).toLocalFile().toLower(), QUrl(childPath).toLocalFile().toLower());
-        QTest::keyClick(window, Qt::Key_Right);
-        QTRY_COMPARE(browser->property("selectedName").toString(), QString("note.txt"));
-    }
-
-    void integratedFinderFavoritesPersistOrderAndExplicitEmptyState() {
-        QTemporaryDir directory;
-        QVERIFY(directory.isValid());
-        QVERIFY(QDir(directory.path()).mkdir("first"));
-        QVERIFY(QDir(directory.path()).mkdir("second"));
-        const auto first = QUrl::fromLocalFile(directory.filePath("first")).toString();
-        const auto second = QUrl::fromLocalFile(directory.filePath("second")).toString();
-        AppSettings settings;
-        settings.setValue("finder/sidebarFavorites", QVariantList{});
-        QVERIFY(settings.sync());
-        FileLocations locations;
-        QCOMPARE(locations.favoriteCount(), 0);
-        QSignalSpy changed(&locations, &FileLocations::favoritesChanged);
-        QVERIFY(locations.addFavorite(first));
-        QVERIFY(locations.addFavorite(second));
-        QVERIFY(locations.addFavorite(first.toUpper()));
-        QCOMPARE(locations.favoriteCount(), 2);
-        QCOMPARE(locations.favoriteIndex(first), 0);
-        QVERIFY(locations.moveFavorite(second, 0));
-        QCOMPARE(locations.favoriteIndex(second), 0);
-        QVERIFY(!locations.moveFavorite(first, 2));
-        QVERIFY(!locations.addFavorite(QUrl::fromLocalFile(directory.filePath("missing")).toString()));
-        FileLocations restored;
-        QCOMPARE(restored.favoriteIndex(second), 0);
-        QCOMPARE(restored.favoriteIndex(first), 1);
-        QVERIFY(locations.removeFavorite(first));
-        QVERIFY(locations.removeFavorite(second));
-        QCOMPARE(locations.favoriteCount(), 0);
-        FileLocations empty;
-        QCOMPARE(empty.favoriteCount(), 0);
-        QCOMPARE(changed.count(), 5);
-        QVERIFY(QDir(directory.filePath("first")).exists());
-        QVERIFY(QDir(directory.filePath("second")).exists());
-    }
-
-    void integratedFinderCreatesUniqueFolderAndSelectsActualShellResult() {
-        QTemporaryDir directory;
-        QVERIFY(directory.isValid());
-        QVERIFY(QDir(directory.path()).mkdir(QStringLiteral("未命名文件夹")));
-        FinderHost host;
-        QVERIFY(host.open(directory.path(), false));
-        QQuickWindow* window = nullptr;
-        for (auto* candidate : QGuiApplication::allWindows())
-            if (candidate->objectName() == "finderWindow" && candidate->property("desktopApplicationId").toString() == "builtin:finder")
-                if ((window = qobject_cast<QQuickWindow*>(candidate))) break;
-        QVERIFY(window);
-        QVERIFY(QTest::qWaitForWindowExposed(window));
-        auto* browser = window->findChild<QQuickItem*>("fileBrowser");
-        auto* native = window->findChild<NativeShell*>();
-        QVERIFY(browser);
-        QVERIFY(native);
-        QSignalSpy created(native, &NativeShell::folderCreated);
-        QSignalSpy failed(native, &NativeShell::operationFailed);
-        QTRY_COMPARE(browser->property("count").toInt(), 1);
-        window->requestActivate();
-        browser->forceActiveFocus();
-        QTest::keyClick(window, Qt::Key_N, Qt::ControlModifier | Qt::ShiftModifier);
-        QTRY_COMPARE(created.count(), 1);
-        QCOMPARE(failed.count(), 0);
-        const auto result = created.first().at(1).toString();
-        QVERIFY(QFileInfo(QUrl(result).toLocalFile()).isDir());
-        QVERIFY(result != QUrl::fromLocalFile(directory.filePath(QStringLiteral("未命名文件夹"))).toString());
-        QTRY_COMPARE(QUrl(browser->property("selectedPath").toString()).toLocalFile().toLower(), QUrl(result).toLocalFile().toLower());
-        QTest::keyClick(window, Qt::Key_Escape);
-        QVERIFY(QDir(directory.filePath(QStringLiteral("未命名文件夹"))).exists());
-        QCOMPARE(QDir(directory.path()).entryList(QDir::Dirs | QDir::NoDotAndDotDot).size(), 2);
-    }
-
-    void integratedFinderDropCopiesAndMovesActualContents() {
-        QTemporaryDir directory;
-        QVERIFY(directory.isValid());
-        QVERIFY(QDir(directory.path()).mkdir("source"));
-        QVERIFY(QDir(directory.path()).mkdir("target"));
-        for (const auto &name : {QString("copy.txt"), QString("move.txt")}) {
-            QFile file(directory.filePath("source/" + name));
-            QVERIFY(file.open(QIODevice::WriteOnly));
-            QCOMPARE(file.write("actual contents"), qint64(15));
-        }
-        FinderHost host;
-        QVERIFY(host.open(directory.filePath("target"), false));
-        QQuickWindow* window = nullptr;
-        for (auto* candidate : QGuiApplication::allWindows())
-            if (candidate->objectName() == "finderWindow" && candidate->property("desktopApplicationId").toString() == "builtin:finder")
-                if ((window = qobject_cast<QQuickWindow*>(candidate))) break;
-        QVERIFY(window);
-        QVERIFY(QTest::qWaitForWindowExposed(window));
-        auto* native = window->findChild<NativeShell*>();
-        QVERIFY(native);
-        const auto target = QUrl::fromLocalFile(directory.filePath("target")).toString();
-        const auto copy = QUrl::fromLocalFile(directory.filePath("source/copy.txt")).toString();
-        const auto move = QUrl::fromLocalFile(directory.filePath("source/move.txt")).toString();
-        QCOMPARE(native->preferredTransferAction({copy}, target), int(Qt::MoveAction));
-        auto *browser = window->findChild<QQuickItem *>("fileBrowser");
-        QVERIFY(browser);
-        const QPoint point = browser->mapToScene(QPointF(browser->width() / 2, browser->height() / 2)).toPoint();
-        const auto drop = [&](const QString &file, Qt::KeyboardModifier modifier) {
-            QMimeData mime;
-            mime.setUrls({QUrl(file)});
-            const auto actions = Qt::CopyAction | Qt::MoveAction;
-            QDragEnterEvent enter(point, actions, &mime, Qt::LeftButton, modifier);
-            QCoreApplication::sendEvent(window, &enter);
-            if (!enter.isAccepted())
-                return Qt::IgnoreAction;
-            QDropEvent event(point, actions, &mime, Qt::LeftButton, modifier);
-            QCoreApplication::sendEvent(window, &event);
-            return event.isAccepted() ? event.dropAction() : Qt::IgnoreAction;
-        };
-        QCOMPARE(drop(copy, Qt::ControlModifier), Qt::CopyAction);
-        QVERIFY(!QFileInfo::exists(directory.filePath("target/copy.txt")));
-        QTRY_VERIFY(QFileInfo::exists(directory.filePath("target/copy.txt")));
-        QVERIFY(QFileInfo::exists(directory.filePath("source/copy.txt")));
-        QFile copied(directory.filePath("target/copy.txt"));
-        QVERIFY(copied.open(QIODevice::ReadOnly));
-        QCOMPARE(copied.readAll(), QByteArray("actual contents"));
-        copied.close();
-        QCOMPARE(drop(move, Qt::ShiftModifier), Qt::CopyAction);
-        QVERIFY(QFileInfo::exists(directory.filePath("source/move.txt")));
-        QTRY_VERIFY(!QFileInfo::exists(directory.filePath("source/move.txt")));
-        QFile moved(directory.filePath("target/move.txt"));
-        QVERIFY(moved.open(QIODevice::ReadOnly));
-        QCOMPARE(moved.readAll(), QByteArray("actual contents"));
-        QVERIFY(!native->transferItems({"https://example.invalid/file"}, target, Qt::CopyAction));
-        QVERIFY(!native->transferItems({copy}, target, Qt::LinkAction));
-    }
-
-    void integratedFinderMovesCopiedFilesHereFromKeyboard() {
-        QTemporaryDir directory;
-        QVERIFY(directory.isValid());
-        QVERIFY(QDir(directory.path()).mkdir("target"));
-        const auto target = directory.filePath("target");
-        const auto source = directory.filePath("copied.txt");
-        const auto destination = directory.filePath("target/copied.txt");
-        QFile file(source);
-        QVERIFY(file.open(QIODevice::WriteOnly));
-        QCOMPARE(file.write("clipboard fixture"), qint64(17));
-        file.close();
-
-        FinderHost host;
-        QVERIFY(host.open(target, false));
-        QQuickWindow *window = nullptr;
-        for (auto *candidate : QGuiApplication::allWindows()) {
-            if (candidate->objectName() == "finderWindow" && candidate->isVisible()) {
-                window = qobject_cast<QQuickWindow *>(candidate);
-                if (window) break;
-            }
-        }
-        QVERIFY(window);
-        QVERIFY(QTest::qWaitForWindowExposed(window));
-        auto *browser = window->findChild<QQuickItem *>("fileBrowser");
-        QVERIFY(browser);
-        window->requestActivate();
-        QTRY_VERIFY(window->isActive());
-        browser->forceActiveFocus();
-
-        IDataObject *originalClipboard = nullptr;
-        QVERIFY(SUCCEEDED(OleGetClipboard(&originalClipboard)));
-        const auto restoreClipboard = qScopeGuard([originalClipboard] {
-            OleSetClipboard(originalClipboard);
-            if (originalClipboard) originalClipboard->Release();
-        });
-        auto *mime = new QMimeData;
-        mime->setUrls({QUrl::fromLocalFile(source)});
-        QApplication::clipboard()->setMimeData(mime);
-        QTest::keyClick(window, Qt::Key_V, Qt::ControlModifier | Qt::AltModifier);
-        QTRY_VERIFY(QFileInfo::exists(destination));
-        QVERIFY(!QFileInfo::exists(source));
-        QFile moved(destination);
-        QVERIFY(moved.open(QIODevice::ReadOnly));
-        QCOMPARE(moved.readAll(), QByteArray("clipboard fixture"));
-    }
-
-    void integratedFinderCopiesAndGroupsSelectedFiles() {
-        QTemporaryDir directory;
-        QVERIFY(directory.isValid());
-        const auto write = [](const QString &path, const QByteArray &data) {
-            QFile file(path);
-            return file.open(QIODevice::WriteOnly) && file.write(data) == data.size();
-        };
-        QVERIFY(write(directory.filePath("article.txt"), "source"));
-        QVERIFY(write(directory.filePath(QStringLiteral("article_副本.txt")), "existing copy"));
-        QVERIFY(QDir(directory.path()).mkdir("chapter"));
-        QVERIFY(write(directory.filePath("chapter/page.txt"), "nested source"));
-
-        FinderHost host;
-        QVERIFY(host.open(directory.path(), false));
-        QQuickWindow *window = nullptr;
-        for (auto *candidate : QGuiApplication::allWindows())
-            if (candidate->isVisible() && candidate->objectName() == "finderWindow")
-                window = qobject_cast<QQuickWindow *>(candidate);
-        QVERIFY(window);
-        QVERIFY(QTest::qWaitForWindowExposed(window));
-        window->requestActivate();
-        QTRY_VERIFY(window->isActive());
-        auto *browser = window->findChild<QQuickItem *>("fileBrowser");
-        QVERIFY(browser);
-        QTRY_COMPARE(browser->property("count").toInt(), 3);
-        browser->forceActiveFocus();
-        QTest::keyClick(window, Qt::Key_A, Qt::ControlModifier);
-        QCOMPARE(browser->property("selectedCount").toInt(), 3);
-        QTest::keyClick(window, Qt::Key_D, Qt::ControlModifier);
-
-        const auto verify = [&](const QString &name, const QByteArray &data) {
-            QFile file(directory.filePath(name));
-            QVERIFY(file.open(QIODevice::ReadOnly));
-            QCOMPARE(file.readAll(), data);
-        };
-        QTRY_VERIFY(QFileInfo::exists(directory.filePath(QStringLiteral("chapter_副本/page.txt"))));
-        verify(QStringLiteral("article_副本2.txt"), "source");
-        verify(QStringLiteral("article_副本.txt"), "existing copy");
-        verify(QStringLiteral("article_副本3.txt"), "existing copy");
-        verify(QStringLiteral("chapter_副本/page.txt"), "nested source");
-        verify(QStringLiteral("article.txt"), "source");
-        QTRY_COMPARE(browser->property("count").toInt(), 6);
-        const auto selection = [&] {
-            QVariant value;
-            if (!QMetaObject::invokeMethod(browser, "selectedPaths", Q_RETURN_ARG(QVariant, value)))
-                return QStringList{};
-            if (value.metaType() == QMetaType::fromType<QJSValue>())
-                value = value.value<QJSValue>().toVariant();
-            QStringList names;
-            for (const auto &path : value.toList())
-                names.append(QFileInfo(QUrl(path.toString()).toLocalFile()).fileName());
-            return names;
-        };
-        QTRY_VERIFY(selection().contains(QStringLiteral("article_副本2.txt")));
-        QVERIFY(selection().contains(QStringLiteral("article_副本3.txt")));
-        QVERIFY(selection().contains(QStringLiteral("chapter_副本")));
-
-        browser->forceActiveFocus();
-        QTest::keyClick(window, Qt::Key_N, Qt::ControlModifier | Qt::AltModifier);
-        const QString folder = QStringLiteral("用所选项目新建的文件夹");
-        QTRY_VERIFY(QFileInfo::exists(directory.filePath(folder + "/chapter_副本/page.txt")));
-        verify(folder + "/article_副本2.txt", "source");
-        verify(folder + "/article_副本3.txt", "existing copy");
-        verify(folder + "/chapter_副本/page.txt", "nested source");
-        QVERIFY(!QFileInfo::exists(directory.filePath(QStringLiteral("article_副本2.txt"))));
-        QVERIFY(!QFileInfo::exists(directory.filePath(QStringLiteral("chapter_副本"))));
-        verify(QStringLiteral("article.txt"), "source");
-        QTRY_COMPARE(browser->property("selectedName").toString(), folder);
-    }
-
-    void integratedFinderConnectsToExistingSmbShare() {
-        QTemporaryDir directory;
-        QVERIFY(directory.isValid());
-        FinderHost host;
-        QVERIFY(host.open(directory.path(), false));
-        QQuickWindow *window = nullptr;
-        for (auto *candidate : QGuiApplication::allWindows())
-            if (candidate->isVisible() && candidate->objectName() == "finderWindow")
-                window = qobject_cast<QQuickWindow *>(candidate);
-        QVERIFY(window);
-        QVERIFY(QTest::qWaitForWindowExposed(window));
-        window->requestActivate();
-        QTRY_VERIFY(window->isActive());
-        QTest::keyClick(window, Qt::Key_K, Qt::ControlModifier);
-        auto *dialog = window->findChild<QObject *>("finderServerDialog");
-        QVERIFY(dialog);
-        QTRY_VERIFY(dialog->property("opened").toBool());
-        auto *address = dialog->findChild<QQuickItem *>("finderServerAddress");
-        QVERIFY(address);
-        QVERIFY(address->setProperty("text", QStringLiteral("https://localhost/Users")));
-        QVERIFY(QMetaObject::invokeMethod(dialog, "connectToAddress"));
-        QVERIFY(!dialog->property("connecting").toBool());
-        QVERIFY(!dialog->property("message").toString().isEmpty());
-
-        const QString users = qEnvironmentVariable("SystemDrive", "C:") + QStringLiteral("/Users");
-        const QString relative = QDir(users).relativeFilePath(directory.path());
-        if (relative.startsWith(QStringLiteral("..")))
-            QSKIP("The temporary fixture is outside the Users share");
-        const QString sharedPath = QStringLiteral("//localhost/Users/") + relative;
-        if (!QFileInfo(sharedPath).isDir())
-            QSKIP("The local Users share is unavailable");
-        QFile file(directory.filePath(QStringLiteral("SMB fixture.txt")));
-        QVERIFY(file.open(QIODevice::WriteOnly));
-        QCOMPARE(file.write("SMB"), 3);
-        file.close();
-
-        QUrl smb = QUrl::fromLocalFile(sharedPath);
-        smb.setScheme(QStringLiteral("smb"));
-        QVERIFY(address->setProperty("text", smb.toString(QUrl::FullyEncoded)));
-        address->forceActiveFocus();
-        QTRY_VERIFY(address->hasActiveFocus());
-        QSignalSpy connecting(dialog, SIGNAL(connectingChanged()));
-        QVERIFY(connecting.isValid());
-        QTest::keyClick(window, Qt::Key_Return);
-        QTRY_VERIFY(!connecting.isEmpty());
-        QTRY_VERIFY_WITH_TIMEOUT(!dialog->property("connecting").toBool(), 10000);
-        QVERIFY2(!dialog->property("visible").toBool(), qPrintable(dialog->property("message").toString()));
-        auto *browser = window->findChild<QQuickItem *>("fileBrowser");
-        QVERIFY(browser);
-        const QUrl openedFolder(browser->property("currentFolder").toString());
-        QCOMPARE(QDir::fromNativeSeparators(openedFolder.toLocalFile()).toCaseFolded(),
-                 sharedPath.toCaseFolded());
-        QTRY_COMPARE(browser->property("count").toInt(), 1);
-        browser->forceActiveFocus();
-        QTest::keyClick(window, Qt::Key_Home);
-        QTRY_COMPARE(browser->property("selectedName").toString(), QStringLiteral("SMB fixture.txt"));
-        const QUrl selected(browser->property("selectedPath").toString());
-        QCOMPARE(QDir::fromNativeSeparators(selected.toLocalFile()).toCaseFolded(),
-                 (sharedPath + QStringLiteral("/SMB fixture.txt")).toCaseFolded());
-        QFile fetched(selected.toLocalFile());
-        QVERIFY(fetched.open(QIODevice::ReadOnly));
-        QCOMPARE(fetched.readAll(), QByteArray("SMB"));
-    }
-
-    void integratedFinderCreatesNativeAliasesAndOpensFolderTarget() {
-        QTemporaryDir directory;
-        QVERIFY(directory.isValid());
-        const QString folder = directory.filePath(QStringLiteral("chapter.txt"));
-        QVERIFY(QDir().mkdir(folder));
-        QFile nested(QDir(folder).filePath(QStringLiteral("inside.txt")));
-        QVERIFY(nested.open(QIODevice::WriteOnly));
-        nested.close();
-        QFile source(directory.filePath(QStringLiteral("article.txt")));
-        QVERIFY(source.open(QIODevice::WriteOnly));
-        QCOMPARE(source.write("content"), 7);
-        source.close();
-        QVERIFY(QFile::link(source.fileName(), directory.filePath(QStringLiteral("article.txt的替身.lnk"))));
-
-        FinderHost host;
-        QVERIFY(host.open(directory.path(), false));
-        QQuickWindow *window = nullptr;
-        for (auto *candidate : QGuiApplication::allWindows())
-            if (candidate->isVisible() && candidate->objectName() == "finderWindow")
-                window = qobject_cast<QQuickWindow *>(candidate);
-        QVERIFY(window);
-        QVERIFY(QTest::qWaitForWindowExposed(window));
-        window->requestActivate();
-        QTRY_VERIFY(window->isActive());
-        auto *browser = window->findChild<QQuickItem *>("fileBrowser");
-        QVERIFY(browser);
-        QTRY_COMPARE(browser->property("count").toInt(), 3);
-        const auto restore = [&](const QStringList &urls) {
-            QVERIFY(QMetaObject::invokeMethod(browser, "restoreFileSelection", Q_ARG(QVariant, urls)));
-            QTRY_COMPARE(browser->property("selectedCount").toInt(), urls.size());
-        };
-        restore({QUrl::fromLocalFile(source.fileName()).toString(), QUrl::fromLocalFile(folder).toString()});
-        QVERIFY(QMetaObject::invokeMethod(window, "performFinderCommand", Q_ARG(QVariant, QStringLiteral("makeAlias"))));
-
-        const QFileInfo fileAlias(directory.filePath(QStringLiteral("article.txt的替身 2.lnk")));
-        const QFileInfo folderAlias(directory.filePath(QStringLiteral("chapter.txt的替身.lnk")));
-        QVERIFY(fileAlias.isShortcut());
-        QVERIFY(folderAlias.isShortcut());
-        QCOMPARE(fileAlias.symLinkTarget(), source.fileName());
-        QCOMPARE(folderAlias.symLinkTarget(), folder);
-        QTRY_COMPARE(browser->property("count").toInt(), 5);
-        restore({QUrl::fromLocalFile(folderAlias.absoluteFilePath()).toString()});
-        browser->forceActiveFocus();
-        QTest::keyClick(window, Qt::Key_O, Qt::ControlModifier);
-        QTRY_COMPARE(browser->property("count").toInt(), 1);
-        QTest::keyClick(window, Qt::Key_Home);
-        QTRY_COMPARE(browser->property("selectedName").toString(), QStringLiteral("inside.txt"));
-    }
-
-    void integratedFinderTransferConflictStopsClosesAndReplaces() {
-        QTemporaryDir directory;
-        QVERIFY(directory.isValid());
-        const QString folder = QStringLiteral("a folder with a long name for the conflict dialog");
-        const QString sourceFolder = directory.filePath("source/" + folder);
-        const QString target = directory.filePath("target");
-        const QString targetFolder = QDir(target).filePath(folder);
-        QVERIFY(QDir().mkpath(sourceFolder));
-        QVERIFY(QDir().mkpath(targetFolder));
-        const auto write = [](const QString &path, const QByteArray &content) {
-            QFile file(path);
-            return file.open(QIODevice::WriteOnly) && file.write(content) == content.size();
-        };
-        const auto read = [](const QString &path) {
-            QFile file(path);
-            return file.open(QIODevice::ReadOnly) ? file.readAll() : QByteArray{};
-        };
-        QVERIFY(write(QDir(sourceFolder).filePath("incoming.txt"), "new content"));
-        QVERIFY(write(QDir(targetFolder).filePath("original.txt"), "prior content"));
-
-        FinderHost host;
-        QVERIFY(host.open(target, false));
-        NativeShell *native = nullptr;
-        for (auto *window : QGuiApplication::allWindows()) {
-            if (window->objectName() == "finderWindow" && window->isVisible()) {
-                native = window->findChild<NativeShell*>();
-                if (native) break;
-            }
-        }
-        QVERIFY(native);
-        const auto source = QUrl::fromLocalFile(sourceFolder).toString();
-        const auto destination = QUrl::fromLocalFile(target).toString();
-        const auto transferWith = [&](const QString &control, Qt::DropAction action) {
-            bool handled = false;
-            QTimer answer;
-            answer.setInterval(20);
-            QObject::connect(&answer, &QTimer::timeout, &answer, [&] {
-                for (auto *widget : QApplication::topLevelWidgets()) {
-                    if (widget->objectName() != "finderTransferConflict" || !widget->isVisible()) continue;
-                    answer.stop();
-                    const auto texts = widget->findChildren<QLabel*>();
-                    const bool namesFolder = std::any_of(texts.begin(), texts.end(), [&folder](const QLabel *label) {
-                        return label->text().contains(folder);
-                    });
-                    if (auto *button = widget->findChild<QPushButton*>(control)) {
-                        handled = namesFolder;
-                        button->click();
-                    } else {
-                        widget->close();
-                    }
-                    break;
-                }
-            });
-            answer.start();
-            const bool transferred = native->transferItems({source}, destination, action);
-            return std::pair(handled, transferred);
-        };
-        for (const auto &control : {QStringLiteral("finderTransferStop"), QStringLiteral("macClose")}) {
-            const auto [handled, transferred] = transferWith(control, Qt::CopyAction);
-            QVERIFY(handled);
-            QVERIFY(!transferred);
-            QCOMPARE(read(QDir(targetFolder).filePath("original.txt")), QByteArray("prior content"));
-            QVERIFY(!QFileInfo::exists(QDir(targetFolder).filePath("incoming.txt")));
-            QVERIFY(QFileInfo::exists(QDir(sourceFolder).filePath("incoming.txt")));
-        }
-        const auto [handled, transferred] = transferWith(QStringLiteral("finderTransferReplace"), Qt::MoveAction);
-        QVERIFY(handled);
-        QVERIFY(transferred);
-        QCOMPARE(read(QDir(targetFolder).filePath("incoming.txt")), QByteArray("new content"));
-        QVERIFY(!QFileInfo::exists(QDir(targetFolder).filePath("original.txt")));
-        QVERIFY(!QFileInfo::exists(sourceFolder));
-    }
-
-    void integratedFinderStopsAndClosesActiveTransfer() {
-        QTemporaryDir directory;
-        QVERIFY(directory.isValid());
-        const auto source = directory.filePath("source");
-        const auto target = directory.filePath("target");
-        QVERIFY(QDir().mkdir(source));
-        QVERIFY(QDir().mkdir(target));
-        const QDir sourceDirectory(source);
-        for (int i = 0; i < 6000; ++i) {
-            QFile file(sourceDirectory.filePath(QString::number(i) + QStringLiteral(".txt")));
-            QVERIFY(file.open(QIODevice::WriteOnly));
-            QCOMPARE(file.write("transfer fixture"), qint64(16));
-        }
-
-        FinderHost host;
-        QVERIFY(host.open(target, false));
-        QQuickWindow *finder = nullptr;
-        NativeShell *native = nullptr;
-        for (auto *window : QGuiApplication::allWindows()) {
-            if (window->objectName() != "finderWindow" || !window->isVisible()) continue;
-            native = window->findChild<NativeShell *>();
-            if (native) {
-                finder = qobject_cast<QQuickWindow *>(window);
-                break;
-            }
-        }
-        QVERIFY(native);
-        QVERIFY(finder);
-        const auto existing = QGuiApplication::allWindows();
-        QVERIFY(host.open(directory.path(), false));
-        QQuickWindow *sourceWindow = nullptr;
-        for (auto *window : QGuiApplication::allWindows()) {
-            if (!existing.contains(window) && window->objectName() == "finderWindow" && window->isVisible()) {
-                sourceWindow = qobject_cast<QQuickWindow *>(window);
-                break;
-            }
-        }
-        QVERIFY(sourceWindow);
-        auto *sourceNative = sourceWindow->findChild<NativeShell *>();
-        QVERIFY(sourceNative);
-        const auto browser = sourceWindow->property("files");
-        auto *items = browser.canConvert<QObject *>() ? browser.value<QObject *>() : browser.value<QJSValue>().toQObject();
-        QVERIFY(items);
-        QVERIFY(items->setProperty("viewMode", 0));
-        QTRY_COMPARE(items->property("count").toInt(), 2);
-        const auto targetBrowser = finder->property("files");
-        auto *targetItems = targetBrowser.canConvert<QObject *>() ? targetBrowser.value<QObject *>()
-                                                                  : targetBrowser.value<QJSValue>().toQObject();
-        QVERIFY(targetItems);
-        QVERIFY(targetItems->setProperty("viewMode", 0));
-        const auto targetFilter = finder->property("filteredModel");
-        auto *filter = targetFilter.canConvert<QObject *>() ? targetFilter.value<QObject *>()
-                                                            : targetFilter.value<QJSValue>().toQObject();
-        QVERIFY(filter);
-        const auto sourceUrl = QUrl::fromLocalFile(source).toString();
-        const auto targetUrl = QUrl::fromLocalFile(target).toString();
-        const auto progressMenuEnabled = [&]() {
-            QVariant description;
-            if (!QMetaObject::invokeMethod(sourceWindow, "finderMenuEntries",
-                    Q_RETURN_ARG(QVariant, description), Q_ARG(QVariant, QStringLiteral("window"))))
-                return QVariant();
-            if (description.metaType() == QMetaType::fromType<QJSValue>())
-                description = description.value<QJSValue>().toVariant();
-            for (const auto &entry : description.toList()) {
-                const auto row = entry.toMap();
-                if (row.value("command").toString() == QStringLiteral("showTransferWindow"))
-                    return row.value("enabled");
-            }
-            return QVariant();
-        };
-        QCOMPARE(progressMenuEnabled(), QVariant(false));
-        for (const auto &control : {QStringLiteral("finderTransferProgressStop"), QStringLiteral("macClose"),
-             QStringLiteral("progressMenu"), QStringLiteral("finderTileTransferStop"), QStringLiteral("finderDestinationTransferStop"),
-             QStringLiteral("groupedDestination")}) {
-            const bool grouped = control == QStringLiteral("groupedDestination");
-            QVERIFY(filter->setProperty("grouping", grouped ? 1 : 0));
-            bool stopped = false;
-            bool openedFromMenu = false;
-            QTimer answer;
-            QObject::connect(&answer, &QTimer::timeout, &answer, [&] {
-                if (control == QStringLiteral("progressMenu") && !openedFromMenu) {
-                    if (!progressMenuEnabled().toBool())
-                        return;
-                    openedFromMenu = QMetaObject::invokeMethod(sourceWindow, "performFinderCommand",
-                        Q_ARG(QVariant, QStringLiteral("showTransferWindow")));
-                    if (!openedFromMenu)
-                        return;
-                }
-                const bool fromSource = control == QStringLiteral("finderTileTransferStop");
-                const bool fromDestination = grouped || control == QStringLiteral("finderDestinationTransferStop");
-                if (fromSource || fromDestination) {
-                    const QString buttonName = fromDestination ? QStringLiteral("finderDestinationTransferStop") : control;
-                    QList<QQuickItem *> pending{(fromSource ? sourceWindow : finder)->contentItem()};
-                    while (!pending.isEmpty()) {
-                        auto *item = pending.takeLast();
-                        if (item->objectName() == buttonName && item->isVisible()
-                            && sourceNative->transferProgress().contains(sourceNative->transferKey(sourceUrl))) {
-                            if (fromDestination) {
-                                const QDir targetDirectory(target);
-                                const auto flags = QDir::Dirs | QDir::NoDotAndDotDot;
-                                if (targetDirectory.entryList(flags | QDir::Hidden).isEmpty())
-                                    return;
-                                if (!targetDirectory.entryList(flags).isEmpty()
-                                    || QFileInfo::exists(targetDirectory.filePath("source")))
-                                    return;
-                            }
-                            answer.stop();
-                            stopped = QMetaObject::invokeMethod(item, "clicked");
-                            return;
-                        }
-                        pending.append(item->childItems());
-                    }
-                    return;
-                }
-                for (auto *widget : QApplication::topLevelWidgets()) {
-                    if (widget->objectName() != "finderTransferProgress" || !widget->isVisible()) continue;
-                    const auto buttonName = openedFromMenu ? QStringLiteral("finderTransferProgressStop") : control;
-                    auto *button = widget->findChild<QPushButton *>(buttonName);
-                    if (!button) continue;
-                    answer.stop();
-                    stopped = true;
-                    button->click();
-                    break;
-                }
-            });
-            answer.start(20);
-            QVERIFY2(!native->transferItems({sourceUrl}, targetUrl, Qt::CopyAction), qPrintable(control));
-            QVERIFY2(stopped, qPrintable(control));
-            if (control == QStringLiteral("progressMenu"))
-                QVERIFY(openedFromMenu);
-            QCOMPARE(progressMenuEnabled(), QVariant(false));
-            QVERIFY(native->transferProgress().isEmpty());
-            QVERIFY(native->transferPlaceholders().isEmpty());
-            QVERIFY(sourceNative->transferProgress().isEmpty());
-            QCOMPARE(sourceDirectory.entryList(QDir::Files).size(), 6000);
-            QVERIFY(QDir(target).entryList(QDir::AllEntries | QDir::NoDotAndDotDot | QDir::Hidden).isEmpty());
-        }
-    }
-
-    void integratedFinderSavesAndReopensSmartFolder() {
-        QTemporaryDir directory;
-        QVERIFY(directory.isValid());
-        const auto write = [&](const QString &name) {
-            QFile file(directory.filePath(name));
-            return file.open(QIODevice::WriteOnly) && file.write("fixture") == 7;
-        };
-        QVERIFY(write("match-first.txt"));
-        QVERIFY(write("other.txt"));
-        QVERIFY(write("match-image.png"));
-        QVERIFY(QDir(directory.path()).mkdir("nested"));
-        QVERIFY(write("nested/match-nested.txt"));
-        FinderHost host;
-        QVERIFY(host.open(directory.path(), false));
-        QQuickWindow *window = nullptr;
-        for (auto *candidate : QGuiApplication::allWindows())
-            if (candidate->isVisible() && candidate->objectName() == "finderWindow")
-                window = qobject_cast<QQuickWindow *>(candidate);
-        QVERIFY(window);
-        QVERIFY(QTest::qWaitForWindowExposed(window));
-        const auto item = [&](const char *property) {
-            const auto value = window->property(property);
-            return value.canConvert<QObject *>() ? value.value<QObject *>() : value.value<QJSValue>().toQObject();
-        };
-        const auto *previousTab = item("activeTab");
-        QVERIFY(QMetaObject::invokeMethod(window, "performFinderCommand", Q_ARG(QVariant, QStringLiteral("newSmartFolder"))));
-        QVERIFY(item("activeTab") && item("activeTab") != previousTab);
-        QVERIFY(window->property("searchExpanded").toBool());
-        QVERIFY(item("activeTab")->setProperty("searchText", QStringLiteral("match-")));
-        QVERIFY(item("activeTab")->setProperty("searchKind", 2));
-        QVERIFY(item("filteredModel")->setProperty("recursiveSearch", false));
-        QVERIFY(item("files"));
-        QTRY_COMPARE(item("files")->property("count").toInt(), 1);
-        auto *save = window->findChild<QQuickItem *>("finderSaveSmartFolder");
-        QVERIFY(save && save->isVisible());
-        const auto findDialog = []() -> MacFileDialog * {
-            for (auto *widget : QApplication::topLevelWidgets())
-                if (auto *dialog = dynamic_cast<MacFileDialog *>(widget); dialog && dialog->isVisible())
-                    return dialog;
-            return nullptr;
-        };
-        QTimer answer;
-        connect(&answer, &QTimer::timeout, &answer, [&] {
-            if (auto *dialog = findDialog()) {
-                answer.stop();
-                dialog->m_name->setText(QStringLiteral("Saved matches"));
-                dialog->accept();
-            }
-        });
-        answer.start(20);
-        QTimer::singleShot(5000, &answer, [&] {
-            if (auto *dialog = findDialog()) dialog->reject();
-        });
-        QVERIFY(QMetaObject::invokeMethod(save, "clicked"));
-        const QString saved = directory.filePath(QStringLiteral("Saved matches.savedSearch"));
-        QVERIFY(QFileInfo::exists(saved));
-        QVERIFY(write("match-second.txt"));
-        const auto *firstSearch = item("activeTab");
-        QVERIFY(QMetaObject::invokeMethod(window, "fileActivated",
-            Q_ARG(QVariant, QUrl::fromLocalFile(saved).toString())));
-        QVERIFY(item("activeTab") && item("activeTab") != firstSearch);
-        QCOMPARE(item("activeTab")->property("searchText").toString(), QStringLiteral("match-"));
-        QCOMPARE(item("activeTab")->property("searchKind").toInt(), 2);
-        QVERIFY(!item("filteredModel")->property("recursiveSearch").toBool());
-        QTRY_COMPARE(item("files")->property("count").toInt(), 2);
-    }
-
-    void integratedFinderRecursiveSearchCancelsStaleQueriesAndRestoresDirectory() {
-        QTemporaryDir directory;
-        QVERIFY(directory.isValid());
-        QVERIFY(QDir(directory.path()).mkpath("nested/level"));
-        for (const auto &name : {QString("literal[match]-root.txt"), QString("nested/level/literal[match].txt"), QString("nested/deep.txt")}) {
-            QFile file(directory.filePath(name));
-            QVERIFY(file.open(QIODevice::WriteOnly));
-            file.write("fixture");
-        }
-        FinderHost host;
-        QVERIFY(host.open(directory.path(), false));
-        QQuickWindow* window = nullptr;
-        for (auto* candidate : QGuiApplication::allWindows())
-            if (candidate->objectName() == "finderWindow" && candidate->property("desktopApplicationId").toString() == "builtin:finder")
-                if ((window = qobject_cast<QQuickWindow*>(candidate))) break;
-        QVERIFY(window);
-        QVERIFY(QTest::qWaitForWindowExposed(window));
-        auto object = [](const QVariant &value) -> QObject* {
-            return value.canConvert<QObject*>() ? value.value<QObject*>() : value.value<QJSValue>().toQObject();
-        };
-        auto* tab = object(window->property("activeTab"));
-        QVERIFY(tab);
-        auto* filter = qobject_cast<FileFilterModel*>(object(tab->property("filteredModel")));
-        QVERIFY(filter);
-        QVERIFY(tab->setProperty("searchText", "[match]"));
-        QTRY_VERIFY(!filter->searching());
-        QCOMPARE(filter->count(), 2);
-        QVERIFY(window->setProperty("searchExpanded", true));
-        auto *kind = window->findChild<QQuickItem *>("finderSearchKind");
-        QVERIFY(kind);
-        QTRY_VERIFY(kind->isVisible());
-        QVERIFY(QMetaObject::invokeMethod(kind, "clicked"));
-        QTRY_VERIFY(dynamic_cast<LiquidGlassMenu *>(QApplication::activePopupWidget()));
-        auto *popup = dynamic_cast<LiquidGlassMenu *>(QApplication::activePopupWidget());
-        QCOMPARE(popup->actions().size(), 9);
-        QVERIFY(popup->actions().constFirst()->isChecked());
-        popup->setActiveAction(popup->actions().at(1));
-        QTest::keyClick(popup, Qt::Key_Return);
-        QTRY_COMPARE(kind->property("currentIndex").toInt(), 1);
-        QVERIFY(QMetaObject::invokeMethod(kind, "activate", Q_ARG(QVariant, 0)));
-        QTRY_COMPARE(filter->count(), 2);
-        QVERIFY(!filter->searchIncomplete());
-        filter->setRecursiveSearch(false);
-        QTRY_COMPARE(filter->count(), 1);
-        filter->setRecursiveSearch(true);
-        QVERIFY(tab->setProperty("searchText", "old-query-no-result"));
-        QVERIFY(tab->setProperty("searchText", "deep"));
-        QTRY_VERIFY(!filter->searching());
-        QCOMPARE(filter->count(), 1);
-        QCOMPARE(filter->get(0, "fileName").toString(), QString("deep.txt"));
-        QVERIFY(tab->setProperty("searchText", ""));
-        QTRY_COMPARE(filter->count(), 2);
-        QVERIFY(!filter->searching());
-        QFile content(directory.filePath("content-only.txt"));
-        QVERIFY(content.open(QIODevice::WriteOnly));
-        content.write("fireglenworks");
-        QVERIFY(content.flush());
-        const QDateTime created = QDate(2024, 2, 29).startOfDay().addSecs(3600);
-        QVERIFY(content.setFileTime(created, QFileDevice::FileBirthTime));
-        QVERIFY(content.setFileTime(created.addDays(2), QFileDevice::FileModificationTime));
-        content.close();
-        QVERIFY(tab->setProperty("searchText", "fireglenworks"));
-        QTRY_VERIFY(!filter->searching());
-        QCOMPARE(filter->count(), 1);
-        QCOMPARE(filter->get(0, "fileName").toString(), QStringLiteral("content-only.txt"));
-
-        QVERIFY(tab->setProperty("searchText", "content fireglenworks"));
-        QTRY_VERIFY(!filter->searching());
-        QCOMPARE(filter->count(), 1);
-        QCOMPARE(filter->get(0, "fileName").toString(), QStringLiteral("content-only.txt"));
-
-        QVERIFY(tab->setProperty("searchText", "name:content AND content:fireglenworks"));
-        QTRY_VERIFY(!filter->searching());
-        QCOMPARE(filter->count(), 1);
-        QCOMPARE(filter->get(0, "fileName").toString(), QStringLiteral("content-only.txt"));
-
-        QVERIFY(tab->setProperty("searchText", "created:2024/02/29 NOT modified:2024-02-29 content:fireglenworks"));
-        QTRY_VERIFY(!filter->searching());
-        QCOMPARE(filter->count(), 1);
-        QCOMPARE(filter->get(0, "fileName").toString(), QStringLiteral("content-only.txt"));
-        QVERIFY(tab->setProperty("searchText", "modified:2024-02-29 name:content"));
-        QTRY_VERIFY(!filter->searching());
-        QCOMPARE(filter->count(), 0);
-        window->close();
-    }
-
-    void integratedFinderMenuDescriptionsFollowViewsAndFocusedEditor() {
-        QTemporaryDir directory;
-        QVERIFY(directory.isValid());
-        QFile file(directory.filePath("item.txt"));
-        QVERIFY(file.open(QIODevice::WriteOnly));
-        file.write("fixture");
-        file.close();
-        FinderHost host;
-        QVERIFY(host.open(directory.path(), false));
-        QQuickWindow* window = nullptr;
-        for (auto* candidate : QGuiApplication::allWindows())
-            if (candidate->objectName() == "finderWindow" && candidate->property("desktopApplicationId").toString() == "builtin:finder")
-                if ((window = qobject_cast<QQuickWindow*>(candidate))) break;
-        QVERIFY(window);
-        QVERIFY(QTest::qWaitForWindowExposed(window));
-        auto entries = [window](const QString &name) {
-            QVariant description;
-            if (!QMetaObject::invokeMethod(window, "finderMenuEntries", Q_RETURN_ARG(QVariant, description), Q_ARG(QVariant, name))) return QVariantList{};
-            return description.metaType() == QMetaType::fromType<QJSValue>() ? description.value<QJSValue>().toVariant().toList() : description.toList();
-        };
-        const auto views = entries("view");
-        QCOMPARE(views.front().toMap().value("text").toString(), QStringLiteral("图标视图\t⌘1"));
-        const auto sortMenu = std::find_if(views.cbegin(), views.cend(), [](const QVariant &item) {
-            return item.toMap().value("text").toString() == QStringLiteral("排序方式");
-        });
-        QVERIFY(sortMenu != views.cend());
-        QVERIFY(sortMenu->toMap().value("children").toList().size() > 3);
-        QVERIFY(window->property("sidebarShown").toBool());
-        QVERIFY(QMetaObject::invokeMethod(window, "performFinderCommand", Q_ARG(QVariant, QString("sidebar"))));
-        QVERIFY(!window->property("sidebarShown").toBool());
-        QTRY_COMPARE(window->property("sidebarBackdropWidth").toInt(), 0);
-        QVERIFY(QMetaObject::invokeMethod(window, "performFinderCommand", Q_ARG(QVariant, QString("sidebar"))));
-        QVERIFY(window->property("sidebarBackdropWidth").toInt() > 0);
-        const auto area = window->screen()->availableGeometry();
-        QCOMPARE(window->property("workArea").toRect(), area);
-        QVERIFY(area.contains(window->geometry()));
-        qInfo() << "Finder screen DPR" << window->devicePixelRatio() << "work area" << area;
-        const auto destinations = entries("go");
-        QVERIFY(std::any_of(destinations.cbegin(), destinations.cend(), [](const QVariant &item) {
-            return item.toMap().value("text").toString() == QStringLiteral("桌面\t⇧⌘D");
-        }));
-        QVERIFY(views.size() >= 4);
-        QCOMPARE(views[1].toMap().value("checked").toBool(), true);
-        QVERIFY(QMetaObject::invokeMethod(window, "performFinderCommand", Q_ARG(QVariant, QString("view:3"))));
-        QCOMPARE(entries("view")[3].toMap().value("checked").toBool(), true);
-        const auto files = entries("file");
-        auto open = std::find_if(files.cbegin(), files.cend(), [](const QVariant &entry) { return entry.toMap().value("command").toString() == "open"; });
-        QVERIFY(open != files.cend());
-        QVERIFY(!open->toMap().value("enabled").toBool());
-        const auto openWith = [&] {
-            for (const auto &entry : entries("file")) {
-                const auto row = entry.toMap();
-                if (row.value("text").toString() == QStringLiteral("打开方式"))
-                    return row;
-            }
-            return QVariantMap();
-        };
-        QVERIFY(!openWith().isEmpty());
-        QVERIFY(!openWith().value("enabled").toBool());
-        auto *browser = window->findChild<QQuickItem *>("fileBrowser");
-        auto *native = window->findChild<NativeShell *>();
-        QVERIFY(browser && native);
-        const QString fileUrl = QUrl::fromLocalFile(file.fileName()).toString();
-        QVERIFY(QMetaObject::invokeMethod(browser, "restoreFileSelection",
-            Q_ARG(QVariant, QStringList{fileUrl})));
-        QTRY_COMPARE(browser->property("selectedCount").toInt(), 1);
-        const auto selectedMenu = openWith();
-        QVERIFY(selectedMenu.value("enabled").toBool());
-        const auto children = selectedMenu.value("children").toList();
-        QVERIFY(!children.isEmpty());
-        QCOMPARE(children.last().toMap().value("command").toString(), QStringLiteral("openWith:"));
-        const auto handlers = native->openWithApplications(fileUrl);
-        for (const auto &item : handlers) {
-            const auto handler = item.toMap();
-            const QString command = QStringLiteral("openWith:") + handler.value("id").toString();
-            QVERIFY(std::any_of(children.cbegin(), children.cend(), [&](const QVariant &entry) {
-                return entry.toMap().value("command").toString() == command;
-            }));
-        }
-        qInfo() << "Windows Open With registrations for fixture" << handlers.size();
-        window->resize(window->minimumWidth(), window->height());
-        QVERIFY(window->setProperty("searchExpanded", true));
-        auto *editor = window->findChild<QQuickItem*>("searchInput");
-        auto *grid = window->findChild<QQuickItem*>("gridButton");
-        QVERIFY(editor);
-        QVERIFY(grid);
-        QTRY_VERIFY(editor->isVisible() && grid->isVisible());
-        const qreal regularSidebar = window->property("sidebarWidth").toReal();
-        QVERIFY(window->setProperty("sidebarWidth", int(ShellAppearance::number("finder.sidebar.maximumWidth"))));
-        QTRY_VERIFY(!grid->isVisible());
-        QTRY_VERIFY(editor->width() > 0
-            && editor->mapToScene(QPointF(editor->width(), 0)).x() <= window->width());
-        auto *toolbar = window->findChild<QQuickItem *>("finderToolbarLayout");
-        auto *browserStack = window->findChild<QQuickItem *>("finderBrowserStack");
-        auto *preview = window->findChild<QQuickItem *>("finderPreviewPane");
-        QVERIFY(toolbar && browserStack && preview);
-        QVERIFY(QMetaObject::invokeMethod(window, "performFinderCommand", Q_ARG(QVariant, QString("view:1"))));
-        window->resize(window->minimumWidth() + 12, window->height());
-        QVERIFY(window->setProperty("previewRequested", true));
-        QTRY_VERIFY(preview->isVisible());
-        QVERIFY(browserStack->width() >= ShellAppearance::number("finder.columns.width"));
-        QCOMPARE(browserStack->mapToScene(QPointF(browserStack->width(), 0)).x(),
-                 preview->mapToScene(QPointF()).x());
-        const auto previewMenuItem = [&] {
-            for (const auto &item : entries("view")) {
-                const auto row = item.toMap();
-                if (row.value("command").toString() == "preview")
-                    return row;
-            }
-            return QVariantMap();
-        };
-        QCOMPARE(previewMenuItem().value("text").toString(), QStringLiteral("隐藏预览\t⇧⌘P"));
-        QVERIFY(QMetaObject::invokeMethod(window, "performFinderCommand", Q_ARG(QVariant, QString("view:3"))));
-        QTRY_VERIFY(!preview->isVisible());
-        QVERIFY(!previewMenuItem().value("enabled").toBool());
-        QCOMPARE(previewMenuItem().value("text").toString(), QStringLiteral("显示预览\t⇧⌘P"));
-        QVERIFY(QMetaObject::invokeMethod(window, "performFinderCommand", Q_ARG(QVariant, QString("view:1"))));
-        QTRY_VERIFY(preview->isVisible());
-        QTRY_VERIFY(editor->mapToScene(QPointF(editor->width(), 0)).x()
-                    <= toolbar->mapToScene(QPointF(toolbar->width(), 0)).x());
-        QVERIFY(window->setProperty("sidebarWidth", int(regularSidebar)));
-        QTRY_VERIFY(grid->isVisible());
-        QVERIFY(editor->setProperty("text", "draft"));
-        editor->forceActiveFocus();
-        QVERIFY(QMetaObject::invokeMethod(editor, "selectAll"));
-        QVERIFY(QMetaObject::invokeMethod(window, "performFinderCommand", Q_ARG(QVariant, QString("copy"))));
-        QCOMPARE(QApplication::clipboard()->text(), QString("draft"));
-    }
-
-    void integratedFinderFileMenuCopiesPathsAndReplacesWindow() {
-        QTemporaryDir directory;
-        QVERIFY(directory.isValid());
-        QVERIFY(QDir(directory.path()).mkdir("child"));
-        FinderHost host;
-        QVERIFY(host.open(directory.path(), false));
-        const auto mainWindows = [] {
-            QList<QQuickWindow *> windows;
-            for (auto *candidate : QGuiApplication::allWindows())
-                if (candidate->isVisible() && candidate->objectName() == "finderWindow")
-                    if (auto *window = qobject_cast<QQuickWindow *>(candidate))
-                        windows.append(window);
-            return windows;
-        };
-        QCOMPARE(mainWindows().size(), 1);
-        QPointer<QQuickWindow> original = mainWindows().first();
-        QVERIFY(QTest::qWaitForWindowExposed(original));
-        auto *browser = original->findChild<QQuickItem *>("fileBrowser");
-        QVERIFY(browser);
-        QTRY_COMPARE(browser->property("count").toInt(), 1);
-        browser->forceActiveFocus();
-        QTest::keyClick(original, Qt::Key_Home);
-        QCOMPARE(browser->property("selectedCount").toInt(), 1);
-
-#ifdef Q_OS_WIN
-        IDataObject *clipboard = nullptr;
-        QVERIFY(SUCCEEDED(OleGetClipboard(&clipboard)));
-        const auto restoreClipboard = qScopeGuard([clipboard] {
-            OleSetClipboard(clipboard);
-            if (clipboard) clipboard->Release();
-        });
-#endif
-        const auto command = [](QQuickWindow *window, const QString &name) {
-            const QVariant argument(name);
-            return QMetaObject::invokeMethod(window, "performFinderCommand", Q_ARG(QVariant, argument));
-        };
-        const auto child = directory.filePath("child");
-        QVERIFY(command(original, QStringLiteral("copyPath")));
-        QCOMPARE(QApplication::clipboard()->text().compare(QDir::toNativeSeparators(child), Qt::CaseInsensitive), 0);
-        QVERIFY(command(original, QStringLiteral("openReplacingWindow")));
-        QTRY_VERIFY(original.isNull());
-        QCOMPARE(mainWindows().size(), 1);
-        auto *replacement = mainWindows().first();
-        QCOMPARE(replacement->title(), QStringLiteral("child"));
-        QVERIFY(command(replacement, QStringLiteral("parentInWindow")));
-        QCOMPARE(mainWindows().size(), 2);
-        QVERIFY(command(replacement, QStringLiteral("minimizeAll")));
-        for (const auto *window : mainWindows())
-            QCOMPARE(window->visibility(), QWindow::Minimized);
-        QVERIFY(command(replacement, QStringLiteral("closeAll")));
-        QTRY_VERIFY(mainWindows().isEmpty());
-    }
-
-    void integratedFinderInfoAndWindowMenuKeepOwnershipAndTargets() {
-        QTemporaryDir directory;
-        QVERIFY(directory.isValid());
-        QFile file(directory.filePath("subject.txt"));
-        QVERIFY(file.open(QIODevice::WriteOnly)); file.write("fixture"); file.close();
-        FinderHost host;
-        auto* manager = host.findChild<WindowManager*>();
-        QVERIFY(manager);
-        QVERIFY(host.open(directory.path(), false));
-        QVERIFY(host.open(directory.path(), false));
-        QList<QPointer<QQuickWindow>> mains;
-        for (auto* candidate : QGuiApplication::allWindows())
-            if (candidate->objectName() == "finderWindow" && candidate->property("desktopApplicationId").toString() == "builtin:finder")
-                mains.append(qobject_cast<QQuickWindow*>(candidate));
-        QCOMPARE(mains.size(), 2);
-        QPointer<QQuickWindow> first = mains.first();
-        QPointer<QQuickWindow> second = mains.last();
-        QVERIFY(QTest::qWaitForWindowExposed(first));
-        QCOMPARE(manager->windowMenuEntries(first).size(), 2);
-        QPointer<QQuickWindow> info = first->findChild<QQuickWindow*>("fileInfoWindow");
-        QVERIFY(info);
-        const QVariant fileUrl = QUrl::fromLocalFile(file.fileName()).toString();
-        QVERIFY(QMetaObject::invokeMethod(info, "showFile", Q_ARG(QVariant, fileUrl)));
-        QVERIFY(QTest::qWaitForWindowExposed(info));
-        const auto area = first->screen()->availableGeometry();
-        QVERIFY(area.contains(info->geometry()));
-        QVERIFY(QMetaObject::invokeMethod(info, "toggleExpanded"));
-        QVERIFY(area.contains(info->geometry()));
-        QCOMPARE(info->property("desktopApplicationId").toString(), QString("builtin:finder"));
-        const QString token = info->property("desktopFinderWindowToken").toString();
-        QVERIFY(!token.isEmpty());
-        const auto entries = manager->windowMenuEntries(info);
-        QCOMPARE(entries.size(), 3);
-        int checked = 0;
-        for (const auto& entry : entries) if (entry.toMap().value("checked").toBool()) {
-            ++checked;
-            QCOMPARE(entry.toMap().value("command").toString(), "window:" + token);
-        }
-        QCOMPARE(checked, 1);
-        auto* editor = info->findChild<QQuickItem*>("infoNameInput");
-        QVERIFY(editor);
-        QVERIFY(editor->setProperty("text", "info-draft"));
-        editor->forceActiveFocus();
-        QVERIFY(QMetaObject::invokeMethod(editor, "selectAll"));
-        QVERIFY(QMetaObject::invokeMethod(info, "performFinderCommand", Q_ARG(QVariant, QString("copy"))));
-        QCOMPARE(QApplication::clipboard()->text(), QString("info-draft"));
-        info->showMinimized();
-        QTRY_COMPARE(info->visibility(), QWindow::Minimized);
-        QVERIFY(manager->activateWindow(token));
-        QTRY_VERIFY(info->visibility() != QWindow::Minimized);
-        info->hide();
-        QCOMPARE(manager->windowMenuEntries(first).size(), 2);
-        QVERIFY(!manager->activateWindow(token));
-        QVERIFY(QMetaObject::invokeMethod(info, "showFile", Q_ARG(QVariant, fileUrl)));
-        first->close();
-        QTRY_VERIFY(first.isNull());
-        QTRY_VERIFY(info.isNull());
-        QVERIFY(!manager->activateWindow(token));
-        QCOMPARE(manager->windowMenuEntries(second).size(), 1);
-        QVERIFY(second && second->isVisible());
-    }
-
-    void integratedFinderGroupingKeepsRealIndicesAndSelectedPath() {
-        QTemporaryDir directory;
-        QVERIFY(directory.isValid());
-        QVERIFY(QDir(directory.path()).mkdir("folder"));
-        for (const auto &name : {QString("a.txt"), QString("b.pdf"), QString("c.png")}) {
-            QFile file(directory.filePath(name));
-            QVERIFY(file.open(QIODevice::WriteOnly));
-            file.write("fixture");
-        }
-        FinderHost host;
-        QVERIFY(host.open(directory.path(), false));
-        QQuickWindow* window = nullptr;
-        for (auto* candidate : QGuiApplication::allWindows())
-            if (candidate->objectName() == "finderWindow" && candidate->property("desktopApplicationId").toString() == "builtin:finder")
-                if ((window = qobject_cast<QQuickWindow*>(candidate))) break;
-        QVERIFY(window);
-        QVERIFY(QTest::qWaitForWindowExposed(window));
-        auto object = [](const QVariant &value) -> QObject* {
-            return value.canConvert<QObject*>() ? value.value<QObject*>() : value.value<QJSValue>().toQObject();
-        };
-        auto* tab = object(window->property("activeTab"));
-        QVERIFY(tab);
-        auto* filter = qobject_cast<FileFilterModel*>(object(tab->property("filteredModel")));
-        auto* browser = qobject_cast<QQuickItem*>(object(tab->property("browser")));
-        QVERIFY(filter);
-        QVERIFY(browser);
-        QTRY_COMPARE(filter->count(), 4);
-        browser->forceActiveFocus();
-        QTest::keyClick(window, Qt::Key_Home);
-        const auto selected = browser->property("selectedPath").toString();
-        filter->setGrouping(1);
-        QTRY_COMPARE(browser->property("selectedPath").toString(), selected);
-        auto rows = filter->groupGridRows(2);
-        QSet<int> indices;
-        int headers = 0;
-        for (const auto &value : rows) {
-            const auto row = value.toMap();
-            if (row.contains("header")) ++headers;
-            for (const auto &index : row.value("indices").toList()) {
-                QVERIFY(!indices.contains(index.toInt()));
-                indices.insert(index.toInt());
-            }
-        }
-        QCOMPARE(headers, 3);
-        QCOMPARE(indices.size(), 4);
-        QCOMPARE(filter->count(), 4);
-        QVERIFY(browser->setProperty("viewMode", 0));
-        auto* grid = browser->findChild<QQuickItem*>("groupedFileGrid");
-        QVERIFY(grid);
-        QTRY_VERIFY(grid->isVisible());
-        QTRY_COMPARE(grid->property("count").toInt(), rows.size());
-        filter->setGrouping(2);
-        QTRY_COMPARE(browser->property("selectedPath").toString(), selected);
-        filter->setGrouping(0);
-        QTRY_COMPARE(browser->property("selectedPath").toString(), selected);
     }
 
     void customSaveRollsBackOnCatalogFailure() {
@@ -14653,10 +14056,10 @@ private slots:
                 && GetWindow(reinterpret_cast<HWND>(settingsDialog->winId()), GW_OWNER) != reinterpret_cast<HWND>(owner->winId());
 #endif
             auto* entry = settingsDialog->findChild<QPushButton*>("customWidgetEditor");
-            auto* colorMode = settingsDialog->findChild<QComboBox*>("colorMode");
+            auto* colorMode = settingsDialog->findChild<QComboBox*>("shell/theme");
             foundEntry = entry && colorMode;
             if (!foundEntry) { settingsDialog->reject(); return; }
-            colorMode->setCurrentIndex(colorMode->findData(!originalDarkMode));
+            colorMode->setCurrentIndex(colorMode->findData(int(!originalDarkMode)));
             settingsDialog->grab().save("artifacts/settings-custom-widget-entry.png");
             entry->click();
             auto* editor = dynamic_cast<WidgetEditorDialog*>(activeTestDialog());
@@ -14679,7 +14082,7 @@ private slots:
             }
             QTimer::singleShot(0, settingsDialog, [&, settingsDialog, colorMode] {
                 returnedToSettings = activeTestDialog() == settingsDialog
-                    && colorMode->currentData().toBool() != originalDarkMode;
+                    && colorMode->currentData().toInt() == int(!originalDarkMode);
                 settingsDialog->reject();
             });
         });
@@ -16129,6 +15532,64 @@ private slots:
         QCOMPARE(AppSettings().value("material/opacity").toFloat(), 0.6f);
     }
 
+    void materialProfilesPersistIndependentlyAndReset() {
+        using Style = LiquidGlassStyle::Style;
+        AppSettings().setValue("material/blurRadius", 3.5);
+        QtGlassFlowScene liveSurface;
+        bool finished = false;
+        QTimer::singleShot(0, &liveSurface, [&] {
+            auto* dialog = qobject_cast<QDialog*>(activeTestDialog());
+            QVERIFY(dialog);
+            const auto close = qScopeGuard([dialog] { dialog->reject(); });
+            auto* style = dialog->findChild<QComboBox*>("materialStyle");
+            auto* blur = dialog->findChild<QDoubleSpinBox*>("materialBlurRadius");
+            auto* saturation = dialog->findChild<QDoubleSpinBox*>("materialSaturation");
+            auto* frost = dialog->findChild<QDoubleSpinBox*>("materialFrost");
+            auto* edge = dialog->findChild<QDoubleSpinBox*>("materialEdge");
+            auto* reset = dialog->findChild<QPushButton*>("resetMaterial");
+            QVERIFY(style && blur && saturation && frost && edge && reset);
+            const int liquid = style->findData(LiquidGlassStyle::styleIndex(Style::LiquidGlass));
+            const int frosted = style->findData(LiquidGlassStyle::styleIndex(Style::Ios18Blur));
+            QVERIFY(liquid >= 0 && frosted >= 0);
+            QCOMPARE(style->currentIndex(), liquid);
+            QCOMPARE(blur->value(), 3.5);
+            style->setCurrentIndex(frosted);
+            QCOMPARE(blur->value(), double(QtGlassFlowScene::styleParameters(Style::Ios18Blur, false).blurRadius));
+            blur->setValue(15);
+            saturation->setValue(62);
+            frost->setValue(31);
+            edge->setValue(19);
+            QCOMPARE(liveSurface.m_frost, 0.31f);
+            QCOMPARE(liveSurface.m_hairline, 0.19f);
+            style->setCurrentIndex(liquid);
+            QCOMPARE(blur->value(), 3.5);
+            saturation->setValue(142);
+            edge->setValue(155);
+            QCOMPARE(liveSurface.m_highlightStrength, 1.55f);
+            style->setCurrentIndex(frosted);
+            QCOMPARE(blur->value(), 15.0);
+            QCOMPARE(saturation->value(), 62.0);
+            QCOMPARE(frost->value(), 31.0);
+            QCOMPARE(edge->value(), 19.0);
+            QtGlassFlowScene reopened;
+            QCOMPARE(reopened.m_saturation, 0.62f);
+            QCOMPARE(reopened.m_frost, 0.31f);
+            reset->click();
+            const auto defaults = QtGlassFlowScene::savedMaterialConfiguration(false).parameters;
+            QVERIFY(!defaults.saturation && !defaults.frost && !defaults.edge);
+            style->setCurrentIndex(liquid);
+            QCOMPARE(blur->value(), 3.5);
+            QCOMPARE(saturation->value(), 142.0);
+            QCOMPARE(edge->value(), 155.0);
+            finished = true;
+        });
+        DesktopWidget::showSettingsDialog();
+        QVERIFY(finished);
+        QtGlassFlowScene reopened;
+        QCOMPARE(reopened.m_saturation, 1.42f);
+        QCOMPARE(reopened.m_highlightStrength, 1.55f);
+    }
+
     void liquidGlassTransparencySliderAppliesAndPersists() {
         DesktopWidget widget(nullptr, DesktopWidget::CardKind::Clock, false);
         WidgetLibraryDialog gallery;
@@ -16268,6 +15729,53 @@ private slots:
             scene.setSpotlightCompositionEnabled(false);
             scene.applyMaterialConfiguration({Style::Ios18Blur, .4f, params});
         }
+    }
+
+    void desktopMenusAndBannersUseFrostedMaterial() {
+        AppSettings().setValue("material/style", int(LiquidGlassStyle::Style::Ios18Blur));
+        auto *preferences = ShellPreferences::instance();
+        QVERIFY(preferences->setValue("shell/bar/enabled", false));
+        QVERIFY(preferences->setValue("shell/dock/enabled", false));
+        QVERIFY(preferences->setValue("shell/notifications/banner", true));
+        QVERIFY(preferences->setValue("shell/notifications/sound", false));
+
+        QWidget owner;
+        auto *menu = LiquidGlassMenu::reusable(&owner, QStringLiteral("frosted"));
+        QVERIFY(menu);
+        menu->addAction(QStringLiteral("打开"));
+        const auto *screen = QGuiApplication::primaryScreen();
+        menu->popup(screen->availableGeometry().center());
+        auto *surface = menu->findChild<QtGlassFlowScene*>();
+        QVERIFY(surface);
+        QTRY_VERIFY(surface->hasCompleteFrame());
+        QTRY_VERIFY(surface->glassPresentationOpacity() > .99);
+        QCOMPARE(surface->materialStyle(), LiquidGlassStyle::Style::Ios18Blur);
+        menu->hide();
+
+        const auto findScene = [](const QString &name) -> QtGlassFlowScene* {
+            for (auto *widget : QApplication::topLevelWidgets())
+                if (widget->isVisible() && widget->objectName() == name)
+                    return qobject_cast<QtGlassFlowScene*>(widget);
+            return nullptr;
+        };
+        const QString closingFrame = QStringLiteral("glassMenuClosingFrame");
+        QVERIFY(findScene(closingFrame));
+        QCOMPARE(findScene(closingFrame)->materialStyle(), surface->materialStyle());
+        LiquidGlassMenu::dismissHostedBy(&owner);
+        QVERIFY(!findScene(closingFrame));
+
+        DesktopController controller(nullptr, false);
+        controller.notifications()->post(QStringLiteral("Frosted"), QStringLiteral("Banner"));
+        const QString banner = QStringLiteral("desktopNotificationBanner");
+        QTRY_VERIFY(findScene(banner));
+        QCOMPARE(findScene(banner)->materialStyle(), LiquidGlassStyle::Style::Ios18Blur);
+
+        controller.dispatch(QStringLiteral("aboutComputer"));
+        auto *about = findScene(QStringLiteral("desktopComputerInfo"));
+        QVERIFY(about);
+        QTRY_VERIFY(about->hasCompleteFrame());
+        QCOMPARE(about->materialStyle(), LiquidGlassStyle::Style::Ios18Blur);
+        QVERIFY(about->glassFootprint().contains(about->rect().center()));
     }
 
     void settingsSidebarRoutesFrostedMaterialThroughSharedScene() {
@@ -16525,8 +16033,8 @@ private slots:
 
     void countdownGalleryFiltersAndKeepsGridScale() {
         WidgetLibraryDialog gallery;
-        QCOMPARE(gallery.m_navButtons.size(), 8);
-        QVERIFY(gallery.m_navButtons.last()->isHidden());
+        QCOMPARE(gallery.m_navButtons.size(), 9);
+        QVERIFY(gallery.m_navButtons.at(7)->isHidden());
         gallery.selectCategory(6);
         int shown = 0;
         for (auto* tile : gallery.m_tiles) {
@@ -16550,6 +16058,107 @@ private slots:
             QCOMPARE(wide.height(), compactSize.height());
             QCOMPARE(wide.width(), compactSize.width() * 2 + WidgetGeometry::gridGapForArea({}, scale));
         }
+    }
+
+    void systemResourceWidgetsUseTheirOwnCategoryAndPersist() {
+        constexpr auto kind = DesktopWidget::CardKind::SystemResources;
+        auto* gallery = DesktopWidget::widgetLibrary();
+        auto* category = gallery->m_navButtons.last();
+        QCOMPARE(category->text(), QStringLiteral("系统监视"));
+        QVERIFY(!category->isHidden());
+        QVERIFY(!category->icon().pixmap(QSize(27, 27)).isNull());
+        category->click();
+
+        using Kind = DesktopWidget::CardKind;
+        QHash<int, QSet<int>> variants;
+        for (auto* tile : gallery->m_tiles) {
+            if (!tile->isHidden())
+                variants[tile->property("tileKind").toInt()].insert(tile->property("tileVariant").toInt());
+        }
+        const std::array<Kind, 6> monitors{kind, Kind::CpuMonitor, Kind::GpuMonitor,
+            Kind::TemperatureMonitor, Kind::NetworkMonitor, Kind::DiskMonitor};
+        QCOMPARE(variants.size(), qsizetype(monitors.size()));
+        const std::array<QSize, 3> expected{QSize(164, 164), QSize(344, 164), QSize(344, 344)};
+        for (const auto monitor : monitors) {
+            QCOMPARE(variants.value(int(monitor)), (QSet<int>{0, 1, 2}));
+            for (int variant = 0; variant < 3; ++variant) {
+                const QSize size = WidgetGeometry::gridWidgetSize(monitor, variant, 164, 16);
+                QCOMPARE(size, expected[variant]);
+                const QImage preview = DesktopWidget::renderPreview(monitor, variant, size, 2.,
+                    DesktopWidget::PreviewSurface::GalleryGlass);
+                QCOMPARE(preview.size(), size * 2);
+                QVERIFY(preview.pixelColor(preview.rect().center()).alpha() > 0);
+                if (monitor == kind)
+                    QVERIFY(preview.save(QStringLiteral("artifacts/system-resource-card-%1.png").arg(variant)));
+            }
+        }
+
+        const std::unique_ptr<DesktopWidget> canvas(DesktopWidget::createSidebarWidget(
+            nullptr, kind, QStringLiteral("resource-sample-canvas"), 1, {}));
+        QVERIFY(canvas);
+        const auto cpuInk = [&] {
+            QImage image(expected[1], QImage::Format_ARGB32_Premultiplied);
+            image.fill(Qt::transparent);
+            QPainter painter(&image);
+            canvas->paintSidebar(painter, QRectF(image.rect()));
+            painter.end();
+            return image.copy(12, 55, 105, 39);
+        };
+        const QImage emptyCpu = cpuInk();
+        auto* screen = QGuiApplication::primaryScreen();
+        QVERIFY(screen);
+        gallery->notifyWidgetDropped(int(kind) * 100 + 1, screen->availableGeometry().center());
+        QCOMPARE(DesktopWidget::desktopInstances().size(), 1);
+        QString instance;
+        {
+            const std::unique_ptr<DesktopWidget> desktop(DesktopWidget::desktopInstances().first());
+            QCOMPARE(desktop->cardKind(), kind);
+            QCOMPARE(desktop->cardVariant(), 1);
+            QTRY_VERIFY_WITH_TIMEOUT(cpuInk() != emptyCpu, 6500);
+            desktop->setResourceStyle(1, true);
+            auto* motion = desktop->m_resourceStyleMotion.get();
+            QVERIFY(motion && motion->state() == QAbstractAnimation::Running);
+            motion->setCurrentTime(motion->duration() / 2);
+            const auto from = desktop->m_resourceStyleWeights;
+            QVERIFY(from[0] > 0 && from[1] > 0);
+            desktop->setResourceStyle(2, true);
+            QCOMPARE(desktop->m_resourceStyleWeights, from);
+            motion->setCurrentTime(motion->duration());
+            QCOMPARE(desktop->m_resourceStyleWeights, SystemResourceCard::styleWeights(2));
+            desktop->saveConfiguration();
+            instance = desktop->instanceId();
+            desktop->hide();
+            QCOMPARE(cpuInk(), emptyCpu);
+        }
+        const auto restored = DesktopWidget::restoreWidgets();
+        const auto deleteRestored = qScopeGuard([&] { qDeleteAll(restored); });
+        QCOMPARE(restored.size(), 1);
+        QCOMPARE(restored.first()->cardKind(), kind);
+        QCOMPARE(restored.first()->cardVariant(), 1);
+        QCOMPARE(restored.first()->instanceId(), instance);
+        QCOMPARE(restored.first()->resourceStyle(), 2);
+
+        NotificationStore store;
+        NotificationPanel sidebar(&store, {});
+        sidebar.open(screen);
+        sidebar.addLibraryWidget(int(kind) * 100 + 2, {}, {});
+        QVERIFY(!sidebar.m_cards.isEmpty());
+        const auto* source = sidebar.m_cards.last().source.data();
+        QVERIFY(source);
+        QVERIFY(source->isSidebarOnly());
+        QCOMPARE(source->cardKind(), kind);
+        QCOMPARE(source->cardVariant(), 2);
+        for (const auto monitor : monitors) {
+            if (monitor == kind)
+                continue;
+            sidebar.addLibraryWidget(int(monitor) * 100 + 1, {}, {});
+            const auto* single = sidebar.m_cards.last().source.data();
+            QVERIFY(single && single->isSidebarOnly());
+            QCOMPARE(single->cardKind(), monitor);
+            QCOMPARE(single->cardVariant(), 1);
+            QCOMPARE(DesktopWidget::kindFromName(DesktopWidget::kindName(monitor)), monitor);
+        }
+        sidebar.hide();
     }
 
     void musicAndCountdownVisualReview() {
@@ -16877,9 +16486,9 @@ private slots:
                     return;
                 auto close = qScopeGuard([dialog] { if (dialog->isVisible()) dialog->reject(); });
                 auto* mode = dialog->findChild<QComboBox*>("colorMode");
-                foundControl = mode && mode->count() == 2;
+                foundControl = mode != nullptr;
                 if (foundControl)
-                    mode->setCurrentIndex(mode->findData(step == 0));
+                    mode->setCurrentIndex(mode->findData(int(step == 0)));
                 QCOMPARE(card.darkModeEnabled(), step == 0);
                 QCOMPARE(AppSettings().value("appearance/darkMode").toBool(), step == 0);
                 if (foundControl && step != 1)
@@ -17197,6 +16806,31 @@ private slots:
         QCOMPARE(forecast.m_weatherDays.size(), 2);
         QCOMPARE(forecast.m_weatherDays.at(1).code, 7);
         QCOMPARE(forecast.m_weatherDays.at(1).label, QStringLiteral("周三"));
+
+        auto* sun = new FakeReply(
+            "<p class=\"sun sunDown\"><i></i>\n<span>日落 16:49</span></p>"
+            "<p class=\"sun sunUp\"><i></i>\n<span>日出 07:21</span></p>", &forecast);
+        sun->setProperty("weatherSerial", forecast.m_weatherReplySerial);
+        sun->setProperty("weatherHourly", true);
+        forecast.handleWeatherReply(sun);
+        QCOMPARE(forecast.m_weatherSunrise, QTime(7, 21));
+        QCOMPARE(forecast.m_weatherSunset, QTime(16, 49));
+
+        const auto kind = DesktopWidget::CardKind::Weather;
+        QSet<int> weatherVariants;
+        for (auto* tile : DesktopWidget::widgetLibrary()->m_tiles)
+            if (tile->property("tileKind").toInt() == int(kind))
+                weatherVariants.insert(tile->property("tileVariant").toInt());
+        QCOMPARE(weatherVariants, (QSet<int>{0, 1, 2, 3, 4, 5, 6}));
+        QList<QImage> previews;
+        for (int variant : {3, 4, 5, 6}) {
+            const QSize size = WidgetGeometry::gridWidgetSize(kind, variant, 164, 16);
+            QCOMPARE(size, variant == 3 ? QSize(164, 344) : QSize(164, 164));
+            const QImage image = DesktopWidget::renderPreview(kind, variant, size, 1);
+            QCOMPARE(image.size(), size);
+            QVERIFY(!previews.contains(image));
+            previews.append(image);
+        }
 
         const QVector<DesktopWidget::WeatherHour> hours = {
             {QStringLiteral("11时"), QStringLiteral("30"), 1},
@@ -17687,6 +17321,28 @@ private slots:
         // 图库添加与桌面拖动共用落点计算，隐藏的旧卡片不占位。
         QVERIFY(weather.placeAtDesktopPoint(requested + QPoint(weather.width() / 2, weather.height() / 2)));
         QCOMPARE(weather.geometry(), expected);
+    }
+
+    void firstRunWizardReversesFromDisplayedPagePositions() {
+        FirstRunWizard wizard;
+        auto* next = wizard.findChild<QPushButton*>(QStringLiteral("continueButton"));
+        const auto backs = wizard.findChildren<QPushButton*>(QStringLiteral("backButton"));
+        QVERIFY(next && backs.size() == 2);
+        wizard.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&wizard));
+        next->click();
+        auto* back = backs.first();
+        QVERIFY(back->isVisible());
+        const auto groups = wizard.findChildren<QParallelAnimationGroup*>();
+        QVERIFY(!groups.isEmpty());
+        auto* forward = groups.last();
+        forward->setCurrentTime(90);
+        const QPoint displayed = next->mapTo(&wizard, QPoint());
+        back->click();
+        QCOMPARE(next->mapTo(&wizard, QPoint()), displayed);
+        QCOMPARE(forward->state(), QAbstractAnimation::Stopped);
+        QTRY_VERIFY(!back->isVisible());
+        QVERIFY(next->isVisible());
     }
 
     void firstRunWizardPersistsSelections() {
@@ -18301,6 +17957,12 @@ private slots:
         const auto excludedFrame = DesktopCapture::grab(glass.geometry(), 1, glass.winId());
         QVERIFY(!excludedFrame.image.isNull());
         QVERIFY(!excludedFrame.valid.contains(excludedFrame.image.rect().center()));
+        bool toolCompleted = false;
+        QImage toolImage;
+        DesktopCapture::requestWindowImage(tool.winId(), NativeWindows::visibleFrameBounds(tool.winId()), this,
+            [&](QImage image) { toolImage = std::move(image); toolCompleted = true; });
+        QTRY_VERIFY(toolCompleted);
+        QVERIFY(toolImage.isNull());
         tool.hide();
         QTest::qWait(50);
         // 隐藏工具窗口后，普通窗口仍应提供实时有效像素。
@@ -18342,6 +18004,19 @@ private slots:
         const auto recomposed = DesktopCapture::grab(glass.geometry(), 1, glass.winId());
         QVERIFY(recomposed.valid.contains(sample));
         QVERIFY(recomposed.image.pixelColor(sample).red() > 170);
+
+        WId closed = 0;
+        {
+            ColorWindow closing;
+            closed = closing.winId();
+        }
+        QVERIFY(!IsWindow(reinterpret_cast<HWND>(closed)));
+        bool closedCompleted = false;
+        QImage closedImage;
+        DesktopCapture::requestWindowImage(closed, QRect(0, 0, 100, 100), this,
+            [&](QImage image) { closedImage = std::move(image); closedCompleted = true; });
+        QTRY_VERIFY(closedCompleted);
+        QVERIFY(closedImage.isNull());
         QCOMPARE(captureFirstChanceExceptions.load(), 0);
 #else
         QSKIP("Requires Windows Graphics Capture");
@@ -18424,6 +18099,9 @@ private slots:
         TestGlass glass;
         // 隔离场景调度与捕获回调，验证静态卡片拖动时能独立按交互频率绘制。
         glass.setDesktopCaptureEnabled(false);
+        QImage backdrop(glass.size(), QImage::Format_ARGB32_Premultiplied);
+        backdrop.fill(QColor(68, 99, 146));
+        glass.setBackgroundImage(backdrop);
         glass.move(QGuiApplication::primaryScreen()->availableGeometry().center()
                    - QPoint(glass.width() / 2, glass.height() / 2));
         glass.show();
@@ -18754,27 +18432,1938 @@ private slots:
         DesktopWidget::setGlobalFontSmoothing(2);
     }
 
+    void sbixUsesReferenceStrikeOrderAndRendersColorGlyphRuns() {
+        QFile fixture(QStringLiteral(":/fonts/sfns-menu.ttf"));
+        QVERIFY(fixture.open(QIODevice::ReadOnly));
+        const auto original = fixture.readAll();
+        const QRawFont source(original, 16, QFont::PreferNoHinting);
+        QVERIFY(source.isValid());
+        const auto indexes = source.glyphIndexesForString(QStringLiteral("ABCD"));
+        QCOMPARE(indexes.size(), 4);
+        const auto maxp = source.fontTable("maxp");
+        QVERIFY(maxp.size() >= 6);
+        const auto glyphCount = qFromBigEndian<quint16>(maxp.constData() + 4);
+        const auto write16 = [](QByteArray& bytes, qsizetype at, quint16 value) {
+            qToBigEndian(value, bytes.data() + at);
+        };
+        const auto write32 = [](QByteArray& bytes, qsizetype at, quint32 value) {
+            qToBigEndian(value, bytes.data() + at);
+        };
+        const auto makeStrike = [&](int ppem, int ppi, QColor left, QColor right) {
+            QImage pixels(2, 2, QImage::Format_ARGB32);
+            pixels.fill(left);
+            pixels.setPixelColor(1, 0, right);
+            pixels.setPixelColor(1, 1, right);
+            QByteArray bitmap(8, '\0');
+            write16(bitmap, 2, quint16(-1));
+            bitmap.replace(4, 4, "png ");
+            QBuffer buffer(&bitmap);
+            buffer.open(QIODevice::Append);
+            if (!pixels.save(&buffer, "PNG"))
+                return QByteArray();
+            buffer.close();
+            QByteArray alias(10, '\0');
+            alias.replace(4, 4, "dupe");
+            write16(alias, 8, quint16(indexes[0]));
+            QByteArray flip = alias;
+            flip.replace(4, 4, "flip");
+
+            QByteArray strike(4 + 4 * (glyphCount + 1), '\0');
+            write16(strike, 0, quint16(ppem));
+            write16(strike, 2, quint16(ppi));
+            for (int i = 0; i < glyphCount; ++i) {
+                write32(strike, 4 + 4 * i, quint32(strike.size()));
+                if (quint32(i) == indexes[0])
+                    strike += bitmap;
+                if (quint32(i) == indexes[1])
+                    strike += alias;
+                if (quint32(i) == indexes[2])
+                    strike += flip;
+            }
+            write32(strike, 4 + 4 * glyphCount, quint32(strike.size()));
+            return strike;
+        };
+        const auto smallStrike = makeStrike(8, 72, Qt::green, Qt::blue);
+        const auto largeStrike = makeStrike(8, 144, Qt::red, Qt::blue);
+        QVERIFY(!smallStrike.isEmpty() && !largeStrike.isEmpty());
+        QByteArray sbix(16, '\0');
+        write16(sbix, 0, 1);
+        write16(sbix, 2, 1);
+        write32(sbix, 4, 2);
+        write32(sbix, 8, quint32(sbix.size()));
+        sbix += smallStrike;
+        write32(sbix, 12, quint32(sbix.size()));
+        sbix += largeStrike;
+
+        QCOMPARE(Sbix::readGlyph(sbix, glyphCount, indexes[0], 8.4).image.pixelColor(0, 0), QColor(Qt::green));
+        QCOMPARE(Sbix::readGlyph(sbix, glyphCount, indexes[1], 8.5).image.pixelColor(0, 0), QColor(Qt::red));
+        QCOMPARE(Sbix::readGlyph(sbix, glyphCount, indexes[2], 20).image.pixelColor(0, 0), QColor(Qt::blue));
+        QCOMPARE(Sbix::readGlyph(sbix, glyphCount, indexes[3], 16).status, Sbix::Glyph::Missing);
+        QCOMPARE(Sbix::readGlyph(QByteArrayView(sbix).first(12), glyphCount, indexes[0], 16).status,
+                 Sbix::Glyph::Missing);
+
+        QByteArray font = original;
+        addSfntTable(font, QByteArrayLiteral("sbix"), sbix);
+
+        QTemporaryFile onDisk;
+        QVERIFY(onDisk.open());
+        QCOMPARE(onDisk.write(font), font.size());
+        QVERIFY(onDisk.flush());
+        const Sbix::MappedTable table(onDisk.fileName(), 0);
+        QCOMPARE(table.data(), QByteArrayView(sbix));
+
+        const QRawFont face(font, 16, QFont::PreferNoHinting);
+        QVERIFY(face.isValid());
+        QCOMPARE(face.fontTable("sbix"), sbix);
+        QGlyphRun run;
+        run.setRawFont(face);
+        run.setGlyphIndexes({indexes[0], indexes[2]});
+        run.setPositions({QPointF(0, 0), QPointF(4, 0)});
+        const QPointF baseline(2, 8);
+        const QFont paintFont;
+        QImage rendered;
+        QRect bounds;
+        QVERIFY(ClearTypeText::rasterizeGlyphRuns({run}, paintFont, Qt::black, baseline, 1, rendered, bounds));
+        QCOMPARE(bounds, QRect(2, 7, 6, 2));
+        QCOMPARE(rendered.pixelColor(0, 0), QColor(Qt::red));
+        QCOMPARE(rendered.pixelColor(4, 0), QColor(Qt::blue));
+        QCOMPARE(rendered.pixelColor(5, 0), QColor(Qt::red));
+
+        QImage target(12, 12, QImage::Format_ARGB32_Premultiplied);
+        target.fill(Qt::transparent);
+        QPainter painter(&target);
+        painter.setClipRect(QRect(4, 0, 8, 12));
+        QVERIFY(ClearTypeText::drawGlyphRun(painter, baseline, run));
+        painter.end();
+        QCOMPARE(target.pixelColor(2, 7).alpha(), 0);
+        QCOMPARE(target.pixelColor(6, 7), QColor(Qt::blue));
+    }
+
+    void cbdtSelectsColorStrikesAndDrawsFromTheirBearings() {
+        QFile fixture(QStringLiteral(":/fonts/sfns-menu.ttf"));
+        QVERIFY(fixture.open(QIODevice::ReadOnly));
+        QByteArray font = fixture.readAll();
+        const QRawFont original(font, 16, QFont::PreferNoHinting);
+        QVERIFY(original.isValid());
+        const quint16 glyph = original.glyphIndexesForString(QStringLiteral("A")).value(0);
+        QVERIFY(glyph);
+
+        const auto put16 = [](QByteArray& bytes, int offset, quint16 value) { qToBigEndian(value, bytes.data() + offset); };
+        const auto put32 = [](QByteArray& bytes, int offset, quint32 value) { qToBigEndian(value, bytes.data() + offset); };
+        const auto pngRecord = [&](QColor color, bool inlineMetrics) {
+            QByteArray encoded;
+            QBuffer buffer(&encoded);
+            buffer.open(QIODevice::WriteOnly);
+            QImage image(3, 2, QImage::Format_ARGB32);
+            image.fill(color);
+            if (!image.save(&buffer, "PNG"))
+                return QByteArray();
+            QByteArray record = inlineMetrics ? QByteArray::fromHex("0203ff0204") : QByteArray();
+            const int at = record.size();
+            record.append(4, '\0');
+            put32(record, at, encoded.size());
+            return record + encoded;
+        };
+        const auto first = pngRecord(Qt::red, true);
+        const auto second = pngRecord(Qt::blue, false);
+        QVERIFY(!first.isEmpty());
+        QVERIFY(!second.isEmpty());
+
+        const QByteArray data = QByteArray::fromHex("00030000") + first + second;
+        QByteArray location(160, '\0');
+        put32(location, 0, 0x00030000);
+        put32(location, 4, 2);
+        const auto appendStrike = [&](int row, QSize ppem, int start, int bytes, int encodedSize, bool sparse) {
+            put32(location, row, start);
+            put32(location, row + 4, bytes);
+            put32(location, row + 8, 1);
+            put16(location, row + 40, glyph);
+            put16(location, row + 42, glyph);
+            location[row + 44] = char(ppem.width());
+            location[row + 45] = char(ppem.height());
+            location[row + 46] = 32;
+            location[row + 47] = 1;
+            put16(location, start, glyph);
+            put16(location, start + 2, glyph);
+            put32(location, start + 4, 8);
+            const int sub = start + 8;
+            put16(location, sub, sparse ? 5 : 3);
+            put16(location, sub + 2, sparse ? 19 : 17);
+            put32(location, sub + 4, sparse ? 4 + first.size() : 4);
+            if (sparse) {
+                put32(location, sub + 8, encodedSize);
+                location.replace(sub + 12, 8, QByteArray::fromHex("0203020104000000"));
+                put32(location, sub + 20, 1);
+                put16(location, sub + 24, glyph);
+            } else {
+                put16(location, sub + 10, encodedSize);
+            }
+        };
+        appendStrike(8, QSize(16, 16), 104, 20, first.size(), false);
+        appendStrike(56, QSize(26, 24), 124, 36, second.size(), true);
+
+        const auto chosen = Sbit::readGlyph(location, data, {}, glyph, QSize(18, 18));
+        QCOMPARE(chosen.status, Sbit::Glyph::Decoded);
+        QCOMPARE(chosen.topLeft, QPoint(2, -1));
+        QCOMPARE(chosen.pixelsPerEm, QSize(26, 24));
+        QCOMPARE(chosen.image.pixelColor(0, 0), QColor(Qt::blue));
+        QCOMPARE(Sbit::readGlyph(location, data, {}, glyph + 1, QSize(16, 16)).status, Sbit::Glyph::Missing);
+        const auto fallback = Sbit::readGlyph(location, data.chopped(4), {}, glyph, QSize(18, 18));
+        QCOMPARE(fallback.status, Sbit::Glyph::Decoded);
+        QCOMPARE(fallback.image.pixelColor(0, 0), QColor(Qt::red));
+
+        addSfntTable(font, QByteArrayLiteral("CBDT"), data);
+        addSfntTable(font, QByteArrayLiteral("CBLC"), location);
+        const QRawFont face(font, 16, QFont::PreferNoHinting);
+        QVERIFY(face.isValid());
+        QCOMPARE(face.fontTable("CBDT"), data);
+        QCOMPARE(face.fontTable("CBLC"), location);
+        QGlyphRun run;
+        run.setRawFont(face);
+        run.setGlyphIndexes({glyph});
+        run.setPositions({QPointF()});
+        QImage image;
+        QRect bounds;
+        QVERIFY(ClearTypeText::rasterizeGlyphRuns({run}, QFont(), Qt::black, QPointF(8, 8), 1, image, bounds));
+        QCOMPARE(bounds, QRect(7, 6, 3, 2));
+        QCOMPARE(image.pixelColor(2, 1), QColor(Qt::red));
+    }
+
+    void ebdtUnpacksGrayscaleAndResolvesScaledCompositeStrikes() {
+        const auto put16 = [](QByteArray& bytes, int offset, quint16 value) { qToBigEndian(value, bytes.data() + offset); };
+        const auto put32 = [](QByteArray& bytes, int offset, quint32 value) { qToBigEndian(value, bytes.data() + offset); };
+        constexpr int start = 56, sparse = start + 16, composite = sparse + 20;
+        QByteArray location(composite + 16, '\0');
+        put32(location, 0, 0x00020000);
+        put32(location, 4, 1);
+        put32(location, 8, start);
+        put32(location, 12, location.size() - start);
+        put32(location, 16, 2);
+        put16(location, 48, 10);
+        put16(location, 50, 15);
+        location[52] = 16;
+        location[53] = 16;
+        location[54] = 2;
+        location[55] = 1;
+        put16(location, start, 10);
+        put16(location, start + 2, 14);
+        put32(location, start + 4, sparse - start);
+        put16(location, start + 8, 15);
+        put16(location, start + 10, 15);
+        put32(location, start + 12, composite - start);
+        put16(location, sparse, 4);
+        put16(location, sparse + 2, 2);
+        put32(location, sparse + 4, 4);
+        put32(location, sparse + 8, 1);
+        put16(location, sparse + 12, 10);
+        put16(location, sparse + 18, 7);
+
+        put16(location, composite, 1);
+        put16(location, composite + 2, 9);
+        put32(location, composite + 4, 11);
+        put32(location, composite + 12, 14);
+        auto data = QByteArray::fromHex("00020000" "0203010204d230" "0304fe0305000000" "0001000a0101");
+        QByteArray scaling(36, '\0');
+        put32(scaling, 0, 0x00020000);
+        put32(scaling, 4, 1);
+        scaling.replace(32, 4, QByteArray::fromHex("0c0c1010"));
+
+        QCOMPARE(Sbit::readGlyph(location, data, {}, 15, QSize(12, 12)).status, Sbit::Glyph::Missing);
+        QCOMPARE(Sbit::readGlyph(location, data, scaling, 11, QSize(12, 12)).status, Sbit::Glyph::Missing);
+        const auto packed = Sbit::readGlyph(location, data, scaling, 10, QSize(12, 12));
+        QCOMPARE(packed.status, Sbit::Glyph::Decoded);
+        QCOMPARE(packed.image.format(), QImage::Format_Grayscale8);
+        QCOMPARE(packed.image.constScanLine(0)[0], uchar(255));
+        QCOMPARE(packed.image.constScanLine(0)[1], uchar(85));
+        QCOMPARE(packed.image.constScanLine(1)[0], uchar(170));
+        QCOMPARE(packed.image.constScanLine(1)[2], uchar(255));
+
+        const auto combined = Sbit::readGlyph(location, data, scaling, 15, QSize(12, 12));
+        QCOMPARE(combined.status, Sbit::Glyph::Decoded);
+        QCOMPARE(combined.topLeft, QPoint(-2, -3));
+        QCOMPARE(combined.pixelsPerEm, QSize(16, 16));
+        QCOMPARE(combined.image.constScanLine(0)[1], uchar(0));
+        QCOMPARE(combined.image.constScanLine(1)[1], uchar(255));
+        QCOMPARE(combined.image.constScanLine(2)[3], uchar(255));
+        data[22] = 15;
+        QCOMPARE(Sbit::readGlyph(location, data, scaling, 15, QSize(12, 12)).status, Sbit::Glyph::Unsupported);
+    }
+
+    void trueTypeOutlinesPreserveGlyphGeometry() {
+        int independent = 0;
+        const auto comparePath = [&](const QRawFont& face, quint32 glyph) {
+            const QString detail = QStringLiteral("%1 at %2 px, glyph %3")
+                .arg(face.familyName()).arg(face.pixelSize()).arg(glyph);
+            QVERIFY2(TrueTypeOutline::path(face, glyph), qPrintable(detail));
+            const auto decoded = TrueTypeOutline::pathForDrawing(face, glyph);
+            if (!decoded)
+                return;
+            ++independent;
+            const auto original = face.pathForGlyph(glyph);
+            QCOMPARE(decoded->elementCount(), original.elementCount());
+            for (int i = 0; i < original.elementCount(); ++i) {
+                const auto a = decoded->elementAt(i);
+                const auto b = original.elementAt(i);
+                QCOMPARE(a.type, b.type);
+                QVERIFY2(qAbs(a.x - b.x) < 1e-9 && qAbs(a.y - b.y) < 1e-9,
+                    qPrintable(detail + QStringLiteral(" element %1: (%2, %3) vs (%4, %5)")
+                        .arg(i).arg(a.x, 0, 'g', 16).arg(a.y, 0, 'g', 16)
+                        .arg(b.x, 0, 'g', 16).arg(b.y, 0, 'g', 16)));
+            }
+        };
+
+        const QRawFont menu(QStringLiteral(":/fonts/sfns-menu.ttf"), 13, QFont::PreferNoHinting);
+        QVERIFY(menu.isValid());
+        for (quint32 glyph = 0; glyph < quint32(menu.glyphCount()); ++glyph) {
+            comparePath(menu, glyph);
+            if (QTest::currentTestFailed())
+                return;
+        }
+        QVERIFY(!TrueTypeOutline::path(menu, quint32(menu.glyphCount())));
+        // FreeType autohints this composite even though its glyf data contains no bytecode.
+        QVERIFY(!TrueTypeOutline::pathForDrawing(menu, 35));
+        QVERIFY(independent > 0);
+        qInfo("SF NS compatible glyphs: %d of %d", independent, int(menu.glyphCount()));
+
+        independent = 0;
+        const QString sample = QStringLiteral(" A1iO@\u00e9\u4e2d\u6587\u9f98");
+        for (const qreal pixels : {11.25, 24.0}) {
+            const QRawFont chinese(QStringLiteral(":/fonts/pingfang0.ttf"), pixels, QFont::PreferNoHinting);
+            QVERIFY(chinese.isValid());
+            for (const auto glyph : chinese.glyphIndexesForString(sample))
+                comparePath(chinese, glyph);
+        }
+
+        QVERIFY(independent > 0);
+        qInfo("PingFang compatible outlines: %d of %lld samples", independent, qlonglong(sample.size() * 2));
+
+        const QString filename = QFINDTESTDATA("../assets/fonts/sfns-menu.ttf");
+        QVERIFY(!filename.isEmpty());
+        const QRawFont mapped(filename, 13, QFont::PreferNoHinting);
+        QVERIFY(mapped.isValid());
+        comparePath(mapped, 623); // Glyph with a scaled component.
+    }
+
+    void directRunsPreserveGlyphsPositionsAndLigatures() {
+        QImage metrics(1, 1, QImage::Format_ARGB32_Premultiplied);
+        metrics.setDotsPerMeterX(3780);
+        metrics.setDotsPerMeterY(3780);
+        const auto compareLayout = [&](const QFont& font, const QString& text) {
+            const auto direct = SfntText::shapeLine(QFont(font, &metrics), text);
+            QVERIFY2(direct, qPrintable(text));
+            QTextLayout layout(text, font, &metrics);
+            layout.beginLayout();
+            const auto line = layout.createLine();
+            layout.endLayout();
+            QVERIFY(line.isValid());
+            struct Glyph {
+                QString family;
+                quint32 index;
+                QPointF position;
+                bool operator==(const Glyph& other) const
+                {
+                    return family == other.family && index == other.index && position == other.position;
+                }
+            };
+            const auto glyphs = [](const QList<QGlyphRun>& runs, const QPointF& origin) {
+                QList<Glyph> items;
+                for (const auto& run : runs) {
+                    const auto indexes = run.glyphIndexes();
+                    const auto positions = run.positions();
+                    const auto family = run.rawFont().familyName();
+                    for (qsizetype i = 0; i < indexes.size(); ++i)
+                        items.append({family, indexes.at(i), positions.at(i) - origin});
+                }
+                std::sort(items.begin(), items.end(), [](const Glyph& left, const Glyph& right) {
+                    return left.position.x() < right.position.x();
+                });
+                return items;
+            };
+            QVERIFY2(glyphs(direct->runs, {}) == glyphs(layout.glyphRuns(), QPointF(0, line.ascent())), qPrintable(text));
+            QCOMPARE(direct->advance, line.horizontalAdvance());
+        };
+
+        QFont font(AppFonts::family());
+        font.setHintingPreference(QFont::PreferNoHinting);
+        for (const auto size : {9., 11.25, 18.}) {
+            font.setPointSizeF(size);
+            compareLayout(font, QStringLiteral("12:34:56"));
+            compareLayout(font, QStringLiteral("office fi 42"));
+            compareLayout(font, QStringLiteral("A z"));
+            compareLayout(font, QStringLiteral("\u4e2d\u6587\u7b80\u4f53"));
+            compareLayout(font, QStringLiteral("\u6f22\u5b57\u8cc7\u6599"));
+            compareLayout(font, QStringLiteral("A\u4e2d\U0002000b\u6587"));
+            compareLayout(font, QStringLiteral("caf\u00e9 \u4e2d"));
+            compareLayout(font, QStringLiteral("cafe\u0301 \u4e2d"));
+            compareLayout(font, QStringLiteral("a\u0308 o\u0308 u\u0308 \u00f1"));
+            compareLayout(font, QStringLiteral("c\u0327 a\u0300"));
+            compareLayout(font, QStringLiteral("\u00e8\u00f4 \u0101 \u0259"));
+        }
+        const auto ligature = SfntText::shapeLine(QFont(font, &metrics), QStringLiteral("fi"));
+        QVERIFY(ligature);
+        QCOMPARE(ligature->runs.first().glyphIndexes().size(), 1);
+        QVERIFY(!SfntText::shapeLine(font, QStringLiteral("A\tB")));
+        QVERIFY(!SfntText::shapeLine(font, QStringLiteral("a\u0301\u0301")));
+        QVERIFY(!SfntText::shapeLine(font, QStringLiteral("\u0301a")));
+        QVERIFY(!SfntText::shapeLine(font, QStringLiteral("\u4e2d\u0301")));
+        QFont noShaping(font);
+        noShaping.setStyleStrategy(QFont::PreferNoShaping);
+        QVERIFY(!SfntText::shapeLine(noShaping, QStringLiteral("e\u0301")));
+        compareLayout(font, QStringLiteral("A\u4e2dAV"));
+        font.setLetterSpacing(QFont::AbsoluteSpacing, 2);
+        QVERIFY(!SfntText::shapeLine(font, QStringLiteral("AB")));
+
+        const int menuFont = QFontDatabase::addApplicationFont(QStringLiteral(":/fonts/sfns-menu.ttf"));
+        QVERIFY(menuFont >= 0);
+        const auto cleanup = qScopeGuard([menuFont] { QFontDatabase::removeApplicationFont(menuFont); });
+        const auto families = QFontDatabase::applicationFontFamilies(menuFont);
+        QVERIFY(!families.isEmpty());
+        QFont menu(families);
+        menu.setHintingPreference(QFont::PreferNoHinting);
+        menu.setKerning(true);
+        for (const auto size : {13, 26}) {
+            menu.setPixelSize(size);
+            compareLayout(menu, QStringLiteral("AVAVA"));
+            compareLayout(menu, QStringLiteral("WA To"));
+            compareLayout(menu, QStringLiteral("Open Recent"));
+            compareLayout(menu, QStringLiteral("12:34"));
+            compareLayout(menu, QStringLiteral("A:A"));
+            compareLayout(menu, QStringLiteral("a:a"));
+        }
+        const auto clock = SfntText::shapeLine(QFont(menu, &metrics), QStringLiteral("12:34"));
+        const auto colon = SfntText::shapeLine(QFont(menu, &metrics), QStringLiteral(":"));
+        QVERIFY(clock && colon);
+        QVERIFY(clock->runs.first().glyphIndexes().at(2) != colon->runs.first().glyphIndexes().at(0));
+        const auto kerned = SfntText::shapeLine(QFont(menu, &metrics), QStringLiteral("AV"));
+        QVERIFY(kerned);
+        menu.setKerning(false);
+        const auto unkerned = SfntText::shapeLine(QFont(menu, &metrics), QStringLiteral("AV"));
+        QVERIFY(unkerned);
+        QVERIFY(kerned->advance < unkerned->advance);
+        compareLayout(menu, QStringLiteral("AV"));
+        QVERIFY(!SfntText::shapeLine(QFont(menu, &metrics), QStringLiteral("File")));
+        QVERIFY(!SfntText::shapeLine(QFont(menu, &metrics), QStringLiteral("\u4e2d")));
+        QVERIFY(!SfntText::shapeLine(QFont(menu, &metrics), QStringLiteral("\u4e2d\ufe00")));
+
+        const int chineseMenuFont = QFontDatabase::addApplicationFont(QStringLiteral(":/fonts/pingfang-ui-menu.ttf"));
+        QVERIFY(chineseMenuFont >= 0);
+        const auto cleanupChinese = qScopeGuard([chineseMenuFont] { QFontDatabase::removeApplicationFont(chineseMenuFont); });
+        const auto chineseFamilies = QFontDatabase::applicationFontFamilies(chineseMenuFont);
+        QVERIFY(!chineseFamilies.isEmpty());
+        menu.setFamilies(families + chineseFamilies + QStringList{AppFonts::family()});
+        menu.setKerning(true);
+        const QString mixed = QStringLiteral("AV \u4e2d\u6587AV");
+        compareLayout(menu, mixed);
+        const QString rareHan = QStringLiteral("\u4e2d\u3400\u6587");
+        compareLayout(menu, rareHan);
+        const auto ordered = SfntText::shapeLine(QFont(menu, &metrics), rareHan);
+        QVERIFY(ordered);
+        QCOMPARE(ordered->runs.size(), 3);
+        QCOMPARE(ordered->runs.at(0).rawFont().familyName(), chineseFamilies.first());
+        QCOMPARE(ordered->runs.at(1).rawFont().familyName(), AppFonts::family());
+        QCOMPARE(ordered->runs.at(2).rawFont().familyName(), chineseFamilies.first());
+        QVERIFY(!SfntText::shapeLine(QFont(menu, &metrics), QStringLiteral("\u4e2d\ufe00")));
+        QImage target(160, 36, QImage::Format_ARGB32_Premultiplied);
+        target.fill(Qt::transparent);
+        QPainter painter(&target);
+        painter.setFont(menu);
+        const auto beforeDraw = ClearTypeText::rasterDrawCount();
+        QVERIFY(ClearTypeText::draw(painter, QPointF(2, 20), mixed, false, ClearTypeText::FontSelection::Painter));
+        QVERIFY(ClearTypeText::rasterDrawCount() > beforeDraw);
+
+        menu.setStyleStrategy(QFont::NoFontMerging);
+        QVERIFY(!SfntText::shapeLine(QFont(menu, &metrics), mixed));
+    }
+
+    void directRunsPositionBothGlyphsOfAnExplicitPair_data() {
+        QTest::addColumn<int>("widthMapping");
+        QTest::newRow("static-device") << -1;
+        QTest::newRow("variable-positioning") << 0;
+        QTest::newRow("implicit-HVAR") << 1;
+        QTest::newRow("mapped-HVAR") << 2;
+        QTest::newRow("gvar-phantom-widths") << 3;
+        QTest::newRow("layout-feature-variations") << 4;
+    }
+
+    void directRunsPositionBothGlyphsOfAnExplicitPair() {
+        QFETCH(int, widthMapping);
+        const bool variable = widthMapping >= 0;
+        const bool phantomWidths = widthMapping == 3;
+        const bool featureVariations = widthMapping == 4;
+        const bool hvarWidths = widthMapping == 1 || widthMapping == 2;
+        QFile fixture(QStringLiteral(":/fonts/pingfang0.ttf"));
+        QVERIFY(fixture.open(QIODevice::ReadOnly));
+        QByteArray font = fixture.readAll();
+        const QRawFont source(font, 16, QFont::PreferNoHinting);
+        QVERIFY(source.isValid());
+        const auto glyphs = source.glyphIndexesForString(QStringLiteral("\u00e9VA"));
+        QCOMPARE(glyphs.size(), 3);
+        const int accented = glyphs.at(0), v = glyphs.at(1), a = glyphs.at(2);
+        QVERIFY(accented && v && a && accented != v);
+
+        const auto words = [](QByteArray& table, std::initializer_list<int> values) {
+            for (const int value : values) {
+                const auto at = table.size();
+                table.resize(at + 2);
+                qToBigEndian(quint16(value), table.data() + at);
+            }
+        };
+        QByteArray gpos;
+        words(gpos, {1, 0, 10, 36, 50});
+        words(gpos, {2});
+        gpos.append("DFLT");
+        words(gpos, {14});
+        gpos.append("latn");
+        words(gpos, {14, 4, 0, 0, 0xffff, 1, 0});
+        words(gpos, {1});
+        gpos.append("kern");
+        words(gpos, {8, 0, 1, 0});
+        words(gpos, {1, 4});
+        words(gpos, {2, 0, 2, 10, 84});
+        words(gpos, {1, 66, 0x57, 0x27, 2, accented < v ? 14 : 44, accented < v ? 44 : 14});
+        const auto addAccentedPair = [&] {
+            words(gpos, {1, v, 40, 55, -135, 22, 22, -30, -65, 56, 22});
+            words(gpos, {15, 15, 2, 0xd000}); // -3 px, relative to this PairSet.
+        };
+        const auto addPlainPair = [&] { words(gpos, {1, a, 0, 0, -100, 0, 0, 175, 45, -90, 0}); };
+        addAccentedPair();
+        addPlainPair();
+        words(gpos, {1, 2, qMin(accented, v), qMax(accented, v)});
+        // Class matrix: A has class 0, V has class 1. Devices are relative to PairPos.
+        words(gpos, {2, 24, 0x40, 0x20, 30, 34, 1, 2, 0, 0, 42, 42});
+        words(gpos, {1, 1, a, 2, 0, 1, v, 1, 1});
+        if (variable) {
+            words(gpos, {0, 0, 0x8000}); // GDEF outer index 0, inner index 0.
+            QByteArray fvar;
+            words(fvar, {1, 0, 16, 2, 1, 20, 0, 8});
+            fvar.append("wght");
+            words(fvar, {100, 0, 100, 0, 900, 0, 0, 256});
+            addSfntTable(font, QByteArrayLiteral("fvar"), fvar);
+            QByteArray gvar;
+            words(gvar, {1, 0, 1, 0, 0, 0, int(source.glyphCount()), 0, 0, 0});
+            gvar.resize(20 + (source.glyphCount() + 1) * 2, '\0');
+            qToBigEndian(quint32(gvar.size()), gvar.data() + 16);
+            if (phantomWidths) {
+                const auto loca = source.fontTable("loca");
+                auto glyf = source.fontTable("glyf");
+                const int glyphCount = source.glyphCount();
+                QVERIFY(loca.size() >= (glyphCount + 1) * 4);
+                const auto offset = [&](int glyph) { return qFromBigEndian<quint32>(loca.constData() + glyph * 4); };
+                const auto record = [&](int glyph, int width) {
+                    const auto* outline = glyf.constData() + offset(glyph);
+                    const int contours = qFromBigEndian<qint16>(outline);
+                    if (contours <= 0 || contours > 62)
+                        return QByteArray{};
+                    // One touched point per contour plus both horizontal phantom points.
+                    QByteArray points;
+                    points.append(char(contours + 2));
+                    points.append(char(contours + 1));
+                    int last = 0;
+                    for (int i = 0; i <= contours; ++i) {
+                        const int point = i ? qFromBigEndian<quint16>(outline + 8 + 2 * i) + 1 : 0;
+                        if (point - last > 255)
+                            return QByteArray{};
+                        points.append(char(point - last));
+                        last = point;
+                    }
+                    points.append(char(1));
+                    QByteArray deltas(1, char(0x40 | (contours + 1)));
+                    for (int i = 0; i < contours; ++i)
+                        words(deltas, {100});
+                    words(deltas, {40, width + 40});
+                    deltas.append(char(contours - 1));
+                    deltas.append(QByteArray(contours, char(120)));
+                    deltas.append(char(0x81));
+                    QByteArray tuple;
+                    words(tuple, {0x8001, 14, int(deltas.size()), 0xc000, 0x4000, 0, 0x4000});
+                    tuple.append(points);
+                    tuple.append(deltas);
+                    return tuple;
+                };
+                const auto aRecord = record(a, 1000), vRecord = record(v, 500);
+                QVERIFY(!aRecord.isEmpty() && !vRecord.isEmpty());
+                // A single component reuses A's varied metrics and moves independently.
+                const auto composite = offset(accented);
+                QVERIFY(offset(accented + 1) >= composite + 16);
+                QByteArray component;
+                words(component, {-1, 0, 0, 0, 0, 0x0202, a, 0});
+                glyf.replace(composite, component.size(), component);
+                addSfntTable(font, QByteArrayLiteral("glyf"), glyf);
+                QByteArray compositeRecord;
+                words(compositeRecord, {1, 10, 7, 0x8000, 0x4000});
+                compositeRecord.append(char(4));
+                compositeRecord.append(char(80));
+                compositeRecord.append(QByteArray(4, '\0'));
+                compositeRecord.append(char(0x84));
+                int dataOffset = 0;
+                for (int glyph = 0; glyph <= glyphCount; ++glyph) {
+                    qToBigEndian(quint16(dataOffset / 2), gvar.data() + 20 + glyph * 2);
+                    const QByteArray* tuple = glyph == a ? &aRecord : glyph == v ? &vRecord
+                        : glyph == accented ? &compositeRecord : nullptr;
+                    if (tuple) {
+                        gvar.append(*tuple);
+                        if (tuple->size() % 2)
+                            gvar.append('\0');
+                        dataOffset += (tuple->size() + 1) & ~1;
+                    }
+                }
+            }
+            addSfntTable(font, QByteArrayLiteral("gvar"), gvar);
+            QByteArray gdef;
+            words(gdef, {1, 3, 0, 0, 0, 0, 0, 0, 18});
+            words(gdef, {1, 0, 12, 1, 0, 22});
+            words(gdef, {1, 1, 0, 0x4000, 0x4000});
+            words(gdef, {1, 1, 1, 0, 128});
+            addSfntTable(font, QByteArrayLiteral("GDEF"), gdef);
+            if (hvarWidths) {
+                const bool mapped = widthMapping == 2;
+                const int count = mapped ? 2 : qMax(a, v) + 1;
+                const int mapOffset = 20 + 22 + 8 + count * 2;
+                QByteArray hvar;
+                words(hvar, {1, 0, 0, 20, 0, mapped ? mapOffset : 0, 0, 0, 0, 0});
+                words(hvar, {1, 0, 12, 1, 0, 22});
+                words(hvar, {1, 1, 0, 0x4000, 0x4000});
+                words(hvar, {count, 1, 1, 0});
+                for (int i = 0; i < count; ++i) {
+                    const int delta = i == (mapped ? 0 : a) ? 1000 : i == (mapped ? 1 : v) ? 500 : 0;
+                    words(hvar, {delta});
+                }
+                if (mapped) {
+                    const int mapCount = qMax(a, v) + 1;
+                    words(hvar, {0, mapCount});
+                    QByteArray indices(mapCount, '\0');
+                    indices[v] = '\1';
+                    hvar.append(indices);
+                }
+                addSfntTable(font, QByteArrayLiteral("HVAR"), hvar);
+            }
+        } else {
+            words(gpos, {15, 15, 1, 0x4000});
+        }
+        if (featureVariations) {
+            const auto vary = [&](QByteArray& layout, bool activateLookup) {
+                layout.insert(10, QByteArray(4, '\0'));
+                qToBigEndian(quint16(1), layout.data() + 2);
+                for (int offset : {4, 6, 8})
+                    qToBigEndian(quint16(qFromBigEndian<quint16>(layout.constData() + offset) + 4),
+                                 layout.data() + offset);
+                qToBigEndian(quint32(layout.size()), layout.data() + 10);
+                // An inclusive weight range followed by a universal record.
+                words(layout, {1, 0, 0, 2, 0, 24, 0, 38, 0, 0, 0, 0});
+                words(layout, {1, 0, 6, 1, 0, 0x2000, 0x4000});
+                words(layout, {1, 0, 1, 0, 0, 12});
+                words(layout, {0, activateLookup ? 1 : 0});
+                if (activateLookup)
+                    words(layout, {0});
+            };
+            vary(gpos, false);
+            QByteArray gsub;
+            words(gsub, {1, 0, 10, 36, 48, 2});
+            gsub.append("DFLT");
+            words(gsub, {14});
+            gsub.append("latn");
+            words(gsub, {14, 4, 0, 0, 0xffff, 1, 0, 1});
+            gsub.append("liga");
+            words(gsub, {8, 0, 0}); // This feature has no default lookups.
+            words(gsub, {1, 4, 4, 0, 1, 8});
+            words(gsub, {1, 8, 1, 14, 1, 1, v, 1, 4, accented, 2, a});
+            vary(gsub, true);
+            addSfntTable(font, QByteArrayLiteral("GSUB"), gsub);
+        }
+        addSfntTable(font, QByteArrayLiteral("GPOS"), gpos);
+        const QString family = QStringLiteral("Pair Positioning Regression Face %1").arg(widthMapping + 1);
+        setSfntNames(font, {{1, family}, {2, QStringLiteral("Regular")}, {4, family},
+                           {6, QStringLiteral("PairPositioningRegressionFace%1").arg(widthMapping + 1)}});
+        QTemporaryFile file;
+        QVERIFY(file.open());
+        QCOMPARE(file.write(font), font.size());
+        file.close();
+        const int id = QFontDatabase::addApplicationFont(file.fileName());
+        QVERIFY(id >= 0);
+        const auto cleanup = qScopeGuard([id] { QFontDatabase::removeApplicationFont(id); });
+
+        QFont request(family);
+        request.setPixelSize(15);
+        request.setHintingPreference(QFont::PreferNoHinting);
+        if (variable) {
+            const auto baseline = SfntText::shapeLine(request, QStringLiteral("AV"));
+            QVERIFY(baseline);
+            const QList<int> weights = featureVariations ? QList<int>{300, 500, 900, 100} : QList<int>{500, 900, 100};
+            for (const int weight : weights) {
+                request.setVariableAxis(QFont::Tag("wght"), float(weight));
+                const auto shaped = SfntText::shapeLine(request, QStringLiteral("AV"));
+                QVERIFY(shaped);
+                const auto ratio = (weight - 100) / 800.0;
+                const bool substituted = featureVariations && ratio >= 0.5;
+                const auto delta = substituted ? 0. : qRound(ratio * 128 * 15 * 64 / source.unitsPerEm()) / 64.0;
+                const auto firstWidth = hvarWidths || phantomWidths ? 15 * ratio : 0.;
+                const auto secondWidth = hvarWidths || phantomWidths ? 7.5 * ratio : 0.;
+                QCOMPARE(shaped->advance, baseline->advance + delta + firstWidth + secondWidth);
+                QCOMPARE(shaped->runs.first().positions().at(1),
+                         baseline->runs.first().positions().at(1) + QPointF(delta + firstWidth, -delta));
+                if (featureVariations) {
+                    const QString text = QStringLiteral("VA");
+                    const auto alternate = SfntText::shapeLine(request, text);
+                    QVERIFY(alternate);
+                    QCOMPARE(alternate->runs.size(), 1);
+                    const QList<quint32> expected = substituted ? QList<quint32>{quint32(accented)}
+                                                               : QList<quint32>{quint32(v), quint32(a)};
+                    QCOMPARE(alternate->runs.first().glyphIndexes(), expected);
+                    // Qt 6.11.1 does not pass variable-axis coordinates to HarfBuzz.
+                    if (!substituted) {
+                        QTextLayout reference(text, request);
+                        reference.beginLayout();
+                        const auto line = reference.createLine();
+                        reference.endLayout();
+                        QVERIFY(line.isValid());
+                        QCOMPARE(reference.glyphRuns().size(), 1);
+                        QCOMPARE(reference.glyphRuns().first().glyphIndexes(), expected);
+                    }
+                }
+                if (phantomWidths) {
+                    auto unvaried = baseline->runs.first().rawFont();
+                    auto instance = shaped->runs.first().rawFont();
+                    const auto pair = QList<quint32>{quint32(a), quint32(v)};
+                    const auto advances = instance.advancesForGlyphIndexes(pair, QRawFont::UseDesignMetrics);
+                    const auto defaults = unvaried.advancesForGlyphIndexes(pair, QRawFont::UseDesignMetrics);
+                    QCOMPARE(advances.at(0).x() - defaults.at(0).x(), firstWidth);
+                    QCOMPARE(advances.at(1).x() - defaults.at(1).x(), secondWidth);
+                    QCOMPARE(TrueTypeOutline::variationAdvance(instance, accented),
+                             TrueTypeOutline::variationAdvance(instance, a));
+                    unvaried.setPixelSize(source.unitsPerEm());
+                    instance.setPixelSize(source.unitsPerEm());
+                    for (const auto glyph : {a, v, accented}) {
+                        const auto original = TrueTypeOutline::path(unvaried, glyph);
+                        const auto changed = TrueTypeOutline::path(instance, glyph);
+                        QVERIFY2(original && changed && !original->isEmpty(),
+                                 qPrintable(QStringLiteral("Glyph %1 at weight %2 (default %3, varied %4)")
+                                     .arg(glyph).arg(weight).arg(bool(original)).arg(bool(changed))));
+                        const QPointF movement(glyph == accented ? 140 : 60, -120);
+                        QCOMPARE(*changed, original->translated(movement * ratio));
+                    }
+                }
+            }
+            return;
+        }
+        for (const auto& text : {QStringLiteral("\u00e9VA"), QStringLiteral("e\u0301VA"),
+                                 QStringLiteral("VA"), QStringLiteral("AV")}) {
+            const auto direct = SfntText::shapeLine(request, text);
+            QVERIFY(direct);
+            QCOMPARE(direct->runs.size(), 1);
+            QTextLayout layout(text, request);
+            layout.beginLayout();
+            const auto line = layout.createLine();
+            layout.endLayout();
+            QVERIFY(line.isValid());
+            const auto reference = layout.glyphRuns();
+            QCOMPARE(reference.size(), 1);
+            QCOMPARE(direct->runs.first().glyphIndexes(), reference.first().glyphIndexes());
+            auto positions = reference.first().positions();
+            for (auto& position : positions)
+                position.ry() -= line.ascent();
+            QCOMPARE(direct->runs.first().positions(), positions);
+            QCOMPARE(direct->advance, line.horizontalAdvance());
+            QVERIFY(positions.at(1).y() != 0);
+            if (positions.size() == 3)
+                QCOMPARE(positions.at(2).y(), 0); // The lookup skipped the second glyph of the first pair.
+        }
+    }
+
+    void directRunsAttachUncomposedLatinMarks_data() {
+        QTest::addColumn<int>("variation");
+        QTest::newRow("static-device") << 0;
+        QTest::newRow("variation-index") << 1;
+        QTest::newRow("invalid-variation-index") << 2;
+        QTest::newRow("substituted-base-and-earlier-ligature") << 3;
+        QTest::newRow("mark-to-last-ligature-component") << 4;
+        QTest::newRow("marks-through-ignore-marks-ligature") << 5;
+        QTest::newRow("selective-mark-filter") << 6;
+        QTest::newRow("nested-ligature-components") << 7;
+        QTest::newRow("gpos-mark-filter") << 8;
+    }
+
+    void directRunsAttachUncomposedLatinMarks() {
+        QFETCH(int, variation);
+        const bool variable = variation == 1 || variation == 2;
+        const bool gposFiltered = variation == 8;
+        const bool substitutions = variation >= 3 && !gposFiltered;
+        const bool ligatureAttachment = variation >= 4 && substitutions;
+        const bool internalMarks = variation >= 5 && substitutions;
+        const bool filtered = variation == 6;
+        const bool nested = variation == 7;
+        QFile fixture(QStringLiteral(":/fonts/pingfang0.ttf"));
+        QVERIFY(fixture.open(QIODevice::ReadOnly));
+        QByteArray font = fixture.readAll();
+        const QRawFont source(font, 16, QFont::PreferNoHinting);
+        QVERIFY(source.isValid());
+        const auto glyphs = source.glyphIndexesForString(QStringLiteral("q\u0301\u0300V"));
+        QCOMPARE(glyphs.size(), 4);
+        const int base = glyphs.at(0), acute = glyphs.at(1), grave = glyphs.at(2), next = glyphs.at(3);
+        QVERIFY(base && acute && grave && next && acute != grave);
+        const int circumflex = source.glyphIndexesForString(QStringLiteral("\u0302")).at(0);
+        const auto uppercase = source.glyphIndexesForString(QStringLiteral("QAB"));
+        const int alternateBase = substitutions ? uppercase.at(0) : base;
+
+        const auto words = [](QByteArray& table, std::initializer_list<int> values) {
+            for (const int value : values) {
+                const auto at = table.size();
+                table.resize(at + 2);
+                qToBigEndian(quint16(value), table.data() + at);
+            }
+        };
+        QByteArray gpos;
+        words(gpos, {1, 0, 10, 40, 78});
+        words(gpos, {2});
+        gpos.append("DFLT");
+        words(gpos, {14});
+        gpos.append("latn");
+        words(gpos, {14, 4, 0, 0, 0xffff, 3, 0, 1, 2});
+        words(gpos, {3});
+        gpos.append("kern");
+        words(gpos, {20});
+        gpos.append("mark");
+        words(gpos, {26});
+        gpos.append("mkmk");
+        words(gpos, {32, 0, 1, 0, 0, 1, 1, 0, 1, 2});
+        words(gpos, {3, 8, 42, variable ? 112 : nested ? 116 : ligatureAttachment || gposFiltered ? 108 : 96});
+        words(gpos, {2, 8, 1, 8}); // Pair positioning, IgnoreMarks.
+        words(gpos, {1, 20, 5, 0, 1, 12, 1, next, 59, -103, 1, 1, base});
+
+        const auto addAttachment = [&](int type, int parent, int mark, int parentY) {
+            words(gpos, {type, 0, 1, 8});
+            words(gpos, {1, 12, 18, 1, 24, 36});
+            words(gpos, {1, 1, mark, 1, 1, parent});
+            words(gpos, {1, 0, 6, 1, 41, 77});
+            if (type == 5) {
+                if (nested)
+                    words(gpos, {1, 4, 3, 8, 14, 20, 1, 120, 810, 1, 209, 1110, 1, 297, parentY});
+                else
+                    words(gpos, {1, 4, 2, 6, 12, 1, 120, 810, 1, 297, parentY});
+            } else if (variable) {
+                words(gpos, {1, 4, 3, 297, parentY, 10, 16});
+                const int x = type == 4 ? 0 : 2;
+                words(gpos, {0, variation == 2 ? 4 : x, 0x8000, 0, x + 1, 0x8000});
+            } else if (type == 4) {
+                words(gpos, {1, 4, 1, 297, parentY});
+            } else {
+                // Anchor 3: two signed 8-bit x deltas and a signed 2-bit y delta.
+                words(gpos, {1, 4, 3, 297, parentY, 10, 22});
+                words(gpos, {13, 17, 3, 0x027f, 0, 0xfc00});
+                words(gpos, {17, 17, 1, 0x8000});
+            }
+        };
+        if (gposFiltered) {
+            const auto addTwoMarks = [&](int type, int parent, int first, int second, int parentY) {
+                const bool filter = type == 6;
+                words(gpos, {type, filter ? 16 : 0, 1, filter ? 10 : 8});
+                if (filter)
+                    words(gpos, {0});
+                words(gpos, {1, 12, 20, 1, 26, 48});
+                words(gpos, {1, 2, qMin(first, second), qMax(first, second), 1, 1, parent});
+                words(gpos, {2, 0, 10, 0, 16, 1, 41, 77, 1, 41, 77});
+                words(gpos, {1, 4, 1, 297, parentY});
+            };
+            addTwoMarks(4, base, acute, grave, 1312);
+            addTwoMarks(6, acute, grave, circumflex, 389);
+        } else {
+            addAttachment(ligatureAttachment ? 5 : 4, ligatureAttachment ? next : alternateBase, acute, 1312);
+            addAttachment(6, acute, grave, 389);
+        }
+        addSfntTable(font, QByteArrayLiteral("GPOS"), gpos);
+        QByteArray gdef;
+        if (variable)
+            words(gdef, {1, 3, 18, 0, 0, 0, 0, 0, 46, 2, 4});
+        else if (filtered || gposFiltered)
+            words(gdef, {1, 2, 14, 0, 0, 0, gposFiltered ? 48 : 42, 2, gposFiltered ? 5 : 4});
+        else
+            words(gdef, {1, 0, 12, 0, 0, 0, 2, 4});
+        QList<int> classified{alternateBase, acute, grave, next};
+        if (gposFiltered)
+            classified.append(circumflex);
+        std::sort(classified.begin(), classified.end());
+        for (const auto glyph : classified)
+            words(gdef, {glyph, glyph, glyph == acute || glyph == grave || (gposFiltered && glyph == circumflex) ? 3 : ligatureAttachment && glyph == next ? 2 : 1});
+        if (variable) {
+            words(gdef, {1, 0, 12, 1, 0, 22});
+            words(gdef, {1, 1, 0, 0x4000, 0x4000});
+            words(gdef, {4, 1, 1, 0, -7, 250, 14, -125});
+            QByteArray fvar;
+            words(fvar, {1, 0, 16, 2, 1, 20, 0, 8});
+            fvar.append("wght");
+            words(fvar, {100, 0, 100, 0, 900, 0, 0, 256});
+            addSfntTable(font, QByteArrayLiteral("fvar"), fvar);
+            QByteArray gvar;
+            const int count = source.glyphCount();
+            const int data = 20 + (count + 1) * 2;
+            words(gvar, {1, 0, 1, 0, 0, 0, count, 0, data >> 16, data & 0xffff});
+            gvar.resize(data, '\0');
+            addSfntTable(font, QByteArrayLiteral("gvar"), gvar);
+        }
+        if (filtered)
+            words(gdef, {1, 1, 0, 8, 1, 1, grave});
+        if (gposFiltered)
+            words(gdef, {1, 1, 0, 8, 1, 2, qMin(acute, circumflex), qMax(acute, circumflex)});
+        addSfntTable(font, QByteArrayLiteral("GDEF"), gdef);
+
+        if (substitutions) {
+            QByteArray gsub;
+            words(gsub, {1, 0, 10, 38, nested ? 66 : 64, 2});
+            gsub.append("DFLT");
+            words(gsub, {14});
+            gsub.append("latn");
+            words(gsub, {14, 4, 0, 0, 0xffff, 2, 0, 1, 2});
+            gsub.append("ccmp");
+            words(gsub, {14});
+            gsub.append("liga");
+            words(gsub, {20, 0, 1, 0, 0, nested ? 2 : 1, 1});
+            if (nested)
+                words(gsub, {2, 3, 8, 30, 62});
+            else
+                words(gsub, {2, 6, 28});
+            words(gsub, {1, 0, 1, 8, 2, 8, 1, alternateBase, 1, 1, base});
+            words(gsub, {4, filtered ? 16 : internalMarks ? 8 : 0, 1, filtered ? 10 : 8});
+            if (filtered)
+                words(gsub, {0});
+            words(gsub, {1, 8, 1, 14, 1, 1, internalMarks ? alternateBase : int(uppercase.at(1)),
+                         1, 4, next, 2, next});
+            if (nested)
+                words(gsub, {4, 8, 1, 8, 1, 8, 1, 14, 1, 1, next, 1, 4, next, 2, int(uppercase.at(2))});
+            addSfntTable(font, QByteArrayLiteral("GSUB"), gsub);
+        }
+
+        const QString family = QStringLiteral("Mark Attachment Regression Face %1").arg(variation);
+        setSfntNames(font, {{1, family}, {2, QStringLiteral("Regular")}, {4, family},
+                           {6, QStringLiteral("MarkAttachmentRegressionFace%1").arg(variation)}});
+        QTemporaryFile file;
+        QVERIFY(file.open());
+        QCOMPARE(file.write(font), font.size());
+        file.close();
+        const int id = QFontDatabase::addApplicationFont(file.fileName());
+        QVERIFY(id >= 0);
+        const auto cleanup = qScopeGuard([id] { QFontDatabase::removeApplicationFont(id); });
+
+        QFont request(family);
+        request.setHintingPreference(QFont::PreferNoHinting);
+        if (gposFiltered) {
+            request.setPixelSize(15);
+            request.setKerning(false);
+            const QString text = QStringLiteral("q\u0301\u0300\u0302V");
+            const auto shaped = SfntText::shapeLine(request, text);
+            QVERIFY(shaped);
+            QCOMPARE(shaped->runs.size(), 1);
+            const auto positions = shaped->runs.first().positions();
+            QCOMPARE(positions.size(), 5);
+            QCOMPARE(positions.at(1), positions.at(2)); // Grave is excluded from the stacking lookup.
+            QVERIFY(positions.at(3).x() > positions.at(1).x());
+            QVERIFY(positions.at(3).y() < positions.at(1).y());
+            QTextLayout reference(text, request);
+            reference.beginLayout();
+            const auto line = reference.createLine();
+            reference.endLayout();
+            QVERIFY(line.isValid());
+            const auto runs = reference.glyphRuns();
+            QCOMPARE(runs.size(), 1);
+            QCOMPARE(shaped->runs.first().glyphIndexes(), runs.first().glyphIndexes());
+            auto referencePositions = runs.first().positions();
+            for (auto& position : referencePositions)
+                position.ry() -= line.ascent();
+            QCOMPARE(positions, referencePositions);
+            QCOMPARE(shaped->advance, line.horizontalAdvance());
+            return;
+        }
+        if (substitutions) {
+            request.setPixelSize(15);
+            request.setKerning(false);
+            QString text = ligatureAttachment ? QStringLiteral("AV\u0301\u0300V") : QStringLiteral("AVq\u0301\u0300V");
+            if (nested)
+                text = QStringLiteral("q\u0301V\u0301B\u0301V");
+            else if (filtered)
+                text = QStringLiteral("q\u0301V\u0301V");
+            else if (internalMarks)
+                text = QStringLiteral("q\u0301\u0300V\u0301V");
+            const auto shaped = SfntText::shapeLine(request, text);
+            QVERIFY(shaped);
+            QCOMPARE(shaped->runs.size(), 1);
+            QList<quint32> expected{quint32(next), quint32(acute), quint32(grave), quint32(next)};
+            if (!ligatureAttachment)
+                expected.insert(1, quint32(alternateBase));
+            if (nested || filtered)
+                expected[2] = quint32(acute);
+            if (internalMarks && !filtered)
+                expected.insert(3, quint32(acute));
+            QCOMPARE(shaped->runs.first().glyphIndexes(), expected);
+            QTextLayout reference(text, request);
+            reference.beginLayout();
+            const auto line = reference.createLine();
+            reference.endLayout();
+            QVERIFY(line.isValid());
+            const auto runs = reference.glyphRuns();
+            QCOMPARE(runs.size(), 1);
+            QCOMPARE(runs.first().glyphIndexes(), expected);
+            auto positions = runs.first().positions();
+            for (auto& position : positions)
+                position.ry() -= line.ascent();
+            QCOMPARE(shaped->runs.first().positions(), positions);
+            QCOMPARE(shaped->advance, line.horizontalAdvance());
+            if (internalMarks) {
+                const int lastMark = filtered ? 2 : 3;
+                QVERIFY(positions.at(1).x() < positions.at(lastMark).x());
+                QVERIFY(positions.at(1).y() > positions.at(lastMark).y());
+                if (nested)
+                    QVERIFY(positions.at(1).x() < positions.at(2).x() && positions.at(2).x() < positions.at(3).x());
+            }
+            if (filtered) {
+                const QString blocked = QStringLiteral("q\u0300V");
+                QVERIFY(!SfntText::shapeLine(request, blocked));
+                QTextLayout layout(blocked, request);
+                layout.beginLayout();
+                const auto blockedLine = layout.createLine();
+                layout.endLayout();
+                QVERIFY(blockedLine.isValid());
+                const QList<quint32> unligated{quint32(alternateBase), quint32(grave), quint32(next)};
+                QCOMPARE(layout.glyphRuns().first().glyphIndexes(), unligated);
+            }
+            if (!ligatureAttachment)
+                QVERIFY(!SfntText::shapeLine(request, QStringLiteral("AV\u0301")));
+            return;
+        }
+        if (variable) {
+            request.setPixelSize(15);
+            request.setKerning(false);
+            const QString text = QStringLiteral("q\u0301\u0300V");
+            const auto baseline = SfntText::shapeLine(request, text);
+            QVERIFY(baseline);
+            for (int weight : {500, 900, 100}) {
+                request.setVariableAxis(QFont::Tag("wght"), weight);
+                const auto shaped = SfntText::shapeLine(request, text);
+                if (variation == 2 && weight != 100) {
+                    QVERIFY(!shaped);
+                    continue;
+                }
+                QVERIFY(shaped);
+                QCOMPARE(shaped->advance, baseline->advance);
+                const auto positions = shaped->runs.first().positions();
+                QCOMPARE(positions.size(), 4);
+                const qreal ratio = (weight - 100) / 800.0;
+                const auto attachment = [&](int y, int dx, int dy) {
+                    const qreal scale = 15.0 * 64 / source.unitsPerEm();
+                    return QPointF(qRound((297 - 41 + ratio * dx) * scale),
+                                   qRound((77 - y - ratio * dy) * scale)) / 64;
+                };
+                QCOMPARE(positions.at(1), positions.at(0) + attachment(1312, -7, 250));
+                QCOMPARE(positions.at(2), positions.at(1) + attachment(389, 14, -125));
+            }
+            return;
+        }
+        for (const int size : {13, 17, 32}) {
+            request.setPixelSize(size);
+            request.setKerning(size != 17);
+            for (const auto& text : {QStringLiteral("q\u0301V"), QStringLiteral("q\u0301\u0300V")}) {
+                const auto direct = SfntText::shapeLine(request, text);
+                QVERIFY(direct);
+                QCOMPARE(direct->runs.size(), 1);
+                QTextLayout layout(text, request);
+                layout.beginLayout();
+                const auto line = layout.createLine();
+                layout.endLayout();
+                QVERIFY(line.isValid());
+                const auto reference = layout.glyphRuns();
+                QCOMPARE(reference.size(), 1);
+                QCOMPARE(direct->runs.first().glyphIndexes(), reference.first().glyphIndexes());
+                auto positions = reference.first().positions();
+                for (auto& position : positions)
+                    position.ry() -= line.ascent();
+                QCOMPARE(direct->runs.first().positions(), positions);
+                QCOMPARE(direct->advance, line.horizontalAdvance());
+                QVERIFY(positions.at(1).y() < 0);
+                QCOMPARE(positions.first().x() > 0, request.kerning());
+                if (positions.size() == 4)
+                    QVERIFY(positions.at(2).y() < positions.at(1).y());
+                QCOMPARE(positions.last().y(), 0);
+            }
+        }
+        QVERIFY(!SfntText::shapeLine(request, QStringLiteral("q\u0300V")));
+    }
+
+    void directRunsKeepIdeographicVariationClustersTogether() {
+        QFile fixture(QStringLiteral(":/fonts/pingfang0.ttf"));
+        QVERIFY(fixture.open(QIODevice::ReadOnly));
+        QByteArray font = fixture.readAll();
+        const QRawFont source(font, 16, QFont::PreferNoHinting);
+        QVERIFY(source.isValid());
+        const auto glyphs = source.glyphIndexesForString(QStringLiteral("\u4e2dA\u83dc"));
+        QCOMPARE(glyphs.size(), 3);
+        QVERIFY(glyphs.at(0) && glyphs.at(1) && glyphs.at(2) && glyphs.at(0) != glyphs.at(1));
+
+        const auto put16 = [](QByteArray& bytes, int at, quint16 value) { qToBigEndian(value, bytes.data() + at); };
+        const auto put32 = [](QByteArray& bytes, int at, quint32 value) { qToBigEndian(value, bytes.data() + at); };
+        const auto put24 = [](QByteArray& bytes, int at, quint32 value) {
+            bytes[at] = char(value >> 16);
+            bytes[at + 1] = char(value >> 8);
+            bytes[at + 2] = char(value);
+        };
+        constexpr int nominal = 20, variation = nominal + 16 + 3 * 12;
+        constexpr int defaultTable = 32, alternateTable = defaultTable + 8;
+        constexpr int variationLength = alternateTable + 4 + 3 * 5;
+        QByteArray cmap(variation + variationLength, '\0');
+        put16(cmap, 2, 2);
+        put16(cmap, 6, 5);
+        put32(cmap, 8, variation);
+        put16(cmap, 12, 3);
+        put16(cmap, 14, 10);
+        put32(cmap, 16, nominal);
+        put16(cmap, nominal, 12);
+        put32(cmap, nominal + 4, variation - nominal);
+        put32(cmap, nominal + 12, 3);
+        const std::array<quint32, 3> bases{0x4e2d, 0x6587, 0x2000b};
+        for (int i = 0; i < int(bases.size()); ++i) {
+            const int at = nominal + 16 + 12 * i;
+            put32(cmap, at, bases[i]);
+            put32(cmap, at + 4, bases[i]);
+            put32(cmap, at + 8, glyphs.at(i));
+        }
+        put16(cmap, variation, 14);
+        put32(cmap, variation + 2, variationLength);
+        put32(cmap, variation + 6, 2);
+        put24(cmap, variation + 10, 0xfe00);
+        put32(cmap, variation + 13, defaultTable);
+        put24(cmap, variation + 21, 0xe0100);
+        put32(cmap, variation + 28, alternateTable);
+        put32(cmap, variation + defaultTable, 1);
+        put24(cmap, variation + defaultTable + 4, bases[0]);
+        put32(cmap, variation + alternateTable, 3);
+        const std::array<quint32, 3> alternateBases{0x4e2d, 0x4e2e, 0x2000b};
+        for (int i = 0; i < int(alternateBases.size()); ++i) {
+            const int at = variation + alternateTable + 4 + 5 * i;
+            put24(cmap, at, alternateBases[i]);
+            put16(cmap, at + 3, quint16(glyphs.at(1)));
+        }
+        addSfntTable(font, QByteArrayLiteral("cmap"), cmap);
+        const QString family = QStringLiteral("Ideograph Variation Regression Face");
+        setSfntNames(font, {{1, family}, {2, QStringLiteral("Regular")}, {4, family},
+                           {6, QStringLiteral("IdeographVariationRegressionFace")}});
+        const int id = QFontDatabase::addApplicationFontFromData(font);
+        QVERIFY(id >= 0);
+        const auto cleanup = qScopeGuard([id] { QFontDatabase::removeApplicationFont(id); });
+
+        QFont request(family);
+        request.setPixelSize(16);
+        request.setHintingPreference(QFont::PreferNoHinting);
+        const auto shape = [&](const QString& text) { return SfntText::shapeLine(request, text); };
+        const auto nominalBase = shape(QStringLiteral("\u4e2d"));
+        const auto alternateNominal = shape(QStringLiteral("\u6587"));
+        const auto standard = shape(QStringLiteral("\u4e2d\ufe00"));
+        QVERIFY(nominalBase && alternateNominal && standard);
+        QCOMPARE(standard->runs.first().glyphIndexes(), nominalBase->runs.first().glyphIndexes());
+        QCOMPARE(standard->advance, nominalBase->advance);
+        QVERIFY(alternateNominal->advance != nominalBase->advance);
+        const auto unlisted = shape(QStringLiteral("\u6587\ufe00"));
+        QVERIFY(unlisted);
+        QCOMPARE(unlisted->runs.first().glyphIndexes(), alternateNominal->runs.first().glyphIndexes());
+        QCOMPARE(unlisted->advance, alternateNominal->advance);
+        for (const auto& cluster : {QStringLiteral("\u4e2d\U000e0100"),
+             QStringLiteral("\u4e2e\U000e0100"), QStringLiteral("\U0002000b\U000e0100")}) {
+            const auto varied = shape(cluster);
+            QVERIFY(varied);
+            QCOMPARE(varied->runs.size(), 1);
+            QCOMPARE(varied->runs.first().glyphIndexes(), QList<quint32>{glyphs.at(1)});
+            QCOMPARE(varied->runs.first().positions(), QList<QPointF>{QPointF()});
+            QCOMPARE(varied->advance, alternateNominal->advance);
+        }
+        QVERIFY(!shape(QStringLiteral("\u4e2e")));
+        QVERIFY(!shape(QStringLiteral("\u4e2d\U000e0101")));
+        QVERIFY(!shape(QStringLiteral("\ufe00\u4e2d")));
+        QVERIFY(!shape(QStringLiteral("\u4e2d\ufe00\U000e0100")));
+        QVERIFY(!shape(QString(QChar(0xd840))));
+
+        request.setFamilies({AppFonts::family(), family});
+        const auto ordered = shape(QStringLiteral("\u4e2d\U000e0100\u4e2d"));
+        QVERIFY(ordered);
+        QCOMPARE(ordered->runs.size(), 2);
+        QCOMPARE(ordered->runs.at(0).rawFont().familyName(), family);
+        QCOMPARE(ordered->runs.at(0).glyphIndexes(), QList<quint32>{glyphs.at(1)});
+        QCOMPARE(ordered->runs.at(1).rawFont().familyName(), AppFonts::family());
+        QCOMPARE(ordered->runs.at(1).positions(), QList<QPointF>{QPointF(alternateNominal->advance, 0)});
+    }
+
+    void svgFontGlyphsUseSharedDocumentsAndTheOpenTypeBaseline() {
+        const auto makeTable = [](quint16 first, quint16 last, const QByteArray& doc) {
+            QByteArray table(24, '\0');
+            qToBigEndian<quint32>(10, table.data() + 2);
+            qToBigEndian<quint16>(1, table.data() + 10);
+            qToBigEndian(first, table.data() + 12);
+            qToBigEndian(last, table.data() + 14);
+            qToBigEndian<quint32>(14, table.data() + 16);
+            qToBigEndian<quint32>(doc.size(), table.data() + 20);
+            return table + doc;
+        };
+        const QByteArray document = R"SVG(<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 1000 1000 1000"><defs><rect id="part" width="400" height="500"/></defs><g id="glyph42" transform="translate(100 400)"><use xlink:href="#part" fill="currentColor"/><rect x="500" width="300" height="500" fill="var(--color0,blue)"/></g><rect id="glyph43" x="0" y="200" width="1000" height="600" fill="red"/></svg>)SVG";
+        const auto gzip = QByteArray::fromBase64("H4sIAAAAAAAC/22QUW+DIBSF/wq5e2mTtVDtlmjEh+6XOEUgo2IuKPbfF3Fbm2UvBHLP+c7hVm6WZLmawXFQ3o8lpSGEY8iPFiXNGGM0KmCTlIvRw9d/wlNRFDRNgcxahItdODByiv7HAXXVid7VFYrWE91xGBv0QILuvOJwjgqihJbKc3iLD1pXdDPIpJbmNqpzBsRjM7je4pVDuprGi11MIBGxjymTEySVKRWKnsPLltNrYzi0E6IY/Ic1FteIVGbZEn+q5H+rfHvnBneHQ7ta2eunmcQ+lZRPX9pK5rAio+/GIXsCpzX8kt8fZBRdQsVl13fYjb2GlAEAAA==");
+        const auto cpal = QByteArray::fromHex("00000001000100010000000e0000ff0000ff");
+        const auto table = makeTable(42, 43, document);
+        const auto transform = QTransform::fromTranslate(2, 20);
+        const auto glyph = SvgGlyph::render(table, cpal, 42, 1000, 20, transform, Qt::green, false,
+                         ClearTypeText::rasterizeSvgOutlineForTest, false, false);
+        QCOMPARE(glyph.status, FontGlyphImage::Rendered);
+        QCOMPARE(glyph.offset, QPoint(3, 7));
+        const auto pixel = [&](const FontGlyphImage& g, const QPoint& pos) {
+            return g.image.pixelColor(pos - g.offset);
+        };
+        QCOMPARE(pixel(glyph, QPoint(7, 12)), QColor(Qt::green));
+        QCOMPARE(pixel(glyph, QPoint(17, 12)), QColor(Qt::blue));
+        QCOMPARE(pixel(glyph, QPoint(12, 12)).alpha(), 0);
+        const auto other = SvgGlyph::render(table, cpal, 43, 1000, 20, transform, Qt::green, false,
+                         ClearTypeText::rasterizeSvgOutlineForTest, false, false);
+        QCOMPARE(other.status, FontGlyphImage::Rendered);
+        QCOMPARE(pixel(other, QPoint(7, 12)), QColor(Qt::red));
+        const auto compressed = SvgGlyph::render(makeTable(42, 43, gzip), cpal, 42, 1000, 20, transform, Qt::green, false,
+                         ClearTypeText::rasterizeSvgOutlineForTest, false, false);
+        QCOMPARE(compressed.status, FontGlyphImage::Rendered);
+        QCOMPARE(compressed.offset, glyph.offset);
+        QCOMPARE(compressed.image, glyph.image);
+        QCOMPARE(SvgGlyph::render(table, cpal, 44, 1000, 20, transform, Qt::green, false,
+                         ClearTypeText::rasterizeSvgOutlineForTest, false).status,
+                 FontGlyphImage::Missing);
+        auto external = document;
+        external.replace("#part", "other.svg#part");
+        QCOMPARE(SvgGlyph::render(makeTable(42, 43, external), cpal, 42, 1000, 20, transform, Qt::green, false,
+                         ClearTypeText::rasterizeSvgOutlineForTest, false).status,
+                 FontGlyphImage::Unsupported);
+
+        const QByteArray arcs =
+            "<svg xmlns='http://www.w3.org/2000/svg' color='green'>"
+            "<defs><path id='oval' d='M0 10A2 4 0 0120 10a2 4 0 01-20 0z'/></defs>"
+            "<g id='glyph42' transform='translate(10 12)' fill='currentColor'>"
+            "<use href='#oval' x='3' y='4'/></g>"
+            "<path id='glyph43' fill='blue' d='M40 38A10 5 -90 1040 58a10 5 -90 10 0 -20z'/>"
+            "</svg>";
+        const auto strict = [&](const QByteArray& svg, quint32 id) {
+            return SvgGlyph::render(makeTable(42, 43, svg), {}, id, 100, 100, QTransform(), Qt::black,
+                                    false, ClearTypeText::rasterizeSvgOutlineForTest, false, false);
+        };
+        const auto firstOval = strict(arcs, 42);
+        QCOMPARE(firstOval.status, FontGlyphImage::Rendered);
+        QCOMPARE(firstOval.offset, QPoint(12, 5));
+        QCOMPARE(firstOval.image.size(), QSize(22, 42));
+        QCOMPARE(pixel(firstOval, QPoint(23, 12)), QColor(QStringLiteral("green")));
+        QCOMPARE(pixel(firstOval, QPoint(23, 40)), QColor(QStringLiteral("green")));
+        QCOMPARE(pixel(firstOval, QPoint(14, 9)).alpha(), 0);
+        const auto secondOval = strict(arcs, 43);
+        QCOMPARE(secondOval.status, FontGlyphImage::Rendered);
+        QCOMPARE(secondOval.offset, QPoint(34, 37));
+        QCOMPARE(secondOval.image.size(), QSize(12, 22));
+        QCOMPARE(pixel(secondOval, QPoint(36, 48)), QColor(Qt::blue));
+        QCOMPARE(pixel(secondOval, QPoint(43, 48)), QColor(Qt::blue));
+        QCOMPARE(pixel(secondOval, QPoint(35, 38)).alpha(), 0);
+
+        const QByteArray arcTail =
+            "<svg xmlns='http://www.w3.org/2000/svg' id='glyph42'>"
+            "<path fill='red' d='M10 0A10 10 0 0 1 -7.0710678118654755 7.0710678118654755L0 0z'/>"
+            "</svg>";
+        const auto sector = strict(arcTail, 42);
+        QCOMPARE(sector.status, FontGlyphImage::Rendered);
+        QCOMPARE(pixel(sector, QPoint(2, 5)), QColor(Qt::red));
+        QCOMPARE(pixel(sector, QPoint(-4, 7)), QColor(Qt::red));
+        QCOMPARE(pixel(sector, QPoint(-5, 1)).alpha(), 0);
+
+        const QByteArray affine =
+            "<svg xmlns='http://www.w3.org/2000/svg' id='glyph42'>"
+            "<g transform='translate(20,10), scale(2 3) rotate(90 2 2)'>"
+            "<polygon points='0,0 6,0 0,4' fill='red'/></g>"
+            "<polyline transform='matrix(1 0 0 1 50 10) skewX(45) skewY(45)'"
+            " points='0,0 8,0 0,8' fill='blue'/>"
+            "</svg>";
+        const auto transformed = strict(affine, 42);
+        QCOMPARE(transformed.status, FontGlyphImage::Rendered);
+        QCOMPARE(transformed.offset, QPoint(19, 9));
+        QCOMPARE(pixel(transformed, QPoint(27, 14)), QColor(Qt::red));
+        QCOMPARE(pixel(transformed, QPoint(21, 22)).alpha(), 0);
+        QCOMPARE(pixel(transformed, QPoint(57, 15)), QColor(Qt::blue));
+        QCOMPARE(pixel(transformed, QPoint(55, 11)).alpha(), 0);
+        auto malformedTransform = affine;
+        malformedTransform.replace("scale(2 3)", "scale(2 3,)");
+        QCOMPARE(strict(malformedTransform, 42).status, FontGlyphImage::Unsupported);
+
+        auto malformedArc = arcs;
+        malformedArc.replace("0120 10", "0220 10");
+        QCOMPARE(strict(malformedArc, 42).status, FontGlyphImage::Unsupported);
+        QCOMPARE(strict(malformedArc, 43).status, FontGlyphImage::Rendered);
+        const QByteArray cyclic =
+            "<svg xmlns='http://www.w3.org/2000/svg'><defs>"
+            "<use id='loop' href='#glyph42'/></defs>"
+            "<use id='glyph42' href='#loop'/></svg>";
+        QCOMPARE(strict(cyclic, 42).status, FontGlyphImage::Unsupported);
+
+        const QByteArray solid =
+            "<svg xmlns=\"http://www.w3.org/2000/svg\" id=\"glyph42\">"
+            "<g transform=\"translate(10 12)\" color=\"#228844\" fill=\"currentColor\">"
+            "<path fill-rule=\"evenodd\" d=\"M0 0h24v24h-24z M6 6q6-4 12 0v12q-6 4-12 0z\"/>"
+            "<rect x=\"30\" y=\"2\" width=\"6\" height=\"8\" fill=\"blue\" fill-opacity=\".5\"/>"
+            "<ellipse cx=\"45\" cy=\"6\" rx=\"4\" ry=\"3\" fill=\"red\"/>"
+            "<path fill=\"blue\" d=\"M0 30 C0 24 4 24 8 30 S16 36 16 30 v10 H0z\"/>"
+            "</g></svg>";
+        const auto native = SvgGlyph::render(makeTable(42, 42, solid), {}, 42, 100, 100, QTransform(),
+                                             Qt::black, false, ClearTypeText::rasterizeSvgOutlineForTest, false, false);
+        QCOMPARE(native.status, FontGlyphImage::Rendered);
+        QCOMPARE(native.offset, QPoint(9, 11));
+        QCOMPARE(pixel(native, QPoint(13, 15)), QColor(QStringLiteral("#228844")));
+        QCOMPARE(pixel(native, QPoint(22, 24)).alpha(), 0);
+        QCOMPARE(pixel(native, QPoint(42, 16)), QColor(0, 0, 255, 128));
+        QCOMPARE(pixel(native, QPoint(55, 18)), QColor(Qt::red));
+        QCOMPARE(pixel(native, QPoint(13, 49)), QColor(Qt::blue));
+
+        const QByteArray gradients =
+            "<svg xmlns='http://www.w3.org/2000/svg' id='glyph42' color='red'>"
+            "<defs><linearGradient id='derived' href='#coords' x2='70%' gradientTransform='translate(.1 0)'/>"
+            "<linearGradient id='coords' href='#stops' x1='20%' spreadMethod='reflect'/>"
+            "<linearGradient id='stops'>"
+            "<stop offset='0%' stop-color='currentColor' stop-opacity='.5'/>"
+            "<stop offset='100%' stop-color='blue'/></linearGradient>"
+            "<radialGradient id='circle' gradientUnits='userSpaceOnUse' cx='40' cy='12' r='8' fx='38'>"
+            "<stop offset='0' stop-color='white'/><stop offset='1' stop-color='black'/></radialGradient>"
+            "<linearGradient id='repeat' gradientUnits='userSpaceOnUse' x2='8' spreadMethod='repeat'>"
+            "<stop offset='0' stop-color='black'/><stop offset='1' stop-color='white'/></linearGradient>"
+            "</defs>"
+            "<rect x='4' y='2' width='20' height='8' fill='url(#derived)' fill-opacity='.5'/>"
+            "<rect x='30' y='2' width='20' height='20' fill='url(#circle)'/>"
+            "<rect y='22' width='20' height='6' fill='url(#repeat)'/>"
+            "</svg>";
+        const auto gradientGlyph = strict(gradients, 42);
+        QCOMPARE(gradientGlyph.status, FontGlyphImage::Rendered);
+        const auto gradientMix = pixel(gradientGlyph, QPoint(12, 5));
+        QVERIFY(qAbs(gradientMix.alpha() - 80) <= 1);
+        QVERIFY(qAbs(gradientMix.red() - 191) <= 4);
+        QVERIFY(qAbs(gradientMix.blue() - 64) <= 4);
+        QVERIFY(pixel(gradientGlyph, QPoint(10, 5)).red() > 220);
+        QVERIFY(pixel(gradientGlyph, QPoint(5, 5)).blue() > 95);
+        QVERIFY(pixel(gradientGlyph, QPoint(38, 12)).red() > 225);
+        QCOMPARE(pixel(gradientGlyph, QPoint(49, 12)), QColor(Qt::black));
+        QCOMPARE(pixel(gradientGlyph, QPoint(2, 24)), pixel(gradientGlyph, QPoint(10, 24)));
+        QVERIFY(pixel(gradientGlyph, QPoint(6, 24)).red() > 190);
+
+        auto cyclicGradient = gradients;
+        cyclicGradient.replace("href='#stops'", "href='#derived'");
+        QCOMPARE(strict(cyclicGradient, 42).status, FontGlyphImage::Unsupported);
+
+        const QByteArray vectors =
+            "<svg xmlns=\"http://www.w3.org/2000/svg\" id=\"glyph42\">"
+            "<defs><linearGradient id=\"linear\" x1=\"0\" x2=\"1\" y1=\"0\" y2=\"0\">"
+            "<stop offset=\"0\" stop-color=\"red\"/><stop offset=\"1\" stop-color=\"blue\"/>"
+            "</linearGradient><radialGradient id=\"radial\">"
+            "<stop offset=\"0\" stop-color=\"white\"/><stop offset=\"1\" stop-color=\"black\"/>"
+            "</radialGradient></defs>"
+            "<path fill=\"url(#linear)\" fill-rule=\"evenodd\" d=\"M0 0H20V20H0Z M5 5H15V15H5Z\"/>"
+            "<rect x=\"30\" width=\"20\" height=\"20\" fill=\"url(#radial)\"/>"
+            "<path d=\"M0 27H20\" stroke-width=\"2\" stroke=\"red\" fill=\"none\"/>"
+            "<rect x=\"30\" y=\"25\" width=\"20\" height=\"5\" fill=\"red\"/>"
+            "<rect x=\"30\" y=\"25\" width=\"10\" height=\"5\" fill=\"blue\" fill-opacity=\".5\"/>"
+            "</svg>";
+        const auto vector = strict(vectors, 42);
+        QCOMPARE(vector.status, FontGlyphImage::Rendered);
+        QCOMPARE(pixel(vector, QPoint(10, 10)).alpha(), 0);
+        QVERIFY(pixel(vector, QPoint(2, 10)).red() > 210);
+        QVERIFY(pixel(vector, QPoint(17, 10)).blue() > 210);
+        QVERIFY(pixel(vector, QPoint(40, 10)).red() > 225);
+        QVERIFY(pixel(vector, QPoint(31, 10)).red() < 50);
+        QCOMPARE(pixel(vector, QPoint(10, 26)), QColor(Qt::red));
+        QCOMPARE(pixel(vector, QPoint(10, 24)).alpha(), 0);
+        const auto blended = pixel(vector, QPoint(35, 27));
+        QCOMPARE(blended.alpha(), 255);
+        QVERIFY(qAbs(blended.red() - 128) <= 1 && qAbs(blended.blue() - 128) <= 1);
+
+        const QByteArray strokes =
+            "<svg xmlns='http://www.w3.org/2000/svg' id='glyph42'><defs>"
+            "<linearGradient id='ink' gradientUnits='userSpaceOnUse' x2='8'>"
+            "<stop offset='0' stop-color='red'/><stop offset='1' stop-color='blue'/>"
+            "</linearGradient></defs>"
+            "<g transform='translate(3 0)' color='red' stroke='currentColor' stroke-opacity='.5' "
+            "stroke-width='2' stroke-dasharray='4 2 2' stroke-dashoffset='1'>"
+            "<line y1='8' x2='24' y2='8'/></g>"
+            "<line x1='2' y1='16' x2='10' y2='16' stroke='blue' stroke-linecap='square' stroke-width='4'/>"
+            "<line x1='16' y1='16' x2='20' y2='16' stroke='green' stroke-linecap='round' stroke-width='4'/>"
+            "<line y1='24' x2='8' y2='24' stroke='url(#ink)' stroke-width='2'/>"
+            "<path d='M26 20 L30 12 L34 20' fill='none' stroke='black' stroke-width='4' stroke-linejoin='miter'/>"
+            "<path d='M36 20 L40 12 L44 20' fill='none' stroke='black' stroke-width='4' stroke-linejoin='bevel'/>"
+            "</svg>";
+        const auto stroked = strict(strokes, 42);
+        QCOMPARE(stroked.status, FontGlyphImage::Rendered);
+        QCOMPARE(stroked.offset, QPoint(-1, 6));
+        QCOMPARE(pixel(stroked, QPoint(4, 8)), QColor(255, 0, 0, 128));
+        QCOMPARE(pixel(stroked, QPoint(7, 8)).alpha(), 0);
+        QCOMPARE(pixel(stroked, QPoint(9, 8)), QColor(255, 0, 0, 128));
+        QCOMPARE(pixel(stroked, QPoint(11, 8)).alpha(), 0);
+        QCOMPARE(pixel(stroked, QPoint(0, 14)), QColor(Qt::blue));
+        const auto roundCap = pixel(stroked, QPoint(14, 14)).alpha();
+        QVERIFY(roundCap > 0 && roundCap < 255);
+        QVERIFY(pixel(stroked, QPoint(0, 24)).red() > 225);
+        QVERIFY(pixel(stroked, QPoint(7, 24)).blue() > 225);
+        QVERIFY(pixel(stroked, QPoint(29, 9)).alpha() > 0);
+        QCOMPARE(pixel(stroked, QPoint(39, 9)).alpha(), 0);
+        auto malformedStroke = strokes;
+        malformedStroke.replace("stroke-dasharray='4 2 2'", "stroke-dasharray='4,-2'");
+        QCOMPARE(strict(malformedStroke, 42).status, FontGlyphImage::Unsupported);
+
+        const QByteArray bitmapAndDashes =
+            "<svg xmlns='http://www.w3.org/2000/svg' id='glyph42'>"
+            "<path d='M0 10H20' stroke='red' stroke-width='2' stroke-dasharray='4 4' fill='none'/>"
+            "<image width='2' height='2' transform='translate(5 0) scale(-1 1)' "
+            "href='data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAEklEQVR4nGP4z8AAQmCqgQEIAD1XBXyBvW6rAAAAAElFTkSuQmCC'/>"
+            "</svg>";
+        const auto mixed = strict(bitmapAndDashes, 42);
+        QCOMPARE(mixed.status, FontGlyphImage::Rendered);
+        QCOMPARE(pixel(mixed, QPoint(1, 9)), QColor(Qt::red));
+        QCOMPARE(pixel(mixed, QPoint(5, 9)).alpha(), 0);
+        QCOMPARE(pixel(mixed, QPoint(9, 9)), QColor(Qt::red));
+        QCOMPARE(pixel(mixed, QPoint(3, 0)), QColor(Qt::blue));
+        QCOMPARE(pixel(mixed, QPoint(4, 0)), QColor(Qt::red));
+        QCOMPARE(pixel(mixed, QPoint(3, 1)).alpha(), 0);
+        QCOMPARE(pixel(mixed, QPoint(4, 1)), QColor(0, 255, 0, 128));
+
+        const QByteArray pngUri =
+            "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAEklEQVR4nGP4z8AAQmCqgQEIAD1XBXyBvW6rAAAAAElFTkSuQmCC";
+        QImage jpegPixels(3, 2, QImage::Format_RGB32);
+        jpegPixels.fill(QColor(48, 96, 144));
+        QBuffer jpegBuffer;
+        QVERIFY(jpegBuffer.open(QIODevice::WriteOnly));
+        QVERIFY(jpegPixels.save(&jpegBuffer, "JPEG", 100));
+        const QByteArray jpegUri = "data:image/jpeg;base64," + jpegBuffer.data().toBase64();
+        const QByteArray rasterLayout =
+            "<svg xmlns='http://www.w3.org/2000/svg' id='glyph42'>"
+            "<image width='6' height='2' href='" + pngUri + "'/>"
+            "<image x='8' width='3.5' height='2.5' preserveAspectRatio='none' image-rendering='optimizeQuality'"
+            " opacity='.5' href='" + pngUri + "'/>"
+            "<image x='14' width='4' height='2' preserveAspectRatio='xMidYMax slice' href='" + pngUri + "'/>"
+            "<image x='20' width='6' height='4' href='" + jpegUri + "'/>"
+            "</svg>";
+        const auto laidOut = strict(rasterLayout, 42);
+        QCOMPARE(laidOut.status, FontGlyphImage::Rendered);
+        QCOMPARE(pixel(laidOut, QPoint(1, 0)).alpha(), 0);
+        QCOMPARE(pixel(laidOut, QPoint(2, 0)), QColor(Qt::red));
+        QCOMPARE(pixel(laidOut, QPoint(3, 0)), QColor(Qt::blue));
+        const auto interpolated = pixel(laidOut, QPoint(9, 0));
+        QCOMPARE(interpolated.alpha(), 128);
+        QVERIFY(qAbs(interpolated.red() - 164) <= 2);
+        QVERIFY(qAbs(interpolated.blue() - 91) <= 2);
+        QCOMPARE(pixel(laidOut, QPoint(14, 0)), QColor(0, 255, 0, 128));
+        QCOMPARE(pixel(laidOut, QPoint(17, 0)).alpha(), 0);
+        const auto jpeg = pixel(laidOut, QPoint(22, 2));
+        QCOMPARE(jpeg.alpha(), 255);
+        QVERIFY(qAbs(jpeg.red() - 48) <= 2 && qAbs(jpeg.green() - 96) <= 2 && qAbs(jpeg.blue() - 144) <= 2);
+
+        auto corruptBitmap = rasterLayout;
+        corruptBitmap.replace(pngUri, "data:image/png;base64,AAAA");
+        QCOMPARE(strict(corruptBitmap, 42).status, FontGlyphImage::Unsupported);
+
+        auto styledBitmap = bitmapAndDashes;
+        styledBitmap.replace("stroke='red'", "style='stroke:red'");
+        QCOMPARE(strict(styledBitmap, 42).status, FontGlyphImage::Unsupported);
+        const auto legacyBitmap = SvgGlyph::render(makeTable(42, 42, styledBitmap), {}, 42, 100, 100,
+                                                   QTransform(), Qt::black, false,
+                                                   ClearTypeText::rasterizeSvgOutlineForTest, false);
+        QCOMPARE(legacyBitmap.status, FontGlyphImage::Rendered);
+        QCOMPARE(pixel(legacyBitmap, QPoint(4, 1)), QColor(0, 255, 0, 128));
+        QCOMPARE(pixel(legacyBitmap, QPoint(1, 9)), QColor(Qt::red));
+
+        const QByteArray clipped =
+            "<svg xmlns='http://www.w3.org/2000/svg' clip-path='url(#page)'>"
+            "<defs><clipPath id='page'><rect width='18' height='20'/></clipPath>"
+            "<clipPath id='cutout' transform='translate(2 0)'>"
+            "<path clip-rule='evenodd' d='M0 0H20V20H0Z M4 4H12V12H4Z'/>"
+            "</clipPath></defs>"
+            "<g id='glyph42' clip-path='url(#cutout)'><rect width='20' height='20' fill='red'/></g>"
+            "</svg>";
+        const auto trimmed = strict(clipped, 42);
+        QCOMPARE(trimmed.status, FontGlyphImage::Rendered);
+        QCOMPARE(pixel(trimmed, QPoint(1, 8)).alpha(), 0);
+        QCOMPARE(pixel(trimmed, QPoint(4, 8)), QColor(Qt::red));
+        QCOMPARE(pixel(trimmed, QPoint(8, 8)).alpha(), 0);
+        QCOMPARE(pixel(trimmed, QPoint(16, 8)), QColor(Qt::red));
+        QCOMPARE(pixel(trimmed, QPoint(19, 8)).alpha(), 0);
+        const QByteArray sharedEdge =
+            "<svg xmlns='http://www.w3.org/2000/svg' clip-path='url(#outer)'>"
+            "<defs><clipPath id='outer'><rect x='0.5' width='3' height='4'/>"
+            "<rect x='0.5' width='3' height='4'/></clipPath>"
+            "<clipPath id='inner'><rect x='0.5' width='2' height='4'/></clipPath></defs>"
+            "<rect id='glyph42' x='0.5' width='3.5' height='4' clip-path='url(#inner)'/>"
+            "</svg>";
+        const auto shared = strict(sharedEdge, 42);
+        QCOMPARE(shared.status, FontGlyphImage::Rendered);
+        QCOMPARE(pixel(shared, QPoint(0, 1)).alpha(), 128);
+        QCOMPARE(pixel(shared, QPoint(1, 1)).alpha(), 255);
+        QCOMPARE(pixel(shared, QPoint(2, 1)).alpha(), 128);
+        QCOMPARE(pixel(shared, QPoint(3, 1)).alpha(), 0);
+        const QByteArray objectClip =
+            "<svg xmlns='http://www.w3.org/2000/svg'><defs>"
+            "<clipPath id='half' clipPathUnits='objectBoundingBox'><rect x='.5' width='.5' height='1'/></clipPath>"
+            "</defs><rect id='glyph42' x='4' y='2' width='20' height='8' fill='red' "
+            "stroke='blue' stroke-width='4' clip-path='url(#half)'/></svg>";
+        const auto object = strict(objectClip, 42);
+        QCOMPARE(object.status, FontGlyphImage::Rendered);
+        QCOMPARE(pixel(object, QPoint(13, 5)).alpha(), 0);
+        QCOMPARE(pixel(object, QPoint(14, 5)), QColor(Qt::red));
+        QCOMPARE(pixel(object, QPoint(23, 5)), QColor(Qt::blue));
+        QCOMPARE(pixel(object, QPoint(24, 5)).alpha(), 0);
+        auto percentageClip = objectClip;
+        percentageClip.replace("x='.5' width='.5' height='1'", "x='50%' width='50%' height='100%'");
+        const auto percentage = strict(percentageClip, 42);
+        QCOMPARE(percentage.status, FontGlyphImage::Rendered);
+        QCOMPARE(percentage.offset, object.offset);
+        QCOMPARE(percentage.image, object.image);
+        auto solidObjectClip = percentageClip;
+        solidObjectClip.replace("stroke='blue' stroke-width='4' ", "");
+        const auto clippedObject = strict(solidObjectClip, 42);
+        QCOMPARE(clippedObject.status, FontGlyphImage::Rendered);
+        QCOMPARE(pixel(clippedObject, QPoint(13, 5)).alpha(), 0);
+        QCOMPARE(pixel(clippedObject, QPoint(14, 5)), QColor(Qt::red));
+        QCOMPARE(pixel(clippedObject, QPoint(23, 5)), QColor(Qt::red));
+        QCOMPARE(pixel(clippedObject, QPoint(24, 5)).alpha(), 0);
+
+        const QByteArray masked =
+            "<svg xmlns='http://www.w3.org/2000/svg'>"
+            "<defs><mask id='ink' x='0' y='0' width='87.5%' height='100%'"
+            " maskContentUnits='objectBoundingBox'>"
+            "<rect width='.25' height='1' fill='red'/>"
+            "<rect x='.25' width='.25' height='1' fill='#00ff00'/>"
+            "<rect x='.5' width='.5' height='1' fill='white' fill-opacity='.5'/>"
+            "</mask></defs>"
+            "<rect id='glyph42' x='4' y='2' width='8' height='4' fill='blue' mask='url(#ink)'/>"
+            "</svg>";
+        const auto luminance = strict(masked, 42);
+        QCOMPARE(luminance.status, FontGlyphImage::Rendered);
+        QCOMPARE(pixel(luminance, QPoint(4, 3)), QColor(0, 0, 255, 54));
+        QCOMPARE(pixel(luminance, QPoint(6, 3)), QColor(0, 0, 255, 182));
+        QVERIFY(qAbs(pixel(luminance, QPoint(10, 3)).alpha() - 127) <= 1);
+        QCOMPARE(pixel(luminance, QPoint(11, 3)).alpha(), 0);
+        auto alphaMask = masked;
+        alphaMask.replace("<mask id=", "<mask mask-type='alpha' id=");
+        const auto alpha = strict(alphaMask, 42);
+        QCOMPARE(alpha.status, FontGlyphImage::Rendered);
+        QCOMPARE(pixel(alpha, QPoint(4, 3)), QColor(Qt::blue));
+        QVERIFY(qAbs(pixel(alpha, QPoint(10, 3)).alpha() - 128) <= 1);
+        auto missingMask = masked;
+        missingMask.replace("url(#ink)", "url(#missing)");
+        QCOMPARE(strict(missingMask, 42).status, FontGlyphImage::Unsupported);
+
+        const QByteArray compoundMask =
+            "<svg xmlns='http://www.w3.org/2000/svg' mask='url(#outer)'><defs>"
+            "<clipPath id='clip'><rect x='2' width='8' height='6'/></clipPath>"
+            "<linearGradient id='fade' gradientUnits='userSpaceOnUse' x2='8'>"
+            "<stop offset='0' stop-opacity='0'/><stop offset='1' stop-color='white'/></linearGradient>"
+            "<rect id='band' width='12' height='6'/>"
+            "<mask id='outer' mask-type='alpha' maskUnits='userSpaceOnUse' x='0' y='0' width='12' height='6'>"
+            "<use href='#band' fill='url(#fade)'/></mask>"
+            "<mask id='inner' mask-type='alpha' maskUnits='userSpaceOnUse' x='0' y='0' width='8.5' height='6'>"
+            "<rect width='12' height='6' fill='white' fill-opacity='.5'/></mask></defs>"
+            "<rect id='glyph42' width='12' height='6' fill='red' clip-path='url(#clip)' mask='url(#inner)'/>"
+            "</svg>";
+        const auto compound = strict(compoundMask, 42);
+        QCOMPARE(compound.status, FontGlyphImage::Rendered);
+        QCOMPARE(pixel(compound, QPoint(1, 2)).alpha(), 0);
+        QCOMPARE(pixel(compound, QPoint(4, 2)), QColor(255, 0, 0, 72));
+        QCOMPARE(pixel(compound, QPoint(8, 2)), QColor(255, 0, 0, 64));
+        QCOMPARE(pixel(compound, QPoint(9, 2)).alpha(), 0);
+
+        auto emptyMask = compoundMask;
+        emptyMask.replace("width='8.5'", "width='0'");
+        const auto empty = strict(emptyMask, 42);
+        QCOMPARE(empty.status, FontGlyphImage::Rendered);
+        QCOMPARE(pixel(empty, QPoint(4, 2)).alpha(), 0);
+
+        auto styledMask = masked;
+        styledMask.replace("height='1' fill='red'", "height='1' style='fill:red'");
+        QCOMPARE(strict(styledMask, 42).status, FontGlyphImage::Unsupported);
+        const auto compatible = SvgGlyph::render(makeTable(42, 42, styledMask), {}, 42, 100, 100,
+                                                 QTransform(), Qt::black, false,
+                                                 ClearTypeText::rasterizeSvgOutlineForTest, false);
+        QCOMPARE(compatible.status, FontGlyphImage::Rendered);
+        QCOMPARE(pixel(compatible, QPoint(4, 3)), QColor(0, 0, 255, 54));
+
+        auto unresolvedClip = clipped;
+        unresolvedClip.replace("url(#cutout)", "url(#missing)");
+        QCOMPARE(SvgGlyph::render(makeTable(42, 42, unresolvedClip), {}, 42, 100, 100, QTransform(),
+                                  Qt::black, false, ClearTypeText::rasterizeSvgOutlineForTest, false).status,
+                 FontGlyphImage::Unsupported);
+
+        QFile fixture(QStringLiteral(":/fonts/sfns-menu.ttf"));
+        QVERIFY(fixture.open(QIODevice::ReadOnly));
+        QByteArray font = fixture.readAll();
+        const QRawFont original(font, 20, QFont::PreferNoHinting);
+        const auto index = original.glyphIndexesForString(QStringLiteral("A")).value(0);
+        QVERIFY(index > 0 && index < 65535);
+        const QByteArray root = QByteArrayLiteral("<svg xmlns='http://www.w3.org/2000/svg' id='glyph")
+            + QByteArray::number(index) + QByteArrayLiteral("'><rect y='-500' width='1000' height='500' fill='red'/></svg>");
+        const auto rootTable = makeTable(index, index, root);
+        addSfntTable(font, QByteArrayLiteral("SVG "), rootTable);
+        const QRawFont face(font, 20, QFont::PreferNoHinting);
+        QVERIFY(face.isValid());
+        QCOMPARE(face.fontTable("SVG "), rootTable);
+        QGlyphRun run;
+        run.setRawFont(face);
+        run.setGlyphIndexes({index});
+        run.setPositions({QPointF()});
+        QImage image;
+        QRect bounds;
+        QVERIFY(ClearTypeText::rasterizeGlyphRuns({run}, QFont(), Qt::black, QPointF(2, 20), 1, image, bounds));
+        QVERIFY(bounds.contains(6, 17));
+        QCOMPARE(image.pixelColor(QPoint(6, 17) - bounds.topLeft()), QColor(Qt::red));
+    }
+
+    void variableColrUsesTheGlyphRunInstance() {
+        QFile fixture(QStringLiteral(":/fonts/sfns-menu.ttf"));
+        QVERIFY(fixture.open(QIODevice::ReadOnly));
+        QByteArray font = fixture.readAll();
+        const QRawFont source(font, 16, QFont::PreferNoHinting);
+        QVERIFY(source.isValid());
+        const quint16 glyph = quint16(source.glyphIndexesForString(QStringLiteral("A")).value(0));
+        const quint16 em = quint16(source.unitsPerEm());
+        QVERIFY(glyph);
+
+        const auto u16 = [](QByteArray& bytes, int at, quint16 value) { qToBigEndian(value, bytes.data() + at); };
+        const auto u32 = [](QByteArray& bytes, int at, quint32 value) { qToBigEndian(value, bytes.data() + at); };
+
+        const QList<QPair<quint16, QString>> names{
+            {1, QStringLiteral("COLR Variation Regression Face")}, {2, QStringLiteral("Regular")},
+            {4, QStringLiteral("COLR Variation Regression Face Regular")},
+            {6, QStringLiteral("COLRVariationRegressionFace-Regular")}, {256, QStringLiteral("Weight")}
+        };
+        setSfntNames(font, names);
+
+        QByteArray fvar(36, '\0');
+        u16(fvar, 0, 1);
+        u16(fvar, 4, 16);
+        u16(fvar, 6, 2);
+        u16(fvar, 8, 1);
+        u16(fvar, 10, 20);
+        u16(fvar, 14, 8);
+        fvar.replace(16, 4, QByteArrayLiteral("wght"));
+        u32(fvar, 24, 100 << 16);
+        u32(fvar, 28, 900 << 16);
+        u16(fvar, 34, 256);
+        addSfntTable(font, QByteArrayLiteral("fvar"), fvar);
+
+        QByteArray gvar(20 + (source.glyphCount() + 1) * 2, '\0');
+        u16(gvar, 0, 1);
+        u16(gvar, 4, 1);
+        u16(gvar, 12, source.glyphCount());
+        u32(gvar, 16, gvar.size());
+        addSfntTable(font, QByteArrayLiteral("gvar"), gvar);
+        const auto avar = QByteArray::fromHex("00010000000000010004c000c000000000002000300040004000");
+        addSfntTable(font, QByteArrayLiteral("avar"), avar);
+
+        constexpr int base = 34, clips = 44, clip = clips + 12;
+        constexpr int translate = clip + 13, gradient = translate + 12, stops = gradient + 20;
+        constexpr int map = stops + 23, store = map + 6 + 16, regions = store + 12, data = regions + 10;
+        QByteArray colr(data + 8 + 4 * 5, '\0');
+        u16(colr, 0, 1);
+        u32(colr, 14, base);
+        u32(colr, 22, clips);
+        u32(colr, 26, map);
+        u32(colr, 30, store);
+        u32(colr, base, 1);
+        u16(colr, base + 4, glyph);
+        u32(colr, base + 6, translate - base);
+        colr[clips] = 1;
+        u32(colr, clips + 1, 1);
+        u16(colr, clips + 5, glyph);
+        u16(colr, clips + 7, glyph);
+        colr[clips + 11] = 12;
+        colr[clip] = 2;
+        u16(colr, clip + 5, em);
+        u16(colr, clip + 7, em);
+        u32(colr, clip + 9, 0);
+        colr[translate] = 15;
+        colr[translate + 3] = 12;
+        u32(colr, translate + 8, 4);
+        colr[gradient] = 5;
+        colr[gradient + 3] = 20;
+        u16(colr, gradient + 8, em);
+        u16(colr, gradient + 14, em);
+        u32(colr, gradient + 16, 6);
+        u16(colr, stops + 1, 2);
+        u16(colr, stops + 7, 0x4000);
+        u32(colr, stops + 9, 12);
+        u16(colr, stops + 13, 0x4000);
+        u16(colr, stops + 15, 1);
+        u16(colr, stops + 17, 0x4000);
+        u32(colr, stops + 19, 14);
+
+        colr[map] = 1;
+        colr[map + 1] = 2;
+        u32(colr, map + 2, 16);
+        const QByteArray mapped = QByteArray::fromHex("01000000020000000300000000040000");
+        colr.replace(map + 6, mapped.size(), mapped);
+        u16(colr, store, 1);
+        u32(colr, store + 2, regions - store);
+        u16(colr, store + 6, 1);
+        u32(colr, store + 8, data - store);
+        u16(colr, regions, 1);
+        u16(colr, regions + 2, 1);
+        u16(colr, regions + 6, 0x4000);
+        u16(colr, regions + 8, 0x4000);
+        u16(colr, data, 5);
+        u16(colr, data + 2, 0x8001);
+        u16(colr, data + 4, 1);
+        u32(colr, data + 12, em / 2);
+        u32(colr, data + 16, em / 2);
+        u32(colr, data + 20, em);
+        u32(colr, data + 24, quint32(-16384));
+        addSfntTable(font, QByteArrayLiteral("COLR"), colr);
+        const auto cpal = QByteArray::fromHex("00000002000100020000000e00000000ffffff0000ff");
+        addSfntTable(font, QByteArrayLiteral("CPAL"), cpal);
+        const int appFont = QFontDatabase::addApplicationFontFromData(font);
+        QVERIFY(appFont >= 0);
+        const auto cleanup = qScopeGuard([appFont] { QFontDatabase::removeApplicationFont(appFont); });
+        QFont request(names.front().second);
+        request.setPixelSize(16);
+        request.setHintingPreference(QFont::PreferNoHinting);
+        const auto render = [&](int weight, QRect& bounds, QImage& image) {
+            request.setVariableAxis(QFont::Tag("wght"), float(weight));
+            const auto face = QRawFont::fromFont(request);
+            QCOMPARE(face.fontTable("COLR"), colr);
+            QCOMPARE(face.glyphIndexesForString(QStringLiteral("A")).value(0), quint32(glyph));
+            QGlyphRun run;
+            run.setRawFont(face);
+            run.setGlyphIndexes({glyph});
+            run.setPositions({QPointF()});
+            QVERIFY(ClearTypeText::rasterizeGlyphRuns({run}, request, Qt::black, QPointF(0, 20), 1, image, bounds));
+        };
+
+        QRect regularBounds, variedBounds;
+        QImage regular, varied;
+        render(100, regularBounds, regular);
+        QCOMPARE(regularBounds, QRect(0, 4, 16, 16));
+        render(500, variedBounds, varied);
+        QCOMPARE(variedBounds, QRect(6, 4, 10, 16));
+        QCOMPARE(regular.pixelColor(0, 8).alpha(), 255);
+        const auto pixel = varied.pixelColor(0, 8);
+        QCOMPARE(pixel.alpha(), 67);
+        QVERIFY(pixel.red() > pixel.blue());
+        render(100, regularBounds, regular);
+        QCOMPARE(regularBounds, QRect(0, 4, 16, 16));
+    }
+
+    void colrRendersVersionOneClipsAndVersionZeroLayers() {
+        QFile fixture(QStringLiteral(":/fonts/sfns-menu.ttf"));
+        QVERIFY(fixture.open(QIODevice::ReadOnly));
+        QByteArray font = fixture.readAll();
+        const QRawFont source(font, 16, QFont::PreferNoHinting);
+        QVERIFY(source.isValid());
+        const auto indexes = source.glyphIndexesForString(QStringLiteral("AB"));
+        QCOMPARE(indexes.size(), 2);
+        QVERIFY(indexes[0] != 0 && indexes[1] != 0);
+        const auto em = quint16(source.unitsPerEm());
+
+        QByteArray cpal(22, '\0');
+        const auto u16 = [](QByteArray& bytes, int at, quint16 value) { qToBigEndian(value, bytes.data() + at); };
+        const auto u32 = [](QByteArray& bytes, int at, quint32 value) { qToBigEndian(value, bytes.data() + at); };
+        u16(cpal, 2, 2);
+        u16(cpal, 4, 1);
+        u16(cpal, 6, 2);
+        u32(cpal, 8, 14);
+        cpal.replace(14, 8, QByteArray::fromHex("0000ffffff0000ff"));
+
+        // A 固定裁剪范围，内部渐变向右移动四分之一 em。B 使用 v0 轮廓图层。
+        constexpr int base = 34, clips = 44, v0Record = 65, v0Layer = 71, paint = 75;
+        constexpr int gradient = paint + 8, line = gradient + 16;
+        QByteArray colr(line + 15, '\0');
+        u16(colr, 0, 1);
+        u16(colr, 2, 1);
+        u32(colr, 4, v0Record);
+        u32(colr, 8, v0Layer);
+        u16(colr, 12, 1);
+        u32(colr, 14, base);
+        u32(colr, 22, clips);
+        u32(colr, base, 1);
+        u16(colr, base + 4, quint16(indexes[0]));
+        u32(colr, base + 6, paint - base);
+        colr[clips] = 1;
+        u32(colr, clips + 1, 1);
+        u16(colr, clips + 5, quint16(indexes[0]));
+        u16(colr, clips + 7, quint16(indexes[0]));
+        colr[clips + 11] = 12;
+        colr[clips + 12] = 1;
+        u16(colr, clips + 17, em);
+        u16(colr, clips + 19, em);
+        u16(colr, v0Record, quint16(indexes[1]));
+        u16(colr, v0Record + 4, 1);
+        u16(colr, v0Layer, quint16(indexes[0]));
+        u16(colr, v0Layer + 2, 1);
+        colr[paint] = 14;
+        colr[paint + 3] = 8;
+        u16(colr, paint + 4, em / 4);
+        colr[gradient] = 4;
+        colr[gradient + 3] = 16;
+        u16(colr, gradient + 8, em / 2);
+        u16(colr, gradient + 14, em);
+        u16(colr, line + 1, 2);
+        u16(colr, line + 7, 0x4000);
+        u16(colr, line + 9, 0x4000);
+        u16(colr, line + 11, 0xffff);
+        u16(colr, line + 13, 0x4000);
+
+        addSfntTable(font, QByteArrayLiteral("COLR"), colr);
+        addSfntTable(font, QByteArrayLiteral("CPAL"), cpal);
+        const QRawFont face(font, 16, QFont::PreferNoHinting);
+        QVERIFY(face.isValid());
+        QCOMPARE(face.fontTable("COLR"), colr);
+        QGlyphRun run;
+        run.setRawFont(face);
+        run.setGlyphIndexes({indexes[0]});
+        run.setPositions({QPointF()});
+
+        const QFont paintFont;
+        QImage image;
+        QRect bounds;
+        const QPointF origin(2, 20);
+        QVERIFY(ClearTypeText::rasterizeGlyphRuns({run}, paintFont, Qt::green, origin, 1, image, bounds));
+        QCOMPARE(bounds, QRect(2, 4, 16, 16));
+        QCOMPARE(image.pixelColor(0, 8), QColor(Qt::red));
+        QCOMPARE(image.pixelColor(15, 8), QColor(Qt::green));
+        const QColor interpolation = image.pixelColor(7, 8);
+        QCOMPARE(interpolation, QColor(143, 112, 0));
+        QVERIFY(ClearTypeText::rasterizeGlyphRuns({run}, paintFont, Qt::green, origin + QPointF(10, 3), 1, image, bounds));
+        QCOMPARE(bounds, QRect(12, 7, 16, 16));
+        QCOMPARE(image.pixelColor(7, 8), interpolation);
+
+        run.setGlyphIndexes({indexes[1]});
+        QVERIFY(ClearTypeText::rasterizeGlyphRuns({run}, paintFont, Qt::green, origin, 1, image, bounds));
+        int covered = 0;
+        for (int y = 0; y < image.height(); ++y) {
+            for (int x = 0; x < image.width(); ++x) {
+                const QColor pixel = image.pixelColor(x, y);
+                if (pixel.alpha() > 100) {
+                    QCOMPARE(pixel.blue(), 255);
+                    QCOMPARE(pixel.red(), 0);
+                    ++covered;
+                }
+            }
+        }
+        QVERIFY(covered > 0);
+    }
+
+    void seguiEmojiColorRunsUseTheIndependentRenderer() {
+        const QString path = QDir(qEnvironmentVariable("WINDIR")).filePath(QStringLiteral("Fonts/seguiemj.ttf"));
+        const QRawFont face(path, 28, QFont::PreferNoHinting);
+        const auto colr = face.fontTable("COLR");
+        if (!face.isValid() || colr.size() < 34 || qFromBigEndian<quint16>(colr.constData()) != 1)
+            QSKIP("The installed Segoe UI Emoji does not contain COLRv1");
+
+        const auto glyphs = face.glyphIndexesForString(QString::fromUtf8("\xf0\x9f\x98\x80\xf0\x9f\x8d\x8e\xf0\x9f\x93\x98"));
+        QCOMPARE(glyphs.size(), 3);
+        for (const quint32 glyph : glyphs)
+            QVERIFY(glyph != 0);
+        QGlyphRun run;
+        run.setRawFont(face);
+        run.setGlyphIndexes(glyphs);
+        run.setPositions({QPointF(0, 0), QPointF(32, 0), QPointF(64, 0)});
+
+        QImage target(224, 80, QImage::Format_ARGB32_Premultiplied);
+        target.fill(Qt::transparent);
+        QPainter painter(&target);
+        painter.setClipRect(QRect(0, 0, 128, 80));
+        painter.scale(1.5, 1.5);
+        QVERIFY(ClearTypeText::drawGlyphRun(painter, QPointF(5, 30), run));
+        painter.end();
+        std::array<int, 3> palettePixels{};
+        for (int y = 0; y < target.height(); ++y) {
+            for (int x = 0; x < target.width(); ++x) {
+                const auto rgb = target.pixel(x, y);
+                if (x >= 128) {
+                    QCOMPARE(qAlpha(rgb), 0);
+                } else if (qAlpha(rgb) > 200 && qRed(rgb) != qBlue(rgb)) {
+                    ++palettePixels[qMin(x / 48, 2)];
+                }
+            }
+        }
+        for (const int count : palettePixels)
+            QVERIFY(count > 20);
+    }
+
+    void fixedPointGlyphCoverageIntegratesEdgesAndClipsCrops() {
+        QPainterPath bars;
+        bars.setFillRule(Qt::WindingFill);
+        bars.addRect(QRectF(.25, 0, 1.25, 1));
+        bars.addRect(QRectF(-.5, 1, 1, 1));
+        const auto rectangles = ClearTypeText::rasterizeOutlineForTest(bars, QRect(0, 0, 3, 2));
+        QCOMPARE(rectangles.constScanLine(0)[0], uchar(192));
+        QCOMPARE(rectangles.constScanLine(0)[1], uchar(128));
+        QCOMPARE(rectangles.constScanLine(0)[2], uchar(0));
+        QCOMPARE(rectangles.constScanLine(1)[0], uchar(128));
+
+        QPainterPath triangle;
+        triangle.moveTo(0, 0);
+        triangle.lineTo(5, 0);
+        triangle.lineTo(0, 1);
+        triangle.closeSubpath();
+        const auto row = ClearTypeText::rasterizeOutlineForTest(triangle, QRect(0, 0, 6, 1));
+        const QByteArray expected = QByteArray::fromHex("e6b3804c1900");
+        QCOMPARE(QByteArray(reinterpret_cast<const char*>(row.constScanLine(0)), row.width()), expected);
+        const auto crop = ClearTypeText::rasterizeOutlineForTest(triangle, QRect(1, 0, 3, 1));
+        QCOMPARE(QByteArray(reinterpret_cast<const char*>(crop.constScanLine(0)), crop.width()),
+                 expected.mid(1, crop.width()));
+
+        // The second column contains only the terminal triangle of a two-column edge.
+        QPainterPath twoColumns;
+        twoColumns.moveTo(0, 0);
+        twoColumns.lineTo(1.5, 0);
+        twoColumns.lineTo(.75, 1);
+        twoColumns.closeSubpath();
+        const auto narrow = ClearTypeText::rasterizeOutlineForTest(twoColumns, QRect(0, 0, 2, 1));
+        QCOMPARE(narrow.constScanLine(0)[0], uchar(149));
+        QCOMPARE(narrow.constScanLine(0)[1], uchar(42));
+        const auto terminal = ClearTypeText::rasterizeOutlineForTest(twoColumns, QRect(1, 0, 1, 1));
+        QCOMPARE(terminal.constScanLine(0)[0], uchar(42));
+
+        const int quality = AppFonts::smoothing();
+        const auto restoreQuality = qScopeGuard([quality] { AppFonts::setSmoothing(quality); });
+        AppFonts::setSmoothing(4);
+        const auto cubicTop = [](qreal controlY) {
+            QPainterPath path;
+            path.moveTo(0, 0);
+            path.cubicTo(4. / 3, controlY, 8. / 3, controlY, 4, 0);
+            path.lineTo(4, 1);
+            path.lineTo(0, 1);
+            path.closeSubpath();
+            return ClearTypeText::rasterizeOutlineForTest(path, QRect(0, 0, 4, 1));
+        };
+        QCOMPARE(cubicTop(.075).constScanLine(0)[1], uchar(255));
+        QVERIFY(cubicTop(.4).constScanLine(0)[1] < 255);
+
+        QPainterPath ring;
+        ring.setFillRule(Qt::WindingFill);
+        ring.addRect(QRectF(0, 0, 3, 3));
+        QPainterPath hole;
+        hole.addRect(QRectF(1, 1, 1, 1));
+        ring.addPath(hole.toReversed());
+        const auto coverage = ClearTypeText::rasterizeOutlineForTest(ring, QRect(0, 0, 3, 3));
+        QCOMPARE(coverage.constScanLine(1)[0], uchar(255));
+        QCOMPARE(coverage.constScanLine(1)[1], uchar(0));
+        QCOMPARE(coverage.constScanLine(1)[2], uchar(255));
+    }
+
     void textPreservesFractionalGlyphPosition() {
-        const auto render = [](const QPointF& baseline) {
+        const auto render = [](const QPointF& baseline, int size) {
             QImage image(240, 80, QImage::Format_ARGB32_Premultiplied);
             image.fill(Qt::transparent);
             QPainter painter(&image);
             QFont font(DesktopWidget::pingFangFontFamily());
-            font.setPixelSize(16);
+            font.setPixelSize(size);
             DesktopWidget::applyFontSmoothing(font);
             painter.setFont(font);
             painter.setPen(Qt::white);
-            ClearTypeText::draw(painter, baseline, QStringLiteral("时钟 28.4"));
+            ClearTypeText::draw(painter, baseline, QStringLiteral("H"));
             painter.end();
             return image;
         };
-        const QImage integer = render(QPointF(16, 36));
-        const QImage x = render(QPointF(16.25, 36));
-        const QImage y = render(QPointF(16, 36.25));
+        const QImage integer = render(QPointF(16, 36), 16);
+        const QImage x = render(QPointF(16.4, 36), 16);
         QVERIFY(integer != x);
-        QVERIFY(integer != y);
-        QCOMPARE(x, render(QPointF(16.26, 36)));
-        QCOMPARE(x, render(QPointF(17.25, 36)).copy(1, 0, 240, 80));
+        QCOMPARE(integer, render(QPointF(16.25, 36), 16));
+        QCOMPARE(integer, render(QPointF(16, 36.65), 16));
+        QCOMPARE(x, render(QPointF(16.45, 36), 16));
+        QCOMPARE(x, render(QPointF(17.4, 36), 16).copy(1, 0, 240, 80));
+        QCOMPARE(render(QPointF(16, 36), 8), render(QPointF(16, 36.25), 8));
+        QVERIFY(render(QPointF(16, 36), 8) != render(QPointF(16, 36.65), 8));
     }
 
     void customRasterizerPreservesCountersAndMixedScripts() {
@@ -19033,15 +20622,8 @@ private slots:
         }
     }
 
-    void partiallyOffscreenGlassKeepsUpdatingItsBackdrop_data() {
-        QTest::addColumn<bool>("finder");
-        QTest::newRow("shared") << false;
-        QTest::newRow("finder") << true;
-    }
-
     void partiallyOffscreenGlassKeepsUpdatingItsBackdrop() {
 #ifdef Q_OS_WIN
-        QFETCH(bool, finder);
         const QRect display = QGuiApplication::primaryScreen()->geometry();
         ColorWindow background;
         background.setGeometry(display);
@@ -19049,23 +20631,14 @@ private slots:
         QVERIFY(QTest::qWaitForWindowExposed(&background));
 
         const QRect bounds(display.left() - 50, display.center().y(), 200, 140);
-        std::unique_ptr<QtGlassFlowScene> glass;
-        if (finder) {
-            auto sidebar = std::make_unique<WidgetGlass>();
-            sidebar->setWindowFlags(Qt::Tool | Qt::FramelessWindowHint | Qt::WindowStaysOnTopHint
-                | Qt::WindowDoesNotAcceptFocus | Qt::WindowTransparentForInput);
-            sidebar->fit(bounds, 0);
-            glass = std::move(sidebar);
-        } else {
-            glass = std::make_unique<TestGlass>();
-            glass->setGeometry(bounds);
-        }
-        glass->show();
-        glass->raise();
-        QVERIFY(QTest::qWaitForWindowExposed(glass.get()));
-        QVERIFY(!display.contains(glass->geometry()));
+        TestGlass glass;
+        glass.setGeometry(bounds);
+        glass.show();
+        glass.raise();
+        QVERIFY(QTest::qWaitForWindowExposed(&glass));
+        QVERIFY(!display.contains(glass.geometry()));
         const auto sample = [&] {
-            const QImage& image = glass->m_bgImage;
+            const QImage &image = glass.m_bgImage;
             return image.isNull() ? QColor{} : image.pixelColor(image.rect().center());
         };
         QTRY_VERIFY_WITH_TIMEOUT(sample().red() > 160 && sample().green() < 70, 3000);
@@ -19073,6 +20646,87 @@ private slots:
         background.update();
         QTRY_VERIFY_WITH_TIMEOUT(sample().red() < 70 && sample().green() > 130, 3000);
 #endif
+    }
+
+    void finderBackdropSwitchPersistsAndTracksExternalChanges() {
+        DesktopWidget widget(nullptr, DesktopWidget::CardKind::Clock, false);
+        bool inspected = false;
+        QTimer::singleShot(100, &widget, [&] {
+            auto* dialog = dynamic_cast<SettingsDialog*>(activeTestDialog());
+            if (!dialog) return;
+            const auto close = qScopeGuard([dialog] { dialog->reject(); });
+            auto* toggle = dialog->findChild<QCheckBox*>("liveBackdrop");
+            QVERIFY(toggle);
+            QVERIFY(toggle->isChecked());
+            toggle->click();
+            QVERIFY(!AppSettings().value("appearance/liveBackdrop").toBool());
+            QVERIFY(!widget.liveBackdropEnabled());
+            QVERIFY(ShellPreferences::instance()->setValue("appearance/liveBackdrop", true));
+            QVERIFY(widget.liveBackdropEnabled());
+            QVERIFY(toggle->isChecked());
+            inspected = true;
+        });
+        widget.showSettingsDialog();
+        QVERIFY(inspected);
+    }
+
+    void staticWallpaperCropIsReusedAndInvalidatedOnMove() {
+        ToggleLiveGlass glass;
+        glass.setDesktopLayerEnabled(false);
+        glass.setLiveBackdropEnabled(false, false);
+        glass.setAnimationEnabled(false);
+        glass.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&glass));
+        QTRY_VERIFY(!glass.m_lastCompositedBackdrop.isNull());
+        const auto previousArea = glass.m_staticBackdropArea;
+        const auto originalKey = glass.m_lastCompositedBackdrop.cacheKey();
+        glass.captureDesktopBackdrop();
+        QCOMPARE(glass.m_lastCompositedBackdrop.cacheKey(), originalKey);
+        QCOMPARE(glass.m_staticBackdropArea, previousArea);
+
+        glass.move(glass.pos() + QPoint(32, 20));
+        QTRY_VERIFY(glass.m_staticBackdropArea != previousArea);
+        QVERIFY(!glass.m_staticBackdropArea.isEmpty());
+        // Force a stale wallpaper generation without changing the test machine's wallpaper.
+        glass.m_wallpaperEpoch = std::numeric_limits<quint64>::max();
+        glass.captureDesktopBackdrop();
+        QVERIFY(glass.m_wallpaperEpoch != std::numeric_limits<quint64>::max());
+        QVERIFY(!glass.m_lastCompositedBackdrop.isNull());
+    }
+
+    void liveBackdropPollSlowsWhenStaticAndWakesOnNewPixels() {
+#ifndef Q_OS_WIN
+        QSKIP("Requires Windows capture frame notifications");
+#endif
+        const QRect area = QGuiApplication::primaryScreen()->availableGeometry();
+        ColorWindow background;
+        background.color = QColor(180, 25, 20);
+        background.setGeometry(QRect(area.center() - QPoint(320, 230), QSize(640, 460)));
+        background.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&background));
+
+        ToggleLiveGlass glass;
+        glass.setDesktopLayerEnabled(false);
+        glass.setLiveBackdropEnabled(true, false);
+        glass.move(background.pos() + QPoint(100, 100));
+        glass.show();
+        glass.raise();
+        QVERIFY(QTest::qWaitForWindowExposed(&glass));
+        const auto color = [&] {
+            const auto &image = glass.m_lastCompositedBackdrop;
+            return image.isNull() ? QColor() : image.pixelColor(image.rect().center());
+        };
+        QTRY_VERIFY_WITH_TIMEOUT(color().red() > 140 && color().green() < 85, 2500);
+        const auto displayPeriod = glass.displayFrameInterval(glass.screen());
+        QTRY_VERIFY_WITH_TIMEOUT(glass.m_backdropTimer->interval() > displayPeriod, 2500);
+        const auto requests = glass.m_captureRequestsSubmitted;
+        QTest::qWait(400);
+        QVERIFY(glass.m_captureRequestsSubmitted - requests <= 8);
+
+        background.color = QColor(20, 195, 35);
+        background.repaint();
+        QTRY_VERIFY_WITH_TIMEOUT(color().green() > 150 && color().red() < 90, 1500);
+        QCOMPARE(glass.m_backdropTimer->interval().count(), displayPeriod.count());
     }
 
     void stationaryGlassKeepsPollingAtDisplayCadenceWithoutNotifications() {
@@ -19176,6 +20830,13 @@ private slots:
         const auto stack = NativeWindows::snapshot();
         const int hostIndex = NativeWindows::indexOf(stack, reinterpret_cast<WId>(host));
         QVERIFY(hostIndex >= 0 && stack[hostIndex].desktop && !stack[hostIndex].excluded);
+        QWidget transparentLayer(nullptr, Qt::Tool | Qt::FramelessWindowHint | Qt::WindowStaysOnTopHint);
+        transparentLayer.setAttribute(Qt::WA_TranslucentBackground);
+        transparentLayer.setAttribute(Qt::WA_ShowWithoutActivating);
+        transparentLayer.setGeometry(QRect(center - QPoint(300, 250), QSize(600, 500)));
+        NativeWindows::markDesktopItems(transparentLayer.winId());
+        transparentLayer.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&transparentLayer));
         AppSettings().setValue("appearance/scale", 0.4);
         DesktopWidget widget(nullptr, DesktopWidget::CardKind::Battery, false,
                              QStringLiteral("live-wallpaper-probe"), 0);
@@ -19202,6 +20863,28 @@ private slots:
         QCOMPARE(widget.m_lastCompositedBackdrop, frozen);
         widget.setLiveBackdropEnabled(true);
         QTRY_VERIFY_WITH_TIMEOUT(backdropColor().green() > 180 && backdropColor().blue() < 80, 1500);
+
+        // A wallpaper player can create its render HWND in a different process
+        // and attach it under the desktop host after the widget is visible.
+        DesktopNativeFixture player;
+        QVERIFY(player.start());
+        const HWND child = reinterpret_cast<HWND>(player.windows.front());
+        ShowWindowAsync(reinterpret_cast<HWND>(player.windows.at(1)), SW_HIDE);
+        const auto style = GetWindowLongPtrW(child, GWL_STYLE);
+        SetWindowLongPtrW(child, GWL_STYLE, (style & ~(WS_POPUP | WS_CAPTION | WS_THICKFRAME)) | WS_CHILD);
+        SetParent(child, host);
+        QCOMPARE(GetAncestor(child, GA_ROOT), host);
+        RECT hostBounds{};
+        QVERIFY(GetClientRect(host, &hostBounds));
+        QVERIFY(SetWindowPos(child, HWND_TOP, 0, 0, hostBounds.right, hostBounds.bottom,
+                             SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_SHOWWINDOW));
+        NativeWindows::invalidate();
+        QVERIFY(NativeWindows::isCaptureCandidate(reinterpret_cast<WId>(child)));
+        const auto withChild = NativeWindows::snapshot();
+        const int childIndex = NativeWindows::indexOf(withChild, reinterpret_cast<WId>(child));
+        const int parentIndex = NativeWindows::indexOf(withChild, reinterpret_cast<WId>(host));
+        QVERIFY(childIndex >= 0 && childIndex < parentIndex);
+        QVERIFY(withChild[childIndex].desktop && withChild[childIndex].topmost);
 #endif
     }
 
@@ -19381,6 +21064,14 @@ private slots:
 #ifdef Q_OS_WIN
         QVERIFY(!(GetWindowLongPtrW(reinterpret_cast<HWND>(glass.winId()), GWL_EXSTYLE) & WS_EX_TOPMOST));
 #endif
+        const QPoint start = glass.pos();
+        mouse(glass, QEvent::MouseButtonPress, {40, 40}, start + QPoint(40, 40), Qt::LeftButton, Qt::LeftButton);
+        // Windows may deliver the release before the next coalesced move.
+        mouse(glass, QEvent::MouseButtonRelease, {80, 60}, start + QPoint(80, 60), Qt::LeftButton, Qt::NoButton);
+        QCOMPARE(glass.pos(), start + QPoint(40, 20));
+        QVERIFY(!glass.windowDragPending());
+        QVERIFY(!glass.windowDragging());
+        QVERIFY(QWidget::mouseGrabber() != &glass);
     }
 
     void cloakedWindowDoesNotEraseLowerCard() {
@@ -19840,21 +21531,28 @@ private slots:
         QCOMPARE(library.frameRevision(), hiddenRevision);
     }
 
-    void libraryKeepsDisplayCadenceWithLegacyBackdropSetting() {
-        AppSettings().setValue(QStringLiteral("appearance/liveBackdrop"), false);
+    void libraryBackdropSwitchControlsDisplayCadence() {
+        auto* preferences = ShellPreferences::instance();
+        QTRY_VERIFY(preferences->setValue("appearance/liveBackdrop", false));
         WidgetLibraryDialog library;
-        QVERIFY(library.liveBackdropEnabled());
+        QVERIFY(!library.liveBackdropEnabled());
         QCOMPARE(library.m_blurRadius, LiquidGlassStyle::kBlurRadius);
         QCOMPARE(library.glassOpacity(), 1.0f);
         library.prepareBackdrop();
         library.show();
         QVERIFY(QTest::qWaitForWindowExposed(&library));
+        QVERIFY(!library.m_liveBackdropTimer.isActive());
+        QTRY_VERIFY(preferences->setValue("appearance/liveBackdrop", true));
         QTRY_VERIFY_WITH_TIMEOUT(library.m_liveBackdropTimer.isActive(), 1000);
         QCOMPARE(library.m_liveBackdropTimer.interval().count(),
                  library.displayFrameInterval(library.screen()).count());
         QTest::qWait(400);
         QCOMPARE(library.m_liveBackdropTimer.interval().count(),
                  library.displayFrameInterval(library.screen()).count());
+        QTRY_VERIFY(preferences->setValue("appearance/liveBackdrop", false));
+        QVERIFY(!library.liveBackdropEnabled());
+        QVERIFY(!library.m_liveBackdropTimer.isActive());
+        QVERIFY(!library.m_backdropCanvas.isNull());
         library.hide();
         QVERIFY(!library.m_liveBackdropTimer.isActive());
     }
@@ -20436,7 +22134,7 @@ private slots:
         menu.hide();
         AppSettings().setValue("appearance/liveBackdrop", false);
         DesktopWidget staticHost(nullptr, DesktopWidget::CardKind::Battery, false, "saved-static", 0, false);
-        QVERIFY(staticHost.liveBackdropEnabled());
+        QVERIFY(!staticHost.liveBackdropEnabled());
     }
 
     void trayMenuUsesGlassAndStaysLiveWhenCardsAreStatic() {
@@ -20667,7 +22365,11 @@ private slots:
             QTRY_VERIFY(gallery.frameRevision() > previousRevision);
             QTRY_VERIFY(!gallery.m_renderTimer.isActive());
             QVERIFY(gallery.m_liveBackdropTimer.isActive());
-            QVERIFY(gallery.screen()->availableGeometry().contains(gallery.geometry()));
+            QVERIFY(gallery.screen()->geometry().contains(gallery.geometry()));
+            QCOMPARE(gallery.geometry().bottom(), gallery.screen()->geometry().bottom());
+#ifdef Q_OS_WIN
+            QVERIFY(NativeWindows::isTopmost(gallery.winId()));
+#endif
         }
         gallery.hide();
     }
@@ -20739,6 +22441,8 @@ private slots:
         slide->setCurrentTime(slide->duration());
         QTRY_VERIFY(!gallery.m_renderTimer.isActive());
         QVERIFY(gallery.isVisible());
+        // Geometry completion does not guarantee the first frame has been presented.
+        QTRY_COMPARE(gallery.windowOpacity(), 1.);
 
         gallery.closeGallery();
         QVERIFY(gallery.m_renderTimer.isActive());
@@ -21118,19 +22822,41 @@ private slots:
         settings.show();
         QVERIFY(settings.windowOpacity() < .1);
         QVERIFY(QTest::qWaitForWindowExposed(&settings));
+        QTRY_COMPARE(settings.m_windowFade.state(), QAbstractAnimation::Running);
+        settings.m_windowFade.pause();
+        settings.m_windowFade.setCurrentTime(settings.m_windowFade.duration() / 2);
+        QVERIFY(settings.windowOpacity() > 0. && settings.windowOpacity() < 1.);
+        settings.m_windowFade.resume();
         QTRY_VERIFY(settings.windowOpacity() > .99);
-        settings.hide();
-        QPointer<QWidget> closing;
+        const WId handle = settings.winId();
+        QSignalSpy finished(&settings, &QDialog::finished);
+        settings.reject();
+        QVERIFY(settings.isVisible());
+        settings.m_windowFade.pause();
+        settings.m_windowFade.setCurrentTime(settings.m_windowFade.duration() / 2);
+        const qreal partialOpacity = settings.windowOpacity();
+        QVERIFY(partialOpacity > 0. && partialOpacity < 1.);
+        QCOMPARE(settings.winId(), handle);
+        QVERIFY(settings.grab().save("artifacts/settings-fade-out.png"));
+        settings.show();
+        QCOMPARE(settings.windowOpacity(), partialOpacity);
+        QTRY_COMPARE(settings.windowOpacity(), 1.);
+        QCOMPARE(finished.count(), 0);
+        settings.reject();
+        QTRY_VERIFY(!settings.isVisible());
+        QCOMPARE(finished.count(), 1);
         for (auto* w : QApplication::topLevelWidgets())
-            if (w->objectName() == "windowClosingFrame") closing = w;
-        QVERIFY(closing);
-        QVERIFY(closing->grab().save("artifacts/settings-fade-out.png"));
-        QTRY_VERIFY(!closing);
+            QVERIFY(w->objectName() != "windowClosingFrame" || w->geometry() != settings.geometry());
+
+        QPointer<QWidget> closing;
         QWidget popup(nullptr, Qt::Popup);
         popup.resize(240, 150);
+        popup.setWindowOpacity(.65);
+        QtGlassFlowScene hiddenPage(&popup);
+        hiddenPage.hide();
         popup.show();
         QVERIFY(popup.windowOpacity() < .1);
-        QTRY_VERIFY(popup.windowOpacity() > .99);
+        QTRY_VERIFY(qAbs(popup.windowOpacity() - .65) < .01);
         popup.hide();
         closing = nullptr;
         for (auto* w : QApplication::topLevelWidgets())
@@ -21243,6 +22969,8 @@ private slots:
         library.hide();
         QTRY_VERIFY(ghosts().isEmpty());
         DesktopWidget card(nullptr, DesktopWidget::CardKind::Battery, false, "fade-card", 0, false);
+        // Exercise the global fading path on a glass source.
+        card.setProperty("windowTransitionsExcluded", false);
         card.setDesktopLayerEnabled(false);
         card.setProperty("settingsTheme", QVariantMap{{"motionSpeed", 4}});
         const QPoint origin = QGuiApplication::primaryScreen()->availableGeometry().center();
@@ -21466,6 +23194,8 @@ private slots:
         QCOMPARE(qvariant_cast<QAction*>(triggered.at(0).at(0)), search);
         QVERIFY(!menu.isVisible());
         QVERIFY(!NativeWindows::isGlassWindow(menu.winId()));
+        for (const auto* widget : QApplication::topLevelWidgets())
+            QVERIFY(widget->objectName() != QStringLiteral("glassMenuClosingFrame"));
         const quint64 revision = surface->frameRevision();
         QTest::qWait(80);
         QCOMPARE(surface->frameRevision(), revision);
@@ -22206,11 +23936,20 @@ private slots:
         QCOMPARE(restored.size(), 1);
         QCOMPARE(restored.first()->pos(), saved);
         QVERIFY(!restored.first()->isVisible());
+        auto* card = restored.first();
+        card->setDesktopLayerEnabled(false);
+        card->setDesktopCaptureEnabled(false);
+        QImage backdrop(card->size(), QImage::Format_RGB32);
+        backdrop.fill(QColor(38, 66, 95));
+        card->setBackgroundImage(backdrop);
+        card->toggleWidgetVisibility();
+        card->raise();
+        QVERIFY(card->isVisible());
+        QCOMPARE(card->pos(), saved);
+        QTRY_COMPARE(card->windowOpacity(), 1.);
         restored.first()->toggleWidgetVisibility();
-        QVERIFY(restored.first()->isVisible());
-        QCOMPARE(restored.first()->pos(), saved);
-        restored.first()->toggleWidgetVisibility();
-        QVERIFY(!restored.first()->isVisible());
+        QVERIFY(!restored.first()->wantsVisible());
+        QTRY_VERIFY(!restored.first()->isVisible());
         QCOMPARE(restored.first()->pos(), saved);
         qDeleteAll(restored);
     }
@@ -23078,7 +24817,6 @@ private slots:
         QTest::qWait(100);
         QVERIFY(!glass.m_frameListenerActive);
         QVERIFY(!glass.m_backdropTimer->isActive());
-        QVERIFY(!glass.m_captureMonitorTimer->isActive());
         QVERIFY(!glass.m_timer->isActive());
         const quint64 minimizedRequests = glass.m_captureRequestsSubmitted;
         const quint64 minimizedRevision = glass.frameRevision();
@@ -23182,6 +24920,7 @@ private slots:
 };
 
 QTEST_MAIN_WRAPPER(WidgetRegression,
+    AppFonts::configurePlatformFontEngine();
     qputenv("QT_QUICK_CONTROLS_STYLE", "Basic");
     QTEST_MAIN_SETUP()
     if (QFileInfo(app.applicationFilePath()).fileName() == "macdows-launch-fixture.exe" &&

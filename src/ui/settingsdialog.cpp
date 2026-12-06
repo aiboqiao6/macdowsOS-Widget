@@ -11,6 +11,7 @@
 #include "rendering/responsivelayout.h"
 #include "config.h"
 #include "shell/shellsettings.h"
+#include "shell/shellmotion.h"
 #include "network/updatechecker.h"
 #include "rendering/liquidglasswidget.h"
 #include "rendering/nativewindows.h"
@@ -53,15 +54,17 @@ using namespace SettingsAppearance;
 constexpr qreal kSettingsScaleBoost = 1.3;
 const QStringList kTitles = {QStringLiteral("通用"), QStringLiteral("外观与显示"),
     QStringLiteral("材质设置"), QStringLiteral("天气"), QStringLiteral("自定义小组件"), QStringLiteral("关于"),
-    QStringLiteral("桌面与程序坞"), QStringLiteral("菜单栏"), QStringLiteral("窗口与调度"), QStringLiteral("通知与专注")};
+    QStringLiteral("桌面与程序坞"), QStringLiteral("菜单栏"), QStringLiteral("窗口与调度"), QStringLiteral("通知与专注"), QStringLiteral("桌面接管")};
 const QStringList kCaptions = {QStringLiteral("设置小组件的桌面交互与登录启动方式。"), QStringLiteral("选择小组件的外观、显示大小与渲染效果。"),
     QStringLiteral("选择材质样式，并调整透明度、折射与模糊。"), QStringLiteral("选择天气小组件显示的地区。"),
     QStringLiteral("创建和管理自己的桌面小组件。"), QStringLiteral("查看应用信息、版本号与软件更新。"),
-    QStringLiteral("配置程序坞、桌面项目和台前调度。"), QStringLiteral("控制顶部菜单栏和系统状态项。"),
-    QStringLiteral("配置窗口平铺、调度中心、快捷键和触发角。"), QStringLiteral("通知权限、历史、隐私与免打扰。")};
+    QStringLiteral("配置程序坞、桌面项目和台前调度。"), QStringLiteral("设置菜单栏的显示方式和最近使用的应用程序。"),
+    QStringLiteral("配置显示器、Windows 桌面集成和聚焦搜索。"), QStringLiteral("通知权限、历史、隐私与免打扰。"),
+    QStringLiteral("管理桌面项目的显示、排列与窗口回避。")};
 QIcon pageIcon(int index, const QWidget* theme)
 {
-    const char* roles[] = {"iconGeneral", "iconAppearance", "iconMaterial", "iconWeather", "iconWidgets", "iconAbout", "iconMaterial", "iconAppearance", "iconGeneral", "iconWeather"};
+    const char* roles[] = {"iconGeneral", "iconAppearance", "iconMaterial", "iconWeather",
+        "iconWidgets", "iconAbout", "iconDesktop", "iconMenuBar", "iconWindows", "iconNotifications", "iconDesktop"};
     QPixmap pixmap(64, 64);
     pixmap.fill(Qt::transparent);
     QPainter p(&pixmap);
@@ -102,9 +105,38 @@ QIcon pageIcon(int index, const QWidget* theme)
             p.drawRoundedRect(QRectF(x, y, 7, 7), 2, 2);
         break;
     case SettingsDialog::Desktop:
+        p.drawRoundedRect(QRectF(5, 7, 22, 15), 2, 2);
+        p.drawLine(QPointF(16, 22), QPointF(16, 26));
+        p.drawLine(QPointF(11, 26), QPointF(21, 26));
+        p.drawRoundedRect(QRectF(10, 17, 12, 2), 1, 1);
+        break;
+    case SettingsDialog::DesktopTakeover:
+        p.drawRoundedRect(QRectF(5, 7, 22, 18), 2, 2);
+        for (int y : {11, 18}) for (int x : {17, 22})
+            p.drawPoint(QPointF(x, y));
+        break;
     case SettingsDialog::MenuBar:
+        p.drawRoundedRect(QRectF(5, 8, 22, 16), 3, 3);
+        p.drawLine(QPointF(5, 14), QPointF(27, 14));
+        for (int x : {9, 13, 23})
+            p.drawPoint(QPointF(x, 11));
+        break;
     case SettingsDialog::Windows:
-    case SettingsDialog::Notifications:
+        p.drawRoundedRect(QRectF(6, 7, 20, 18), 3, 3);
+        p.drawLine(QPointF(6, 12), QPointF(26, 12));
+        p.drawLine(QPointF(16, 12), QPointF(16, 25));
+        break;
+    case SettingsDialog::Notifications: {
+        QPainterPath bell;
+        bell.moveTo(7, 22);
+        bell.cubicTo(10, 20, 10, 17, 10, 14);
+        bell.cubicTo(10, 6, 22, 6, 22, 14);
+        bell.cubicTo(22, 17, 22, 20, 25, 22);
+        bell.closeSubpath();
+        p.drawPath(bell);
+        p.drawArc(QRectF(13, 21, 6, 6), 180 * 16, 180 * 16);
+        break;
+    }
     case SettingsDialog::About:
         p.drawEllipse(QRectF(6, 6, 20, 20));
         p.drawPoint(QPointF(16, 11));
@@ -204,6 +236,15 @@ SettingsDialog::SettingsDialog(bool darkMode)
 {
     setObjectName(QStringLiteral("settingsDialog"));
     setProperty("desktopApplicationWindow", true);
+    setProperty("windowTransitionsExcluded", true);
+    connect(&m_windowFade, &QVariantAnimation::valueChanged, this, [this](const QVariant& value) {
+        setWindowOpacity(value.toReal());
+    });
+    connect(&m_windowFade, &QVariantAnimation::finished, this, [this] {
+        const auto result = std::exchange(m_closeResult, std::nullopt);
+        if (result)
+            QDialog::done(*result);
+    });
     setWindowTitle(QStringLiteral("macdowsOS Desktop 设置"));
     setModal(false);
     setAttribute(Qt::WA_TranslucentBackground);
@@ -253,8 +294,8 @@ SettingsDialog::SettingsDialog(bool darkMode)
         traffic->addWidget(button);
         connect(button, &QPushButton::clicked, this, [this, i] {
             if (i == 0) reject();
-            else if (i == 1) showMinimized();
-            else isMaximized() ? showNormal() : showMaximized();
+            else if (i == 1) MacUi::minimizeTitleWindow(this);
+            else MacUi::toggleTitleZoom(this);
         });
     }
     traffic->addStretch();
@@ -428,7 +469,8 @@ QVBoxLayout* SettingsDialog::addGroup(Page page, const QString& title)
     m_layoutDirty = true;
     auto* layout = m_pages[page];
     const bool firstGroup = layout->count() == 1;
-    if (!firstGroup && !title.isEmpty()) {
+    const bool nativePage = page == Desktop || page == MenuBar;
+    if ((!firstGroup || nativePage) && !title.isEmpty()) {
         auto* label = caption(title, this);
         label->setProperty("groupTitle", true);
         label->setContentsMargins(px(this, "groupInset"), px(this, "groupTitleTop"),
@@ -442,7 +484,7 @@ QVBoxLayout* SettingsDialog::addGroup(Page page, const QString& title)
     group->setContentsMargins(px(this, "groupInset"), px(this, "stroke"),
         px(this, "groupInset"), px(this, "stroke"));
     group->setSpacing(0);
-    if (firstGroup) {
+    if (firstGroup && !nativePage) {
         auto* overview = new QWidget(frame);
         auto* overviewLayout = new QHBoxLayout(overview);
         margins(overviewLayout, "", "overviewPadding", "", "overviewPadding", "rowGap");
@@ -650,6 +692,8 @@ void SettingsDialog::beginPageTransition()
     // that canvas or the outgoing rows would dissolve against the wrong colour.
     snapshot.fill(SettingsAppearance::color(this, "canvas"));
     outgoing->render(&snapshot);
+    if (m_curtain->isVisible() && m_curtain->geometry() == m_stack->geometry())
+        m_curtain->render(&snapshot, QPoint(), QRegion(), QWidget::DrawChildren);
     m_curtain->setGeometry(m_stack->geometry());
     m_curtain->begin(snapshot, duration, px(this, "windowRadius"));
 }
@@ -662,8 +706,9 @@ void SettingsDialog::finishPageTransition()
 void SettingsDialog::closeSelectorPopups()
 {
     for (QWidget* child : findChildren<QWidget*>(Qt::FindDirectChildrenOnly)) {
-        if (child->isVisible() && child->property("glassMenuRole").toString() == QStringLiteral("choices"))
-            child->close();
+        if (auto* menu = dynamic_cast<LiquidGlassMenu*>(child); menu && menu->isVisible()
+            && menu->property("glassMenuRole").toString() == QStringLiteral("choices"))
+            menu->dismissFromAnchor();
     }
 }
 
@@ -806,6 +851,60 @@ void SettingsDialog::showUpdateDialog(UpdateChecker* checker)
     popup->show();
 }
 
+void SettingsDialog::setVisible(bool visible)
+{
+    if (visible && m_closeResult) {
+        m_closeResult.reset();
+        animateWindowOpacity(1.);
+    } else if (visible && !isVisible() && !isMinimized()) {
+        ++m_presentationSequence;
+        setWindowOpacity(0.);
+        m_revealOnPaint = true;
+        ensurePolished();
+        refreshLayout();
+        seedWindowBackdrop();
+    }
+    QDialog::setVisible(visible);
+}
+
+void SettingsDialog::seedWindowBackdrop()
+{
+    const QRect area(m_blur->mapToGlobal(QPoint()), m_blur->size());
+    if (area.isEmpty() || area == m_seededBackdropArea)
+        return;
+    const qreal scale = devicePixelRatioF() * number(this, "sidebarRenderScale");
+    QImage backdrop = DesktopCapture::grabVisibleBackdrop(area, scale);
+    if (backdrop.isNull())
+        backdrop = LiquidGlassWidget::desktopWallpaper(area, scale);
+    if (backdrop.isNull())
+        return;
+    // Prepare the sidebar and its optional GL child while the window is transparent.
+    static_cast<SettingsBackdrop*>(m_blur)->seedOpening(backdrop, px(this, "sidebarBlurRadius"));
+    m_seededBackdropArea = area;
+}
+
+void SettingsDialog::done(int result)
+{
+    if (!isVisible() || isMinimized() || QApplication::closingDown()) {
+        QDialog::done(result);
+        return;
+    }
+    if (m_closeResult)
+        return;
+    m_revealOnPaint = false;
+    m_windowFrame.cancel();
+    m_closeResult = result;
+    LiquidGlassMenu::dismissHostedBy(this);
+    animateWindowOpacity(0.);
+}
+
+void SettingsDialog::animateWindowOpacity(qreal target)
+{
+    const char* metric = target > 0. ? "motion.windowOpenMs" : "motion.windowCloseMs";
+    const int duration = motion(this, qRound(ShellAppearance::number(metric)));
+    m_windowFade.begin(this, target, qRound(duration * qAbs(target - windowOpacity())), ShellMotion::curve("out"));
+}
+
 void SettingsDialog::showEvent(QShowEvent* event)
 {
     // Shared controls keep their own presentation elsewhere; the settings host supplies its theme.
@@ -820,7 +919,10 @@ void SettingsDialog::showEvent(QShowEvent* event)
         }
     }
     refreshLayout();
+    if (m_revealOnPaint)
+        seedWindowBackdrop();
     QDialog::showEvent(event);
+    WindowTransitions::disableNativeMotion(this);
     // Later page changes cross-fade; the page that appears with the window does not.
     m_pageMotionArmed = true;
     ++m_generation;
@@ -907,7 +1009,7 @@ void SettingsDialog::refreshLayout()
         }
     }
     m_blur->setGeometry(m_sidebar->geometry());
-    static_cast<SettingsBackdrop*>(m_blur)->setCornerRadius(px(this, "windowRadius"));
+    static_cast<SettingsBackdrop*>(m_blur)->setCornerRadius(isMaximized() ? 0 : px(this, "windowRadius"));
     setProperty("settingsLayingOut", false);
 }
 
@@ -937,6 +1039,7 @@ void SettingsDialog::changeEvent(QEvent* event)
         refreshLayout();
     }
     if (event->type() == QEvent::WindowStateChange && m_registeredWindow) {
+        static_cast<SettingsBackdrop*>(m_blur)->setCornerRadius(isMaximized() ? 0 : px(this, "windowRadius"));
         if (isMinimized()) {
             m_backdropTimer.stop();
             ++m_generation;
@@ -952,6 +1055,12 @@ void SettingsDialog::changeEvent(QEvent* event)
 
 void SettingsDialog::hideEvent(QHideEvent* event)
 {
+    ++m_presentationSequence;
+    m_revealOnPaint = false;
+    m_windowFrame.cancel();
+    m_windowFade.stop();
+    m_seededBackdropArea = {};
+    m_closeResult.reset();
     DesktopSettings::flushPending(*this);
     m_dragging = false;
     finishPageTransition();
@@ -1066,14 +1175,27 @@ void SettingsDialog::presentBackdrop(DesktopCapture::Frame frame)
 
 void SettingsDialog::paintEvent(QPaintEvent*)
 {
+    if (std::exchange(m_revealOnPaint, false)) {
+        const auto sequence = m_presentationSequence;
+        QTimer::singleShot(0, this, [this, sequence] {
+            if (!isVisible() || sequence != m_presentationSequence || m_closeResult)
+                return;
+            auto* glass = m_blur->findChild<QtGlassFlowScene*>();
+            if (glass && glass->isVisible()) {
+                m_windowFrame.wait(glass, this, [this] { animateWindowOpacity(1.); });
+            } else {
+                animateWindowOpacity(1.);
+            }
+        });
+    }
     QPainter p(this);
     p.setRenderHint(QPainter::Antialiasing);
     QPainterPath outline;
-    outline.addRoundedRect(QRectF(rect()),
-        px(this, "windowRadius"), px(this, "windowRadius"));
+    const qreal windowRadius = isMaximized() ? 0 : px(this, "windowRadius");
+    outline.addRoundedRect(QRectF(rect()), windowRadius, windowRadius);
     p.fillPath(outline, color(this, "canvas"));
     const qreal inset = 0.5 / devicePixelRatioF();
-    const qreal radius = qMax(0.0, px(this, "windowRadius") - inset);
+    const qreal radius = qMax(0.0, windowRadius - inset);
     const bool dark = property("settingsDark").toBool();
     p.setPen(QPen(dark ? QColor(133, 151, 168, 165) : QColor(64, 81, 101, 120), 2 * inset));
     p.drawRoundedRect(QRectF(rect()).adjusted(inset, inset, -inset, -inset), radius, radius);

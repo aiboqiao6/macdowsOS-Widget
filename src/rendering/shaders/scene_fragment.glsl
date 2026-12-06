@@ -46,7 +46,8 @@ uniform float u_liquidGlassTransparency;
 // 0 为液态玻璃，1 为 iOS 18 模糊；后三个只在该样式下使用。
 uniform int u_materialStyle;
 uniform float u_frost;        // 中性色洗强度
-uniform float u_saturation;   // 磨砂背景的饱和度倍率
+uniform float u_saturation;
+uniform float u_highlightStrength;
 uniform float u_hairline;     // 轮廓内 1 设备像素描边的不透明度
 uniform float u_milk;         // 亮色模式把表面抬成白色磨砂的强度
 uniform bool u_lightSurface;  // 允许当前宿主使用亮色底板
@@ -58,7 +59,15 @@ uniform vec4 u_desktopDarkOuterReflection;
 uniform vec4 u_galleryDarkClearUpperTint;
 uniform vec4 u_galleryDarkClearLowerTint;
 uniform bool u_wallpaperTintEnabled;
+vec4 applyLiquidSaturation(vec4 color) {
+    if (u_materialStyle == 0 && u_saturation != 1.0) {
+        float grey = dot(color.rgb, vec3(.2126, .7152, .0722));
+        color.rgb = clamp(mix(vec3(grey), color.rgb, u_saturation), 0.0, 1.0);
+    }
+    return color;
+}
 vec4 applyUserStyle(vec4 color) {
+    color = applyLiquidSaturation(color);
     if (!u_wallpaperTintEnabled) {
         float grey=dot(color.rgb,vec3(0.2126,0.7152,0.0722));
         color.rgb=vec3(grey);
@@ -259,16 +268,17 @@ vec3 glassBlurFill(vec3 inner, vec2 base, float radius, float amount) {
 
 #endif
 
-// QuartzCore glass_background_sdf_all_lpf, key/fill weight SSA 31-106.
+// Fall off smoothly in both depth and light angle to keep the rim soft at any scale.
 vec2 glassEdgeLobes(float outsideDepth, float pixelWidth, float projection,
                     float height, float spreadCosine, float curvature) {
-    float ramp = 1.0 - clamp(outsideDepth / max(.000001, height), 0.0, 1.0);
-    float profile = mix(step(.000001, ramp), ramp, curvature);
     float width = max(.0001, pixelWidth);
-    profile *= clamp((height - outsideDepth) / width + .5, 0.0, 1.0)
-             * clamp(outsideDepth / width + .5, 0.0, 1.0);
-    return clamp((vec2(projection, -projection) - spreadCosine)
-        / max(.000001, 1.0 - spreadCosine), 0.0, 1.0) * profile;
+    float fadeWidth = max(width, height * .58);
+    float edge = smoothstep(-width, width * .45, outsideDepth);
+    float falloff = 1.0 - smoothstep(height - fadeWidth, height + width, outsideDepth);
+    float profile = edge * falloff * mix(1.0, falloff, curvature);
+    vec2 lobes = clamp((vec2(projection, -projection) - spreadCosine)
+        / max(.000001, 1.0 - spreadCosine), 0.0, 1.0);
+    return lobes * lobes * (3.0 - 2.0 * lobes) * profile;
 }
 
 vec2 resolveGlassEdgeAmount(vec2 lobes, float amount) {
@@ -279,19 +289,19 @@ float glassSpecularWeight(float signedDistance, float pixelWidth, float projecti
                           vec4 optics, float curvature) {
     vec2 lobes = glassEdgeLobes(-signedDistance - optics.y, pixelWidth, projection,
                                optics.x, optics.z, curvature);
-    return dot(resolveGlassEdgeAmount(lobes, optics.w), vec2(1.0));
+    return clamp(dot(resolveGlassEdgeAmount(lobes, optics.w), vec2(1.0)) * u_highlightStrength, 0.0, 1.0);
 }
 
-// QuartzCore fixed AIR sdf_diffuse_kf_highlight evaluates the direct and
-// diffuse lobes separately, then sums their premultiplied color contributions.
+// Blend the narrow reflection with a wider, lower-opacity fill.
 float glassKeyFillAlpha(float distance, float pixelWidth, float projection, vec3 optics) {
     if (optics.z <= 0.0) return 0.0;
     float depth = -distance;
     float height = u_devicePixelRatio;
-    vec2 direct = glassEdgeLobes(depth, pixelWidth, projection, height, optics.x, .75);
+    vec2 direct = glassEdgeLobes(depth, pixelWidth, projection, height * 1.45, optics.x, .75);
     vec2 diffuse = glassEdgeLobes(depth, pixelWidth, projection, height * 8.0, optics.y, 1.0);
-    vec2 contributions = resolveGlassEdgeAmount(direct, .5) + .15 * resolveGlassEdgeAmount(diffuse, .5);
-    return clamp(dot(contributions, vec2(optics.z)), 0.0, 1.0);
+    vec2 contributions = .48 * resolveGlassEdgeAmount(direct, .5)
+                       + .18 * resolveGlassEdgeAmount(diffuse, .5);
+    return clamp(dot(contributions, vec2(optics.z)) * u_highlightStrength, 0.0, 1.0);
 }
 #endif
 
@@ -692,7 +702,7 @@ void main() {
             vec4 result = compositePanelEdge(color, coverage * source.a, shadow, -distPx,
                                              nativeWidth, outward, base, ring);
             result.a *= u_opacity;
-            gl_FragColor = result;
+            gl_FragColor = applyLiquidSaturation(result);
             return;
         }
         if (u_notificationComposition) {
@@ -703,7 +713,7 @@ void main() {
                 vec4 result = compositePanelEdge(color, coverage * source.a, 0.0, -distPx,
                                                  nativeWidth, outward, base, ring);
                 result.a *= u_opacity;
-                gl_FragColor = result;
+                gl_FragColor = applyLiquidSaturation(result);
                 return;
             }
             source = glassRefractedSample(base, -distPx);
@@ -715,7 +725,7 @@ void main() {
             vec4 result = compositePanelEdge(color, coverage * source.a, 0.0, -distPx,
                                              nativeWidth, outward, base, 0.0);
             result.a *= u_opacity;
-            gl_FragColor = result;
+            gl_FragColor = applyLiquidSaturation(result);
             return;
         }
         vec3 color = glassYccColor(source.rgb / max(source.a, .000001), u_controlYcc.xyz);
@@ -726,7 +736,7 @@ void main() {
             result.rgb = mix(result.rgb, u_controlContrastInk.rgb, border);
         }
         result.a *= u_opacity;
-        gl_FragColor = result;
+        gl_FragColor = applyLiquidSaturation(result);
         return;
     }
 #endif
@@ -1026,7 +1036,7 @@ void main() {
         if (desktopCard)
             highlight *= mix(0.24, 1.0, horizontalRim);
         vec3 reflection = mix(vec3(1.0), sqrt(clamp(color.rgb, 0.0, 1.0)), 0.62);
-        color.rgb = mix(color.rgb, reflection, highlight);
+        color.rgb = mix(color.rgb, reflection, clamp(highlight * u_highlightStrength, 0.0, 1.0));
         float sideContactAlpha = 0.0;
         if (desktopCard) {
             // 按原生像素控制水平反光的宽度，避免高 DPI 下亮线变成白边。
@@ -1111,7 +1121,8 @@ void main() {
     // The same contour normal controls both reflection lobes.
     float reflection = outerRim * (0.57 * keyLight + 0.28 * returnLight);
     color.rgb *= 1.0 - innerRim * (u_darkMode ? 0.28 : 0.19);
-    color.rgb = mix(color.rgb, vec3(1.0), reflection * (u_darkMode ? 0.38 : 0.44));
+    color.rgb = mix(color.rgb, vec3(1.0),
+                    clamp(reflection * (u_darkMode ? 0.38 : 0.44) * u_highlightStrength, 0.0, 1.0));
 
     // 解析覆盖率保持圆角透明边缘平滑。
     float alpha = smoothstep(-fw, fw, dist);

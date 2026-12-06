@@ -65,6 +65,8 @@ class ControlCenter final : public ShellSurface {
     void animateVisibility(bool show);
     void synchronizeDetailHeight();
     void finishSharedTransition();
+    void scheduleMotionFrame();
+    void sampleSharedShape();
     bool detailTransitionRunning() const;
     void updateSliders();
     void paintTransitionTile(QPainter &, const Tile &);
@@ -108,7 +110,9 @@ class ControlCenter final : public ShellSurface {
     QVector<Hit> m_rootTransitionHits;
     Hit m_transitionPressHit;
     bool m_transitionPress = false;
-    std::function<void()> m_pendingTransitionAction;
+    bool m_motionFramePending = false;
+    QRectF m_sharedShapeOffset;
+    qreal m_sharedShapeRetargetProgress = 0.;
     QPointF m_editPress;
     QPoint m_dropCell{-1, -1};
     QSize m_resizeSpan;

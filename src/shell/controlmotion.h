@@ -5,6 +5,7 @@
 namespace ControlMotion {
 // ControlCenter 26B131, BentoBox spring getters 0x1000d9fe4 / 0x1000da010.
 inline constexpr qreal response = .5;
+inline constexpr qreal detailResponse = .38;
 struct Sample { qreal position, velocity; };
 inline Sample sample(qreal start, qreal velocity, qreal target, qreal seconds, qreal period = response) {
     const qreal omega = 6.283185307179586 / qMax(.001, period);

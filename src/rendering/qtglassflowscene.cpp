@@ -107,7 +107,12 @@ QtGlassFlowScene::QtGlassFlowScene(QWidget *parent)
     setFormat(fmt);
     // 每次完整重绘透明帧缓冲，避免 Qt 重组后暴露已清空纹理；下层读取使用独立快照缓存。
     setUpdateBehavior(QOpenGLWidget::PartialUpdate);
-
+    connect(this, &QOpenGLWidget::aboutToCompose, this, [this] {
+        if (!m_frameComplete || m_composingRevision == m_frameRevision)
+            return;
+        m_composingRevision = m_frameRevision;
+        emit frameComposing();
+    });
 }
 
 QtGlassFlowScene::~QtGlassFlowScene()
@@ -134,6 +139,7 @@ void QtGlassFlowScene::cleanupGL()
     m_spotlightForegroundFbo = nullptr;
     m_surfaceSnapshot = {};
     m_frameRevision = 0;
+    m_composingRevision = 0;
     m_snapshotRevision = 0;
     if (m_bgTexture) {
         glDeleteTextures(1, &m_bgTexture);
@@ -292,7 +298,11 @@ void QtGlassFlowScene::setGlassObjectVisible(int index, bool visible)
     if (m_objects[index].visible == visible)
         return;
     m_objects[index].visible = visible;
-    m_blurCacheDirty = true;
+    const bool backdropPyramid = (m_controlCenterCompositionEnabled || m_notificationCompositionEnabled)
+        && m_liquidGlassSurface == LiquidGlassStyle::Surface::ContextMenu
+        && m_materialStyle == LiquidGlassStyle::Style::LiquidGlass;
+    if (!backdropPyramid)
+        m_blurCacheDirty = true;
     if (!visible && m_dragIndex == index) {
         m_dragIndex = -1;
         syncTimerCadence();
@@ -484,13 +494,7 @@ void QtGlassFlowScene::setDarkModeEnabled(bool enabled)
     if (m_darkModeEnabled == enabled)
         return;
     m_darkModeEnabled = enabled;
-    // 亮暗模式改变样式的洗色与描边强度；可调参数由用户持有，不在这里重设。
-    const LiquidGlassStyle::StyleOptics optics =
-        LiquidGlassStyle::optics(m_materialStyle, enabled, m_lightSurface);
-    m_frost = optics.frost;
-    m_saturation = optics.saturation;
-    m_hairline = optics.hairline;
-    m_milk = optics.milk;
+    updateSurfaceOptics();
     // 只更新材质参数，背景纹理与模糊结果继续复用。
     update();
     emit darkModeChanged();
@@ -586,8 +590,9 @@ void QtGlassFlowScene::syncTimerCadence()
         return;
     }
 
-    const auto interval = m_refreshInterval > 0 ? std::chrono::nanoseconds(std::chrono::milliseconds(m_refreshInterval))
-                                                : displayFrameInterval(screen());
+    const auto interval = !interacting && m_refreshInterval > 0
+        ? std::chrono::nanoseconds(std::chrono::milliseconds(m_refreshInterval))
+        : displayFrameInterval(screen());
     if (m_timer->interval() != interval)
         m_timer->setInterval(interval);
     if (!m_timer->isActive())
@@ -606,23 +611,77 @@ void QtGlassFlowScene::setRenderScale(float scale)
     update();
 }
 
-QtGlassFlowScene::MaterialConfiguration QtGlassFlowScene::savedMaterialConfiguration(bool darkMode)
+namespace {
+QString materialProfile(LiquidGlassStyle::Style style)
+{
+    return style == LiquidGlassStyle::Style::LiquidGlass
+        ? QStringLiteral("material/liquidGlass/") : QStringLiteral("material/frostedGlass/");
+}
+
+void writeMaterialProfile(AppSettings& settings, const QString& key,
+                          const QtGlassFlowScene::MaterialParameters& parameters)
+{
+    settings.setValue(key + QStringLiteral("opacity"), parameters.opacity);
+    settings.setValue(key + QStringLiteral("refraction"), parameters.refraction);
+    settings.setValue(key + QStringLiteral("blurRadius"), parameters.blurRadius);
+    settings.setValue(key + QStringLiteral("blurIterations"), parameters.blurIterations);
+    settings.setValue(key + QStringLiteral("noise"), parameters.noise);
+    const auto writeOptional = [&](const QString& name, const std::optional<float>& value) {
+        settings.setValue(key + name, value ? QVariant(*value) : QVariant{});
+    };
+    writeOptional(QStringLiteral("saturation"), parameters.saturation);
+    writeOptional(QStringLiteral("frost"), parameters.frost);
+    writeOptional(QStringLiteral("edge"), parameters.edge);
+}
+}
+
+QtGlassFlowScene::MaterialConfiguration QtGlassFlowScene::savedMaterialConfiguration(
+    bool darkMode, std::optional<LiquidGlassStyle::Style> requestedStyle)
 {
     AppSettings settings;
-    // 样式先于参数恢复：预设提供默认值，用户保存过的材质参数仍然优先。
-    const LiquidGlassStyle::Style style = LiquidGlassStyle::styleFromIndex(
+    const auto active = LiquidGlassStyle::styleFromIndex(
         settings.value(QStringLiteral("material/style"),
                        LiquidGlassStyle::styleIndex(LiquidGlassStyle::kDefaultStyle)).toInt());
+    const auto style = requestedStyle.value_or(active);
+    const QString profile = materialProfile(style);
+    const bool hasProfile = settings.contains(profile + QStringLiteral("opacity"));
+    const QString key = hasProfile ? profile : QStringLiteral("material/");
+    MaterialParameters material = styleParameters(style, darkMode);
+    if (hasProfile || style == active) {
+        material.opacity = settings.value(key + QStringLiteral("opacity"), material.opacity).toFloat();
+        material.refraction = settings.value(key + QStringLiteral("refraction"), material.refraction).toFloat();
+        material.blurRadius = settings.value(key + QStringLiteral("blurRadius"), material.blurRadius).toFloat();
+        material.blurIterations = settings.value(key + QStringLiteral("blurIterations"), material.blurIterations).toInt();
+        material.noise = settings.value(key + QStringLiteral("noise"), material.noise).toFloat();
+        const auto optional = [&](const QString& name) -> std::optional<float> {
+            bool ok = false;
+            const QVariant saved = settings.value(key + name);
+            const float value = saved.toFloat(&ok);
+            return ok && !saved.isNull() ? std::optional<float>(value) : std::nullopt;
+        };
+        material.saturation = optional(QStringLiteral("saturation"));
+        material.frost = optional(QStringLiteral("frost"));
+        material.edge = optional(QStringLiteral("edge"));
+    }
     const float transparency = settings.value(QString::fromLatin1(LiquidGlassStyle::kTransparencySetting),
         LiquidGlassStyle::kDefaultTransparency).toFloat();
-    MaterialParameters material = styleParameters(style, darkMode);
-    material.opacity = settings.value(QStringLiteral("material/opacity"), material.opacity).toFloat();
-    material.refraction = settings.value(QStringLiteral("material/refraction"), material.refraction).toFloat();
-    material.blurRadius = settings.value(QStringLiteral("material/blurRadius"), material.blurRadius).toFloat();
-    material.blurIterations = settings.value(QStringLiteral("material/blurIterations"), material.blurIterations).toInt();
-    material.noise = settings.value(QStringLiteral("material/noise"), material.noise).toFloat();
     return {style, std::isfinite(transparency) ? qBound(0.0f, transparency, 1.0f)
         : LiquidGlassStyle::kDefaultTransparency, normalizedMaterialParameters(material)};
+}
+
+bool QtGlassFlowScene::saveMaterialConfiguration(bool darkMode, const MaterialConfiguration& configuration)
+{
+    AppSettings settings;
+    const auto old = savedMaterialConfiguration(darkMode);
+    if (old.style != configuration.style && !settings.contains(materialProfile(old.style) + QStringLiteral("opacity")))
+        writeMaterialProfile(settings, materialProfile(old.style), old.parameters);
+    const auto parameters = normalizedMaterialParameters(configuration.parameters);
+    writeMaterialProfile(settings, materialProfile(configuration.style), parameters);
+    // Keep the active settings readable by existing installations.
+    writeMaterialProfile(settings, QStringLiteral("material/"), parameters);
+    settings.setValue(QStringLiteral("material/style"), LiquidGlassStyle::styleIndex(configuration.style));
+    settings.setValue(QString::fromLatin1(LiquidGlassStyle::kTransparencySetting), configuration.transparency);
+    return settings.sync();
 }
 
 void QtGlassFlowScene::applyMaterialConfiguration(const MaterialConfiguration& configuration)
@@ -668,7 +727,8 @@ void QtGlassFlowScene::reloadShellAppearance()
 
 QtGlassFlowScene::MaterialParameters QtGlassFlowScene::materialParameters() const
 {
-    return {m_glassOpacity, m_fPower, m_blurRadius, m_blurIterations, m_noiseAmount};
+    return {m_glassOpacity, m_fPower, m_blurRadius, m_blurIterations, m_noiseAmount,
+            m_materialSaturation, m_materialFrost, m_materialEdge};
 }
 
 QtGlassFlowScene::MaterialParameters QtGlassFlowScene::styleParameters(LiquidGlassStyle::Style style,
@@ -683,14 +743,9 @@ void QtGlassFlowScene::setMaterialStyle(LiquidGlassStyle::Style style)
 {
     if (m_materialStyle == style)
         return;
-    const LiquidGlassStyle::StyleOptics optics =
-        LiquidGlassStyle::optics(style, m_darkModeEnabled, m_lightSurface);
     m_bgDirty = !m_bgImage.isNull();
     m_materialStyle = style;
-    m_frost = optics.frost;
-    m_saturation = optics.saturation;
-    m_hairline = optics.hairline;
-    m_milk = optics.milk;
+    updateSurfaceOptics();
     // 表面模型变了，旧的模糊核与合成帧都不能再用。
     m_blurKernelSigma = -1.0f;
     m_blurKernelSamples.clear();
@@ -713,12 +768,7 @@ void QtGlassFlowScene::setLightSurface(bool light)
     if (m_lightSurface == light)
         return;
     m_lightSurface = light;
-    const LiquidGlassStyle::StyleOptics optics =
-        LiquidGlassStyle::optics(m_materialStyle, m_darkModeEnabled, m_lightSurface);
-    m_frost = optics.frost;
-    m_saturation = optics.saturation;
-    m_hairline = optics.hairline;
-    m_milk = optics.milk;
+    updateSurfaceOptics();
     m_blurKernelSigma = -1.0f;
     m_blurKernelSamples.clear();
     m_blurCacheDirty = true;
@@ -726,17 +776,35 @@ void QtGlassFlowScene::setLightSurface(bool light)
 }
 
 
+void QtGlassFlowScene::updateSurfaceOptics()
+{
+    const auto optics = LiquidGlassStyle::optics(m_materialStyle, m_darkModeEnabled, m_lightSurface);
+    const bool frosted = m_materialStyle == LiquidGlassStyle::Style::Ios18Blur;
+    m_frost = frosted ? m_materialFrost.value_or(optics.frost) : optics.frost;
+    m_saturation = m_materialSaturation.value_or(optics.saturation);
+    m_hairline = frosted ? qMin(1.f, m_materialEdge.value_or(optics.hairline)) : optics.hairline;
+    m_highlightStrength = frosted ? 1.f : m_materialEdge.value_or(1.f);
+    m_milk = optics.milk;
+}
+
 QtGlassFlowScene::MaterialParameters QtGlassFlowScene::normalizedMaterialParameters(const MaterialParameters& parameters)
 {
     const MaterialParameters defaults;
     const auto bounded = [](float value, float minimum, float maximum, float fallback) {
         return std::isfinite(value) ? qBound(minimum, value, maximum) : fallback;
     };
+    const auto optional = [](std::optional<float> value, float maximum) -> std::optional<float> {
+        if (!value || !std::isfinite(*value))
+            return std::nullopt;
+        return qBound(0.f, *value, maximum);
+    };
     return {bounded(parameters.opacity, 0.05f, 1.0f, defaults.opacity),
             bounded(parameters.refraction, 0.0f, 3.0f, defaults.refraction),
             bounded(parameters.blurRadius, 0.0f, 32.0f, defaults.blurRadius),
             qBound(1, parameters.blurIterations, 8),
-            bounded(parameters.noise, 0.0f, 0.1f, defaults.noise)};
+            bounded(parameters.noise, 0.0f, 0.1f, defaults.noise),
+            optional(parameters.saturation, 2.f), optional(parameters.frost, 1.f),
+            optional(parameters.edge, 2.f)};
 }
 
 void QtGlassFlowScene::setMaterialParameters(const MaterialParameters& parameters)
@@ -747,6 +815,11 @@ void QtGlassFlowScene::setMaterialParameters(const MaterialParameters& parameter
     setBlurRadius(normalized.blurRadius);
     setBlurIterations(normalized.blurIterations);
     setNoiseAmount(normalized.noise);
+    m_materialSaturation = normalized.saturation;
+    m_materialFrost = normalized.frost;
+    m_materialEdge = normalized.edge;
+    updateSurfaceOptics();
+    update();
 }
 
 void QtGlassFlowScene::setPowerFactor(float value) { m_globalPower = value; update(); }
@@ -1040,14 +1113,17 @@ int QtGlassFlowScene::backdropSamplingMargin() const
         && !m_objects.isEmpty()) {
         const QSizeF size = m_objects.first().size;
         const auto optics = LiquidGlassStyle::menuGlassOptics(float(qMin(size.width(), size.height())), m_darkModeEnabled);
-        return qCeil(qMax(optics.bleedRadius, optics.outerAmount) + LiquidGlassStyle::kMenuGlassFillBlurRadius);
+        const float refraction = m_fPower / LiquidGlassStyle::kRefractionPower;
+        return qCeil(qMax(optics.bleedRadius, optics.outerAmount * refraction)
+            + LiquidGlassStyle::kMenuGlassFillBlurRadius * nativeBlurAdjustment());
     }
     if (m_spotlightCompositionEnabled) {
         const qreal texelsPerPoint = devicePixelRatioF() * backdropRenderScale();
-        return qCeil(60. + LiquidGlassStyle::controlCenterBlurSupport(
+        const float refraction = m_fPower / LiquidGlassStyle::kRefractionPower;
+        return qCeil(60. * refraction + LiquidGlassStyle::controlCenterBlurSupport(
             LiquidGlassStyle::glassBlurRadiusTexels(
                 qMax(LiquidGlassStyle::kSpotlightFillBlurRadius, LiquidGlassStyle::kSpotlightBlurRadius + m_spotlightTransitionBlur),
-                texelsPerPoint)) / texelsPerPoint);
+                texelsPerPoint * nativeBlurAdjustment())) / texelsPerPoint);
     }
     if ((m_liquidGlassSurface != LiquidGlassStyle::Surface::Dock && !control && !notification && !gallery)
         || m_materialStyle != LiquidGlassStyle::Style::LiquidGlass) return 0;
@@ -1056,7 +1132,7 @@ int QtGlassFlowScene::backdropSamplingMargin() const
         const float texelsPerPoint = float(devicePixelRatioF()) * scale;
         const auto optics = dockGlassOptics();
         const float inputRadius = qMax(optics.blurRadius, optics.blurFillRadius);
-        const float radius = LiquidGlassStyle::glassBlurRadiusTexels(inputRadius, texelsPerPoint);
+        const float radius = LiquidGlassStyle::glassBlurRadiusTexels(inputRadius, texelsPerPoint * nativeBlurAdjustment(true));
         const float blur = LiquidGlassStyle::controlCenterBlurSupport(radius);
         const float displacement = qMax(qAbs(optics.innerAmount), qAbs(optics.outerAmount));
         return qCeil((blur + 1.f) / texelsPerPoint + displacement);
@@ -1071,7 +1147,7 @@ int QtGlassFlowScene::backdropSamplingMargin() const
         const auto optics = LiquidGlassStyle::notificationGlassOptics(m_fPower, m_darkModeEnabled,
             1.f);
         const qreal blur = LiquidGlassStyle::controlCenterBlurSupport(
-            LiquidGlassStyle::glassBlurRadiusTexels(optics.blurRadius, texelsPerPoint)) / texelsPerPoint;
+            LiquidGlassStyle::glassBlurRadiusTexels(optics.blurRadius, texelsPerPoint * nativeBlurAdjustment())) / texelsPerPoint;
         return qCeil(blur + (optics.refractionHeight > 0 ? qAbs(optics.refractionAmount) : 0));
     }
     float refractionExtent = 0;
@@ -1083,7 +1159,7 @@ int QtGlassFlowScene::backdropSamplingMargin() const
     }
     const float dpr = float(devicePixelRatioF());
     const float radius = m_blurIterations > 0 ? LiquidGlassStyle::controlCenterBlurRadiusTexels(m_blurRadius, dpr) : 0.f;
-    const float blurSupport = LiquidGlassStyle::controlCenterBlurSupport(radius);
+    const float blurSupport = LiquidGlassStyle::controlCenterBlurSupport(radius * nativeBlurAdjustment(true));
     return qCeil(refractionExtent + (blurSupport + 1.f) / (dpr * scale));
 }
 
@@ -1113,12 +1189,10 @@ void QtGlassFlowScene::resizeGL(int w, int h)
 {
     Q_UNUSED(w);
     Q_UNUSED(h);
+    m_frameComplete = false;
     const qreal dpr = devicePixelRatioF();
     const int nativePixelWidth = qMax(1, qRound(width() * dpr));
     const int nativePixelHeight = qMax(1, qRound(height() * dpr));
-    const QSize backdropSize = backdropPixelSize(QSize(nativePixelWidth, nativePixelHeight));
-    if (m_gpuReady)
-        createFBOs(backdropSize.width(), backdropSize.height());
     m_blurCacheDirty = true;
     glViewport(0, 0, nativePixelWidth, nativePixelHeight);
 }
@@ -1282,6 +1356,15 @@ void QtGlassFlowScene::renderBackgroundToFbo(QOpenGLFramebufferObject* target)
     glBindTexture(GL_TEXTURE_2D, 0);
     m_blitShader->release();
     target->release();
+}
+
+float QtGlassFlowScene::nativeBlurAdjustment(bool radiusAlreadyApplied) const
+{
+    // Independent Gaussian passes accumulate variance. Preserve the native
+    // recipe at the liquid preset and scale the mip sampling radius from it.
+    const float passes = m_blurIterations / float(LiquidGlassStyle::kBlurIterations);
+    const float radius = radiusAlreadyApplied ? 1.f : m_blurRadius / LiquidGlassStyle::kBlurRadius;
+    return std::sqrt(qMax(0.f, passes * radius));
 }
 
 bool QtGlassFlowScene::runGlassBlurPyramid(float radiusTexels)
@@ -1722,7 +1805,7 @@ void QtGlassFlowScene::renderGlassObject(int index)
             const auto optics = LiquidGlassStyle::notificationGlassOptics(material.m_fPower, material.m_darkModeEnabled,
                 object.notificationSubdued,
                 object.notificationCompact ? float(qMin(object.size.width(), object.size.height())) : 0.f);
-            const float texelsPerPoint = dpr * backdropRenderScale();
+            const float texelsPerPoint = dpr * backdropRenderScale() * material.nativeBlurAdjustment();
             shader->setUniformValue("u_notificationCard", object.notificationCard);
             // The notification medium recipe uses a masked 5 pt ring with
             // 4 pt stroke width and 8 pt vertical displacement.
@@ -1748,11 +1831,12 @@ void QtGlassFlowScene::renderGlassObject(int index)
         uploadSpotlightShapeSet(dpr);
         if (m_spotlightCompositionEnabled) {
             const auto face = LiquidGlassStyle::spotlightFace(material.m_darkModeEnabled);
-            const float texelsPerPoint = dpr * backdropRenderScale();
+            const float texelsPerPoint = dpr * backdropRenderScale() * material.nativeBlurAdjustment();
             shader->setUniformValue("u_spotlightFace", QVector4D(face.black, face.white, face.saturation, face.maximumLuma));
             shader->setUniformValue("u_notificationBlurFillRadius",
                 LiquidGlassStyle::glassBlurRadiusTexels(LiquidGlassStyle::kSpotlightFillBlurRadius, texelsPerPoint));
-            shader->setUniformValue("u_controlRefraction", QVector4D(20.f * dpr, 0, -60.f * dpr, 0));
+            const float refraction = material.m_fPower / LiquidGlassStyle::kRefractionPower;
+            shader->setUniformValue("u_controlRefraction", QVector4D(20.f * dpr, 0, -60.f * dpr * refraction, 0));
             shader->setUniformValue("u_controlRefractionMix", QVector4D(-dpr, 0, 0, 0));
             shader->setUniformValue("u_glassBlurRadius", LiquidGlassStyle::glassBlurRadiusTexels(
                 LiquidGlassStyle::kSpotlightBlurRadius + m_spotlightTransitionBlur, texelsPerPoint));
@@ -1789,7 +1873,7 @@ void QtGlassFlowScene::renderGlassObject(int index)
                 specular.effectOffsetPixels, specular.spreadCosine, specular.amount));
             shader->setUniformValue("u_controlSpecularBias", specular.colorBias);
             const float radius = m_blurIterations > 0 ? LiquidGlassStyle::controlCenterBlurRadiusTexels(m_blurRadius, dpr) : 0.f;
-            shader->setUniformValue("u_glassBlurRadius", radius);
+            shader->setUniformValue("u_glassBlurRadius", radius * material.nativeBlurAdjustment(true));
             const auto &alpha = LiquidGlassStyle::kControlCenterBlurOpacities;
             shader->setUniformValue("u_glassBlurAlpha", QVector4D(alpha[0], alpha[0]-alpha[1], alpha[1]-alpha[2], alpha[2]-alpha[3]));
             const auto &distance = LiquidGlassStyle::kControlCenterBlurDistances;
@@ -1799,9 +1883,10 @@ void QtGlassFlowScene::renderGlassObject(int index)
             panelRingShadow = .06f;
             const float depth = float(qMin(object.size.width(), object.size.height()));
             const auto optics = LiquidGlassStyle::menuGlassOptics(depth, material.m_darkModeEnabled);
-            const float texelsPerPoint = dpr * backdropRenderScale();
+            const float texelsPerPoint = dpr * backdropRenderScale() * material.nativeBlurAdjustment();
+            const float refraction = material.m_fPower / LiquidGlassStyle::kRefractionPower;
             shader->setUniformValue("u_controlRefraction", QVector4D(optics.innerHeight * dpr,
-                optics.outerHeight * dpr, optics.innerAmount * dpr, optics.outerAmount * dpr));
+                optics.outerHeight * dpr, optics.innerAmount * dpr * refraction, optics.outerAmount * dpr * refraction));
             shader->setUniformValue("u_controlRefractionMix", QVector4D(-dpr, 0, .6f, 0));
             shader->setUniformValue("u_spotlightFace", QVector4D(optics.face.black,
                 optics.face.white, optics.face.saturation, optics.face.maximumLuma));
@@ -1863,7 +1948,7 @@ void QtGlassFlowScene::renderGlassObject(int index)
         shader->setUniformValue("u_dockTrashSdf", 1);
         shader->setUniformValue("u_dockTrashSdfExtentPx",
             trashSdf ? float(object.size.width() * kDockTrashSdfExtent) * dpr : 0.f);
-        const float texelsPerPoint = dpr * backdropRenderScale();
+        const float texelsPerPoint = dpr * backdropRenderScale() * material.nativeBlurAdjustment(true);
         const float fillRadius = LiquidGlassStyle::glassBlurRadiusTexels(optics.blurFillRadius, texelsPerPoint);
         const float blurRadius = LiquidGlassStyle::glassBlurRadiusTexels(optics.blurRadius, texelsPerPoint);
         shader->setUniformValue("u_dockRefraction", QVector4D(
@@ -1905,7 +1990,7 @@ void QtGlassFlowScene::renderGlassObject(int index)
     }
     // 降低高画质抖动强度，最高画质关闭抖动，避免确定性像素图案形成细网格。
     const float ditherWeight = qBound(0.0f, (1.5f - material.m_renderScale) / 0.9f, 1.0f);
-    const float dither = qMin(material.m_noiseAmount, 1.0f / 255.0f) * ditherWeight;
+    const float dither = (material.m_noiseAmount / LiquidGlassStyle::kNoiseAmount) * (ditherWeight / 255.f);
     shader->setUniformValue("u_noise", dither);
     shader->setUniformValue("u_edgeAaScale",
                                    qBound(0.85f, 0.65f + material.m_renderScale * 0.45f, 1.30f));
@@ -1917,6 +2002,7 @@ void QtGlassFlowScene::renderGlassObject(int index)
     shader->setUniformValue("u_materialStyle", LiquidGlassStyle::styleIndex(material.m_materialStyle));
     shader->setUniformValue("u_frost", material.m_frost);
     shader->setUniformValue("u_saturation", material.m_saturation);
+    shader->setUniformValue("u_highlightStrength", material.m_highlightStrength);
     shader->setUniformValue("u_hairline", material.m_hairline);
     shader->setUniformValue("u_milk", material.m_milk);
     shader->setUniformValue("u_lightSurface", material.m_lightSurface);
@@ -2236,6 +2322,7 @@ QRegion QtGlassFlowScene::glassFootprint() const
 
 void QtGlassFlowScene::paintGL()
 {
+    emit framePreparing();
     QElapsedTimer frameCosts;
     const bool finishStages = m_measureFrameStages && qEnvironmentVariableIsSet("WIDGET_PROFILE_SYNC_GPU");
     if (m_measureFrameStages) frameCosts.start();
@@ -2271,9 +2358,10 @@ void QtGlassFlowScene::paintGL()
         m_objects.cbegin(), m_objects.cend(), [](const GlassObject& object) {
             return object.visible && !object.size.isEmpty() && object.opacity > 0;
         });
-    const bool targetsReady = m_gpuReady && createFBOs(backdropSize.width(), backdropSize.height());
+    const bool targetsReady = requiresBackdrop && m_gpuReady
+        && createFBOs(backdropSize.width(), backdropSize.height());
 
-    if (m_glassRenderingEnabled && targetsReady && (!requiresBackdrop || !m_bgImage.isNull())) {
+    if (targetsReady && !m_bgImage.isNull()) {
         if (m_bgDirty)
             loadBackgroundTexture();
         updateConnections();
@@ -2288,21 +2376,21 @@ void QtGlassFlowScene::paintGL()
             if (nativeControl) {
                 const float radius = m_blurIterations > 0
                     ? LiquidGlassStyle::controlCenterBlurRadiusTexels(m_blurRadius, float(dpr)) : 0.f;
-                m_blurCacheDirty = !runGlassBlurPyramid(radius);
+                m_blurCacheDirty = !runGlassBlurPyramid(radius * nativeBlurAdjustment(true));
             } else if (nativeSpotlight) {
                 const float radius = qMax(LiquidGlassStyle::kSpotlightFillBlurRadius,
                     LiquidGlassStyle::kSpotlightBlurRadius + m_spotlightTransitionBlur);
                 m_blurCacheDirty = !runGlassBlurPyramid(
-                    LiquidGlassStyle::glassBlurRadiusTexels(radius, float(dpr) * backdropScale));
+                    LiquidGlassStyle::glassBlurRadiusTexels(radius, float(dpr) * backdropScale * nativeBlurAdjustment()));
             } else if (nativeNotification) {
                 const auto optics = LiquidGlassStyle::notificationGlassOptics(m_fPower, m_darkModeEnabled, 1.f);
                 m_blurCacheDirty = !runGlassBlurPyramid(
-                    LiquidGlassStyle::glassBlurRadiusTexels(optics.blurRadius, float(dpr) * backdropScale));
+                    LiquidGlassStyle::glassBlurRadiusTexels(optics.blurRadius, float(dpr) * backdropScale * nativeBlurAdjustment()));
             } else if (nativeMenu) {
                 const QSizeF size = m_objects.isEmpty() ? QSizeF{} : m_objects.first().size;
                 const auto optics = LiquidGlassStyle::menuGlassOptics(
                     float(qMin(size.width(), size.height())), m_darkModeEnabled);
-                const float texelsPerPoint = float(dpr) * backdropScale;
+                const float texelsPerPoint = float(dpr) * backdropScale * nativeBlurAdjustment();
                 const float fillRadius = LiquidGlassStyle::glassBlurRadiusTexels(
                     LiquidGlassStyle::kMenuGlassFillBlurRadius, texelsPerPoint);
                 m_blurCacheDirty = !runGlassBlurPyramid(qMax(fillRadius,
@@ -2311,7 +2399,7 @@ void QtGlassFlowScene::paintGL()
                 const auto optics = dockGlassOptics();
                 const float inputRadius = qMax(optics.blurRadius, optics.blurFillRadius);
                 m_blurCacheDirty = !runGlassBlurPyramid(
-                    LiquidGlassStyle::glassBlurRadiusTexels(inputRadius, float(dpr) * backdropScale));
+                    LiquidGlassStyle::glassBlurRadiusTexels(inputRadius, float(dpr) * backdropScale * nativeBlurAdjustment(true)));
             } else {
                 runBlurPass(backdropScale);
             }
@@ -2348,8 +2436,7 @@ void QtGlassFlowScene::paintGL()
     glDisable(GL_SCISSOR_TEST);
     glClearColor(0, 0, 0, 0);
     glClear(GL_COLOR_BUFFER_BIT);
-    if (m_glassRenderingEnabled && targetsReady && (!requiresBackdrop || m_bgTexture)
-        && (!requiresPyramid || m_controlMipsReady)) {
+    if (targetsReady) {
         for (int i = 0; i < m_objects.size(); ++i)
             if (i != m_topmostGlassObject) renderGlassObject(i);
         renderGlassObject(m_topmostGlassObject);

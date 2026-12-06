@@ -1,14 +1,17 @@
 #include "rendering/textpaintdevice.h"
-#include "rendering/cleartypetext.h"
 
+#include <QGlyphRun>
 #include <QPainterPath>
+#include <QRawFont>
+#include <private/qrawfont_p.h>
+#include <private/qtextengine_p.h>
 
 namespace AppText {
 class PaintDevice::Engine final : public QPaintEngine
 {
 public:
-    explicit Engine(QPainter& destination)
-        : QPaintEngine(AllFeatures), m_painter(destination) {}
+    Engine(QPainter& destination, ClearTypeText::FontSelection selection, TextItemLayout textLayout)
+        : QPaintEngine(AllFeatures), m_painter(destination), m_fontSelection(selection), m_textLayout(textLayout) {}
     bool begin(QPaintDevice* device) override
     {
         setPaintDevice(device);
@@ -41,7 +44,7 @@ public:
             m_painter.setWorldTransform(current);
         }
         if (source.hasClipping()) m_painter.setClipPath(source.clipPath(), Qt::IntersectClip);
-        const bool result = ClearTypeText::draw(m_painter, baseline, text, phonetic);
+        const bool result = ClearTypeText::draw(m_painter, baseline, text, phonetic, m_fontSelection);
         m_painter.restore();
         return result;
     }
@@ -80,11 +83,17 @@ public:
     {
         m_painter.save();
         QFont font = item.font();
+        if (m_textLayout == TextItemLayout::Preserve) {
+            m_painter.setFont(font);
+            drawPositionedTextItem(baseline, static_cast<const QTextItemInt&>(item));
+            m_painter.restore();
+            return;
+        }
         font.setUnderline(font.underline() || (item.renderFlags() & QTextItem::Underline));
         font.setOverline(font.overline() || (item.renderFlags() & QTextItem::Overline));
         font.setStrikeOut(font.strikeOut() || (item.renderFlags() & QTextItem::StrikeOut));
         m_painter.setFont(font);
-        ClearTypeText::draw(m_painter, baseline, item.text());
+        ClearTypeText::draw(m_painter, baseline, item.text(), false, m_fontSelection);
         m_painter.restore();
     }
     void drawPixmap(const QRectF& r, const QPixmap& p, const QRectF& source) override
@@ -114,15 +123,56 @@ public:
         else m_painter.drawPolygon(points, n, mode == WindingMode ? Qt::WindingFill : Qt::OddEvenFill);
     }
 private:
+    void drawPositionedTextItem(const QPointF& baseline, const QTextItemInt& item)
+    {
+        // QPainter has already split a multi-face run into separate text items.
+        QVarLengthArray<glyph_t> indexes;
+        QVarLengthArray<QFixedPoint> positions;
+        item.fontEngine->getGlyphPositions(item.glyphs, {}, item.flags, indexes, positions);
+        if (indexes.isEmpty())
+            return;
+
+        QRawFont face;
+        QRawFontPrivate::get(face)->setFontEngine(item.fontEngine);
+        QList<QPointF> origins;
+        origins.reserve(positions.size());
+        for (const QFixedPoint& p : positions)
+            origins.append(QPointF(p.x.toReal(), p.y.toReal()));
+        QGlyphRun run;
+        run.setRawFont(face);
+        run.setGlyphIndexes(QList<quint32>(indexes.begin(), indexes.end()));
+        run.setPositions(origins);
+        // Layout decorations are separate from this text item. Fonts with
+        // unsupported color data can still use Qt's glyph path.
+        if (!ClearTypeText::drawGlyphRun(m_painter, baseline, run))
+            m_painter.drawGlyphRun(baseline, run);
+    }
+
     QPainter& m_painter;
+    ClearTypeText::FontSelection m_fontSelection;
+    TextItemLayout m_textLayout;
     QTransform m_transform;
     qreal m_opacity = 1;
     bool m_hasBaseClip = false;
     QPainterPath m_baseClip;
 };
 
-PaintDevice::PaintDevice(QPainter& destination)
-    : m_destination(destination), m_engine(std::make_unique<Engine>(destination)) {}
+void drawText(QPainter& painter, const QRectF& rect, int flags, const QString& text)
+{
+    if (PaintDevice::forPainter(painter)) {
+        painter.drawText(rect, flags, text);
+        return;
+    }
+    PaintDevice device(painter, ClearTypeText::FontSelection::Painter);
+    QPainter textPainter(&device);
+    textPainter.setFont(painter.font());
+    textPainter.setPen(painter.pen());
+    textPainter.setLayoutDirection(painter.layoutDirection());
+    textPainter.drawText(rect, flags, text);
+}
+
+PaintDevice::PaintDevice(QPainter& destination, ClearTypeText::FontSelection selection, TextItemLayout textLayout)
+    : m_destination(destination), m_engine(std::make_unique<Engine>(destination, selection, textLayout)) {}
 PaintDevice::~PaintDevice() = default;
 QPaintEngine* PaintDevice::paintEngine() const { return m_engine.get(); }
 

@@ -40,15 +40,35 @@ public:
         if (!target.isValid())
             return;
 
+        const bool sameTarget = isVisible() && geometry() == target;
+        const bool reversing = sameTarget && m_hideAfterFade;
+        if (sameTarget && !reversing)
+            return;
+        auto* departing = gridFadeOverlay();
+        const bool reclaiming = !sameTarget && departing->isVisible() && departing->geometry() == target;
+        const qreal reclaimOpacity = reclaiming ? departing->windowOpacity() : 0.;
+        if (reclaiming) {
+            departing->m_opacityAnimation->stop();
+            departing->m_hideAfterFade = false;
+            departing->hide();
+        }
         m_hideAfterFade = false;
-        m_opacityAnimation->stop();
-        if (isVisible() && geometry() != target) {
+        if (!sameTarget) {
+            m_opacityAnimation->stop();
+        }
+        if (isVisible() && !sameTarget) {
             // 旧轮廓使用独立透明窗口淡出，新轮廓立即定位到目标位置。
-            gridFadeOverlay()->fadeFrom(geometry(), windowOpacity());
+            departing->fadeFrom(geometry(), windowOpacity());
         }
 
         setGeometry(target);
-        setWindowOpacity(kOverlayOpacity);
+        if (reversing || reclaiming) {
+            const qreal opacity = reclaiming ? reclaimOpacity : windowOpacity();
+            setWindowOpacity(opacity);
+            animateOpacity(opacity, kOverlayOpacity, qRound(85 * (1. - opacity / kOverlayOpacity)));
+        } else if (!sameTarget) {
+            setWindowOpacity(kOverlayOpacity);
+        }
         if (!isVisible())
             show();
 
@@ -63,7 +83,7 @@ public:
     {
         if (!m_fadeLayer || !source.isValid())
             return;
-        m_hideAfterFade = false;
+        m_hideAfterFade = true;
         m_opacityAnimation->stop();
         setGeometry(source);
         setWindowOpacity(qBound<qreal>(0.0, sourceOpacity, kOverlayOpacity));

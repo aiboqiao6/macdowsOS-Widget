@@ -72,6 +72,27 @@ const wchar_t* hiddenWindowProperty()
 }
 std::atomic<quintptr> hiddenWindowSerial{0};
 
+constexpr auto desktopItemsProperty = L"Macdows.ManagedDesktopItems";
+bool isDesktopItems(WId id) {
+    return GetPropW(reinterpret_cast<HWND>(id), desktopItemsProperty) != nullptr;
+}
+
+bool isWallpaperHost(HWND window) {
+    wchar_t name[32]{};
+    GetClassNameW(window, name, int(std::size(name)));
+    return window == GetShellWindow() || wcscmp(name, L"WorkerW") == 0 || wcscmp(name, L"Progman") == 0;
+}
+
+bool isWallpaperChild(HWND window) {
+    const HWND root = GetAncestor(window, GA_ROOT);
+    if (!root || root == window || !isWallpaperHost(root))
+        return false;
+    DWORD process = 0, hostProcess = 0;
+    GetWindowThreadProcessId(window, &process);
+    GetWindowThreadProcessId(root, &hostProcess);
+    return process && hostProcess && process != hostProcess;
+}
+
 bool isTransientCaptureWindow(HWND window)
 {
     wchar_t name[128]{};
@@ -232,10 +253,27 @@ NativeWindows::Stack NativeWindows::snapshot()
         const bool excluded = affinity != 0
                               || NativeWindows::isGlassWindow(reinterpret_cast<WId>(window))
                               || isTransientCaptureWindow(window);
+        if (desktop) {
+            // Wallpaper players commonly parent their render window to Explorer's WorkerW.
+            struct DesktopHost {
+                Stack& stack;
+                bool topmost;
+            } host{stack, bool(style & WS_EX_TOPMOST)};
+            EnumChildWindows(window, [](HWND child, LPARAM parameter) -> BOOL {
+                const auto id = reinterpret_cast<WId>(child);
+                RECT bounds{};
+                if (isWallpaperChild(child) && NativeWindows::isCaptureCandidate(id) && GetWindowRect(child, &bounds)) {
+                    auto& host = *reinterpret_cast<DesktopHost*>(parameter);
+                    host.stack.append({id, QRect(bounds.left, bounds.top, bounds.right - bounds.left, bounds.bottom - bounds.top),
+                                       true, false, false, host.topmost});
+                }
+                return TRUE;
+            }, reinterpret_cast<LPARAM>(&host));
+        }
         stack.append({reinterpret_cast<WId>(window),
                       QRect(rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top),
                       desktop, !desktop && !(style & (WS_EX_LAYERED | WS_EX_TRANSPARENT)) && !excluded,
-                      excluded, bool(style & WS_EX_TOPMOST)});
+                      excluded, bool(style & WS_EX_TOPMOST), isDesktopItems(reinterpret_cast<WId>(window))});
         return TRUE;
     }, reinterpret_cast<LPARAM>(&stack));
 #endif
@@ -283,12 +321,14 @@ bool NativeWindows::isCaptureCandidate(WId id)
 {
 #ifdef Q_OS_WIN
     const HWND window = reinterpret_cast<HWND>(id);
-    if (!window || !IsWindow(window) || !IsWindowVisible(window) || IsIconic(window)
-        || GetAncestor(window, GA_ROOT) != window)
+    if (!window || !IsWindow(window) || !IsWindowVisible(window) || IsIconic(window))
+        return false;
+    const bool child = GetAncestor(window, GA_ROOT) != window ||
+        (GetWindowLongPtrW(window, GWL_STYLE) & WS_CHILD);
+    if (child && !isWallpaperChild(window))
         return false;
     RECT bounds{};
-    if (isGlassWindow(id) || (GetWindowLongPtrW(window, GWL_STYLE) & WS_CHILD)
-        || !GetWindowRect(window, &bounds) || IsRectEmpty(&bounds))
+    if (isGlassWindow(id) || isDesktopItems(id) || !GetWindowRect(window, &bounds) || IsRectEmpty(&bounds))
         return false;
     DWORD cloaked = 0;
     if (SUCCEEDED(DwmGetWindowAttribute(window, DWMWA_CLOAKED, &cloaked, sizeof(cloaked)))
@@ -296,7 +336,7 @@ bool NativeWindows::isCaptureCandidate(WId id)
         return false;
     const LONG_PTR extendedStyle = GetWindowLongPtrW(window, GWL_EXSTYLE);
     // WGC 拒绝未带 APPWINDOW 的工具窗口，并可能在 CreateForWindow 内部抛出异常。
-    if ((extendedStyle & WS_EX_TOOLWINDOW) && !(extendedStyle & WS_EX_APPWINDOW))
+    if (!child && (extendedStyle & WS_EX_TOOLWINDOW) && !(extendedStyle & WS_EX_APPWINDOW))
         return false;
     DWORD affinity = 0;
     if (GetWindowDisplayAffinity(window, &affinity) && affinity != 0)
@@ -516,16 +556,28 @@ bool NativeWindows::isTopmost(WId id)
 #endif
 }
 
+void NativeWindows::markDesktopItems(WId id) {
+#ifdef Q_OS_WIN
+    SetPropW(reinterpret_cast<HWND>(id), desktopItemsProperty, reinterpret_cast<HANDLE>(1));
+#else
+    Q_UNUSED(id);
+#endif
+}
+
 WId NativeWindows::desktopInsertAfter(WId id)
 {
 #ifdef Q_OS_WIN
     // 不能插入置顶窗口之后，否则 Windows 会将卡片重新提升至置顶层。
     HWND previousNormal = HWND_NOTOPMOST;
     HWND after = HWND_BOTTOM;
+    const bool placingItems = isDesktopItems(id);
     for (const Window& entry : snapshot()) {
         if (entry.id == id || entry.topmost)
             continue;
-        if (entry.desktop) { after = previousNormal; break; }
+        if (entry.desktop || (!placingItems && isDesktopItems(entry.id))) {
+            after = previousNormal;
+            break;
+        }
         previousNormal = reinterpret_cast<HWND>(entry.id);
     }
     return reinterpret_cast<WId>(after);
@@ -542,13 +594,17 @@ bool NativeWindows::isAtDesktopLayer(WId id, const QSet<WId>& desktopWidgets)
     const int index = indexOf(stack, id);
     if (index < 0 || stack.at(index).topmost)
         return false;
-    for (int i = 0; i < index; ++i)
+    const bool placingItems = isDesktopItems(id);
+    for (int i = 0; i < index; ++i) {
+        if (!placingItems && isDesktopItems(stack.at(i).id))
+            return false;
         // 置顶桌面覆盖层存在时跳过无法完成的层级修复，避免无限重试。
         if (stack.at(i).desktop && !stack.at(i).topmost)
             return false;
+    }
     for (int i = index + 1; i < stack.size(); ++i) {
         const Window& below = stack.at(i);
-        if (below.desktop)
+        if (below.desktop || (!placingItems && isDesktopItems(below.id)))
             break;
         if (!desktopWidgets.contains(below.id))
             return false;

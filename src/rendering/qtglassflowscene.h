@@ -44,6 +44,9 @@ public:
         float blurRadius = LiquidGlassStyle::kBlurRadius;
         int blurIterations = LiquidGlassStyle::kBlurIterations;
         float noise = LiquidGlassStyle::kNoiseAmount;
+        std::optional<float> saturation;
+        std::optional<float> frost;
+        std::optional<float> edge;
     };
 
     struct MaterialConfiguration {
@@ -51,7 +54,9 @@ public:
         float transparency;
         MaterialParameters parameters;
     };
-    static MaterialConfiguration savedMaterialConfiguration(bool darkMode);
+    static MaterialConfiguration savedMaterialConfiguration(bool darkMode,
+        std::optional<LiquidGlassStyle::Style> requestedStyle = std::nullopt);
+    static bool saveMaterialConfiguration(bool darkMode, const MaterialConfiguration& configuration);
     static MaterialParameters normalizedMaterialParameters(const MaterialParameters& parameters);
 
     enum class PointerSide { None = 0, Bottom = 1, Left = 2, Right = 3, Top = 4 };
@@ -182,7 +187,9 @@ public:
 signals:
     void darkModeChanged();
     void materialStyleChanged();
+    void framePreparing();
     void frameRendered();
+    void frameComposing();
     void displayCadenceChanged();
     void materialAccessibilityChanged();
 
@@ -253,6 +260,8 @@ private:
     void blurBackdrop(QOpenGLFramebufferObject* target, QOpenGLFramebufferObject* ping,
                       float sigma, int baseStride, int iterations);
     void prepareDesktopCardBackdrop(const QSize& nativeSize, bool backdropChanged);
+    void updateSurfaceOptics();
+    float nativeBlurAdjustment(bool radiusAlreadyApplied = false) const;
     bool runGlassBlurPyramid(float radiusTexels);
     void renderGlassObject(int index);
     void renderSpotlightForeground(const QSize& nativeSize, float dpr);
@@ -282,6 +291,7 @@ private:
     bool m_gpuReady = false;
     bool m_fboRetryQueued = false;
     bool m_frameComplete = false;
+    quint64 m_composingRevision = 0;
     GLuint m_completeFramebuffer = 0;
     QSize m_completeFrameSize;
     quint64 m_frameRevision = 0;
@@ -341,10 +351,12 @@ private:
     float m_spotlightTransitionBlur = 0.f;
     bool m_notificationCompositionEnabled = false;
     float m_liquidGlassTransparency = LiquidGlassStyle::kDefaultTransparency;
+    std::optional<float> m_materialSaturation, m_materialFrost, m_materialEdge;
     float m_frost = 0.0f;
     float m_saturation = 1.0f;
     float m_hairline = 0.0f;
     float m_milk = 0.0f;
+    float m_highlightStrength = 1.0f;
     float m_attractionDist;
     float m_globalPower;
 

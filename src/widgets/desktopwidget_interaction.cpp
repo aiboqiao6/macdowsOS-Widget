@@ -29,7 +29,11 @@ WidgetLibraryDialog* DesktopWidget::widgetLibrary()
         m_library = new WidgetLibraryDialog;
         connect(m_library, &WidgetLibraryDialog::widgetDropped, m_library,
                 [](int encoded, const QPoint& globalPos) {
-                    const CardKind kind = static_cast<CardKind>(qBound(0, encoded / 100, int(CardKind::Countdown)));
+                    const int kindIndex = encoded / 100;
+                    if (encoded < 0 || kindIndex > int(CardKind::DiskMonitor)
+                        || kindIndex == int(CardKind::Custom))
+                        return;
+                    const auto kind = static_cast<CardKind>(kindIndex);
                     const int variant = encoded % 100;
                     if (!addWidget(kind, globalPos, variant))
                         QToolTip::showText(globalPos, QStringLiteral("当前屏幕没有足够的空位，可缩小组件后重试"));
@@ -37,7 +41,7 @@ WidgetLibraryDialog* DesktopWidget::widgetLibrary()
         connect(m_library, &WidgetLibraryDialog::widgetDragPreview, m_library,
                 [](int encoded, const QPoint& globalPos, bool visible) {
                     if (visible)
-                        showGridPreview(static_cast<CardKind>(qBound(0, encoded / 100, int(CardKind::Custom))),
+                        showGridPreview(static_cast<CardKind>(qBound(0, encoded / 100, int(CardKind::DiskMonitor))),
                                         encoded % 100, globalPos);
                     else
                         hideGridPreview();
@@ -178,11 +182,10 @@ void DesktopWidget::windowDragFinished()
 
 void DesktopWidget::mouseReleaseEvent(QMouseEvent* event)
 {
-    const bool clicked = event->button() == Qt::LeftButton && m_clickPending
-                         && !windowDragging() && !mouseThroughEnabled();
-    m_clickPending = false;
+    const bool clickCandidate = event->button() == Qt::LeftButton && windowDragPending()
+                             && !windowDragging() && !mouseThroughEnabled();
     LiquidGlassWidget::mouseReleaseEvent(event);
-    if (!clicked)
+    if (!std::exchange(m_clickPending, false) || !clickCandidate)
         return;
     const qreal scale = cardPaintScale();
     const QPointF point = event->position() / scale;
@@ -248,6 +251,19 @@ void DesktopWidget::contextMenuEvent(QContextMenuEvent* event)
         });
     }
     menu.addSeparator();
+    if (m_cardKind == CardKind::SystemResources) {
+        menu.addAction(QStringLiteral("显示样式"))->setEnabled(false);
+        for (int style = 0; style < SystemResourceCard::styleCount; ++style) {
+            auto* action = menu.addAction(SystemResourceCard::styleName(style));
+            action->setCheckable(true);
+            action->setChecked(style == resourceStyle());
+            bind(action, [style](DesktopWidget* widget) {
+                widget->setResourceStyle(style, true);
+                widget->saveConfiguration();
+            });
+        }
+        menu.addSeparator();
+    }
     if (m_cardKind == CardKind::Custom) {
         bind(menu.addAction(QStringLiteral("编辑此组件…")), [](DesktopWidget* widget) {
             openCustomWidgetEditor(widget->m_custom.id);
@@ -256,7 +272,7 @@ void DesktopWidget::contextMenuEvent(QContextMenuEvent* event)
         bind(menu.addAction(QStringLiteral("编辑倒数日…")),
              [](DesktopWidget* widget) { widget->editCountdown(); });
     } else if (m_cardKind == CardKind::Weather) {
-        bind(menu.addAction(QStringLiteral("编辑天气…")),
+        bind(menu.addAction(m_cardVariant <= 3 ? QStringLiteral("编辑“天气预报”…") : QStringLiteral("编辑天气…")),
              [](DesktopWidget* widget) { widget->searchWeatherCity(); });
     }
     auto* remove = menu.addAction(QStringLiteral("移除此小组件"));
@@ -264,7 +280,7 @@ void DesktopWidget::contextMenuEvent(QContextMenuEvent* event)
     menu.addSeparator();
     bind(menu.addAction(QStringLiteral("编辑小组件…")),
          [](DesktopWidget* widget) { widget->showWidgetLibrary(); });
-    menu.popup(event->globalPos());
+    menu.popupContext(event, LiquidGlassMenu::ContextTarget::Desktop);
     event->accept();
 }
 
@@ -288,6 +304,12 @@ void DesktopWidget::removeFromDesktop()
 void DesktopWidget::moveEvent(QMoveEvent* event)
 {
     LiquidGlassWidget::moveEvent(event);
-    if (!m_restoringPosition && windowDragging())
-        showGridPreviewRect(nearbyWidgetRect(m_cardKind, m_cardVariant, pos(), m_widgetScale, this));
+    if (m_restoringPosition || !windowDragging() || m_dragPreviewQueued)
+        return;
+    m_dragPreviewQueued = true;
+    QTimer::singleShot(0, this, [this] {
+        m_dragPreviewQueued = false;
+        if (windowDragging())
+            showGridPreviewRect(nearbyWidgetRect(m_cardKind, m_cardVariant, pos(), m_widgetScale, this));
+    });
 }

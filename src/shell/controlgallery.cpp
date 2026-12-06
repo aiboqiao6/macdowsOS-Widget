@@ -80,8 +80,11 @@ void ControlGallery::open(const QRect &area, const QRect &controls) {
     const int centered = area.center().x() - width / 2;
     const int x = qBound(left, roomOnLeft >= left ? qMin(centered, roomOnLeft) : centered,
                          qMax(left, area.right() + 1 - width - margin));
-    m_search->clear(); m_scroll = m_categoryScroll = 0;
-    if (!isVisible()) setWindowOpacity(0);
+    if (!isVisible()) {
+        m_search->clear();
+        m_scroll = m_categoryScroll = 0;
+        setWindowOpacity(0);
+    }
     m_closing = false;
     present(QRect(x, top, width, height));
     animateVisibility(true);

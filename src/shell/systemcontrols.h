@@ -84,6 +84,7 @@ class SystemControls final : public QObject {
     const SystemControlSnapshot &snapshot() const { return m_state; }
     void request(Command command = Command::Refresh, const QVariant &argument = {});
     void requestBrightness(int level, const QString &targetId);
+    QVariant pendingSliderValue(Command command, const QString &targetId = {}) const;
     QString bluetoothOperation(const QString &deviceId) const;
     void setDetailsVisible(bool visible, const QString &control = {},
                            const QString &brightnessScreen = {});
@@ -140,5 +141,6 @@ class SystemControls final : public QObject {
     SystemControlSnapshot m_state;
     QTimer m_poll;
     QFutureWatcher<SystemControlSnapshot> m_watcher;
+    Request m_activeSliderWrite{Command::Refresh, {}};
     QQueue<Request> m_pending;
 };

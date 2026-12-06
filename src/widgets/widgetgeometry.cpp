@@ -15,12 +15,19 @@ int defaultVariant(DesktopWidget::CardKind kind)
     case DesktopWidget::CardKind::Music: return 1;
     case DesktopWidget::CardKind::Countdown: return 0;
     case DesktopWidget::CardKind::Custom: return 1;
+    case DesktopWidget::CardKind::CpuMonitor:
+    case DesktopWidget::CardKind::GpuMonitor:
+    case DesktopWidget::CardKind::TemperatureMonitor:
+    case DesktopWidget::CardKind::NetworkMonitor:
+    case DesktopWidget::CardKind::DiskMonitor:
+    case DesktopWidget::CardKind::SystemResources: return 1;
     }
     return 0;
 }
 
 int variantCount(DesktopWidget::CardKind kind)
 {
+    if (kind == DesktopWidget::CardKind::Weather) return 7;
     return kind == DesktopWidget::CardKind::Clock ? 9
         : kind == DesktopWidget::CardKind::Music || kind == DesktopWidget::CardKind::Countdown ? 2 : 3;
 }
@@ -42,6 +49,8 @@ QVector<int> sizeVariants(DesktopWidget::CardKind kind, int current, int compact
         if (current == 5 || current == 7) return {5, 7};
         return {current};
     }
+    if (kind == Kind::Weather)
+        return current <= 3 ? QVector<int>{0, 1, 2, 3} : QVector<int>{current};
     if (kind == Kind::Dictionary)
         return {compactDictionary == 2 ? 2 : 0, 1};
     if (kind == Kind::Music || kind == Kind::Countdown)
@@ -51,6 +60,7 @@ QVector<int> sizeVariants(DesktopWidget::CardKind kind, int current, int compact
 
 QString sizeLabel(DesktopWidget::CardKind kind, int variant)
 {
+    if (kind == DesktopWidget::CardKind::Weather && variant == 3) return QStringLiteral("竖向");
     return gridRowSpan(kind, variant) > 1 ? QStringLiteral("大")
         : gridColumnSpan(kind, variant) > 1 ? QStringLiteral("中") : QStringLiteral("小");
 }
@@ -62,7 +72,7 @@ int gridColumnSpan(DesktopWidget::CardKind kind, int variant)
         return variant == 7 || variant == 8 ? 2 : 1;
     if (kind == DesktopWidget::CardKind::Battery || kind == DesktopWidget::CardKind::Weather)
         return variant == 1 || variant == 2 ? 2 : 1;
-    if (kind == DesktopWidget::CardKind::Custom)
+    if (kind == DesktopWidget::CardKind::Custom || DesktopWidget::isSystemMonitor(kind))
         return variant == 0 ? 1 : 2;
     return variant == 1 ? 2 : 1;
 }
@@ -72,8 +82,11 @@ int gridRowSpan(DesktopWidget::CardKind kind, int variant)
     const int normalized = normalizedVariant(kind, variant);
     if (kind == DesktopWidget::CardKind::Clock)
         return 1;
+    if (kind == DesktopWidget::CardKind::Weather && normalized == 3)
+        return 2;
     return ((kind == DesktopWidget::CardKind::Battery
-             || kind == DesktopWidget::CardKind::Weather || kind == DesktopWidget::CardKind::Custom)
+             || kind == DesktopWidget::CardKind::Weather || kind == DesktopWidget::CardKind::Custom
+             || DesktopWidget::isSystemMonitor(kind))
             && normalized == 2) ? 2 : 1;
 }
 

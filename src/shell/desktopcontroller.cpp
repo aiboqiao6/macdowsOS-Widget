@@ -1,9 +1,9 @@
 #include "desktopcontroller.h"
-#include "finder/FinderHost.h"
 #include "app/appsettings.h"
 #include "applicationcatalog.h"
 #include "controlcenter.h"
 #include "desktopinput.h"
+#include "desktopitems.h"
 #include "dockwindow.h"
 #include "menubarwindow.h"
 #include "notificationpanel.h"
@@ -27,6 +27,7 @@
 #include <QKeySequence>
 #include <QPainter>
 #include <QPainterPath>
+#include "rendering/textpaintdevice.h"
 #include <QTextLayout>
 #include <QVariantAnimation>
 #include <QPalette>
@@ -52,6 +53,7 @@
 #include <QVariant>
 #ifdef Q_OS_WIN
 #include <qt_windows.h>
+#include <shellapi.h>
 #include <powrprof.h>
 #pragma comment(lib, "powrprof.lib")
 #endif
@@ -103,13 +105,6 @@ class NotificationBanner final : public ShellSurface {
         slideTo(0);
     }
 
-    void synchronizeMaterial() override {
-        ShellSurface::synchronizeMaterial();
-        setMaterialStyle(LiquidGlassStyle::Style::LiquidGlass);
-        setLiquidGlassTransparency(LiquidGlassStyle::kDefaultTransparency);
-        setMaterialParameters({});
-    }
-
   protected:
     void dismiss() override {
         if (m_closing)
@@ -154,8 +149,12 @@ class NotificationBanner final : public ShellSurface {
         label(painter, QRectF(timeRight - timeWidth, 8, timeWidth, 19), time, 11, false, mutedInk(),
               Qt::AlignRight | Qt::AlignVCenter);
         painter.setPen(ink());
-        if (m_bodyLayout)
-            m_bodyLayout->draw(&painter, QPointF(57, 28));
+        if (m_bodyLayout) {
+            AppText::PaintDevice device(painter, ClearTypeText::FontSelection::Painter);
+            QPainter textPainter(&device);
+            textPainter.setPen(painter.pen());
+            m_bodyLayout->draw(&textPainter, QPointF(57, 28));
+        }
         painter.restore();
         if (hasDetails()) {
             const QPointF center = detailsRect().center();
@@ -372,8 +371,7 @@ class ComputerPanel final : public ShellSurface {
         setDismissOnOutside(false);
         setWindowFlag(Qt::WindowStaysOnTopHint, false);
         setProperty("windowTransitionsExcluded", true);
-        setDesktopCaptureEnabled(false);
-        setGlassObjectVisible(0, false);
+        synchronizeMaterial();
         enableShapeInput();
 
         // Observed WindowServer bounds at 26B131, relative to the first visible frame.
@@ -443,6 +441,20 @@ class ComputerPanel final : public ShellSurface {
 
   protected:
     void dismiss() override { close(); }
+
+    void synchronizeMaterial() override {
+        ShellSurface::synchronizeMaterial();
+        const bool frosted = materialStyle() == LiquidGlassStyle::Style::Ios18Blur;
+        setGlassObjectVisible(0, frosted);
+        setDesktopCaptureEnabled(frosted);
+        if (frosted)
+            setSurfaceRect(rect().adjusted(1, 1, -1, -1), aboutMetric("about.radius") * panelScale());
+    }
+
+    void resizeEvent(QResizeEvent* event) override {
+        ShellSurface::resizeEvent(event);
+        setSurfaceRect(rect().adjusted(1, 1, -1, -1), aboutMetric("about.radius") * panelScale());
+    }
 
     bool event(QEvent *event) override {
         const bool handled = ShellSurface::event(event);
@@ -522,8 +534,10 @@ class ComputerPanel final : public ShellSurface {
         p.setRenderHint(QPainter::SmoothPixmapTransform, true);
         const qreal physicalStroke = 1. / devicePixelRatioF();
         const qreal insetStroke = physicalStroke / 2;
-        // AppKit places its content-background effect inside the opaque window.
-        p.setBrush(color("about.background"));
+        if (materialStyle() == LiquidGlassStyle::Style::Ios18Blur)
+            p.setBrush(Qt::NoBrush);
+        else
+            p.setBrush(color("about.background"));
         p.setPen(QPen(color("about.border"), physicalStroke));
         p.drawRoundedRect(QRectF(rect()).adjusted(insetStroke, insetStroke, -insetStroke, -insetStroke),
                           radius * scale, radius * scale);
@@ -677,7 +691,7 @@ DesktopController::DesktopController(QObject *parent, bool registerInput) : QObj
     m_apps = new ApplicationCatalog(this);
     connect(m_apps, &ApplicationCatalog::finderRequested, this, [this](const QString &path) {
         if (!openFinderFolder(path))
-            m_notices->post(QStringLiteral("Finder"), QStringLiteral("无法打开文件夹：%1").arg(path));
+            m_notices->post(QStringLiteral("macdowsOS Files"), QStringLiteral("无法打开文件夹：%1").arg(path));
     });
     m_windows = new WindowModel(this);
     m_system = new SystemControls(this);
@@ -686,6 +700,13 @@ DesktopController::DesktopController(QObject *parent, bool registerInput) : QObj
     m_dock = new DockWindow(m_apps, m_windows, action);
     m_windows->setMinimizeTarget(
         [this](const DesktopWindow &window) { return m_dock->minimizeTarget(window); }, registerInput);
+    m_windows->setStageStripTarget([this](const QString &display, quintptr id, quintptr selected) {
+        for (auto it = m_stageStrips.cbegin(); it != m_stageStrips.cend(); ++it) {
+            if (WindowModel::stageDisplay(it.key()) == display)
+                return it.value()->stageStripTarget(id, selected);
+        }
+        return DesktopWindowMotion::StagePreviewSlices{};
+    });
     m_bar = new MenuBarWindow(m_apps, m_windows, m_system, action);
     connect(m_notices, &NotificationStore::posted, this, [this](const QString &title, const QString &body) {
         DesktopNotification notice;
@@ -700,8 +721,6 @@ DesktopController::DesktopController(QObject *parent, bool registerInput) : QObj
         queueNotificationBanner(std::move(notice));
     });
     connect(m_notices, &NotificationStore::systemPosted, this, &DesktopController::queueNotificationBanner);
-    connect(WindowsIntegration::instance(), &WindowsIntegration::stateChanged,
-            this, &DesktopController::updateNotificationRouting);
     connect(m_notices, &NotificationStore::changed, this, [this] {
         if (!m_notices->nativeBannersSuppressed())
             updateNotificationRouting();
@@ -746,6 +765,11 @@ DesktopController::DesktopController(QObject *parent, bool registerInput) : QObj
         m_input->setDockPointerMotionHandler([this](QPoint delta) {
             m_dock->observeDisplayEdgeMotion(delta);
         });
+        m_input->setStageDragHandler([this](quintptr id, QPoint pointer) {
+            const auto *screen = id ? QGuiApplication::screenAt(pointer) : nullptr;
+            for (auto it = m_stageStrips.cbegin(); it != m_stageStrips.cend(); ++it)
+                it.value()->updateStageDropPreview(it.key() == screen ? id : 0, pointer);
+        });
         m_input->setStageDropHandler([this](quintptr id, QPoint pointer, const QRect &originalBounds,
                                             int horizontalMovement) {
             auto *strip = m_stageStrips.value(QGuiApplication::screenAt(pointer));
@@ -758,8 +782,10 @@ DesktopController::DesktopController(QObject *parent, bool registerInput) : QObj
     }
 }
 DesktopController::~DesktopController() {
+    m_started = false;
+    delete std::exchange(m_desktopItems, nullptr);
     qApp->removeEventFilter(this);
-    delete m_finder;
+    m_windows->restoreWallpaperWindows();
     delete m_input;
     m_input = nullptr;
     closePanels();
@@ -840,17 +866,26 @@ void DesktopController::apply(const QString &key) {
                 settings->refreshShellPreferences();
     }
     if (key.isEmpty() || key.startsWith("shell/stage/") || key.startsWith("shell/dock/") || key == "shell/display") {
-        m_windows->setStageEnabled(prefs->value("shell/stage/enabled").toBool());
-        applyStageScreens();
+        const bool stage = prefs->value("shell/stage/enabled").toBool();
+        if (stage)
+            applyStageScreens(true);
+        m_windows->setStageEnabled(stage);
+        if (!stage)
+            applyStageScreens(false);
         applyDesktopItems();
     }
     if (key.isEmpty() || key == "shell/focus" || key.startsWith("shell/notifications/"))
         updateNotificationRouting();
     if (key == "shell/desktop/icons") {
-        if (m_desktopIconsBeforeStage)
-            m_desktopIconsBeforeStage = prefs->value(key).toBool();
-        else
+        if (m_nativeDesktopIconsBeforeOverride)
+            m_nativeDesktopIconsBeforeOverride = prefs->value(key).toBool();
+        else if (!m_desktopItems && !m_windows->stageEnabled())
             WindowModel::setDesktopIconsVisible(prefs->value(key).toBool());
+    }
+    if (key.startsWith("shell/desktop/")) {
+        if (key == "shell/desktop/takeover" || key == "shell/desktop/clickWallpaper")
+            m_windows->restoreWallpaperWindows();
+        applyDesktopItems();
     }
     if (key.isEmpty() || key == "shell/display" || key.startsWith("shell/widgets/") || key.startsWith("shell/stage/"))
         applyWidgets();
@@ -874,8 +909,7 @@ bool DesktopController::allowsBanner(bool system) const {
 void DesktopController::updateNotificationRouting() {
     const auto *prefs = ShellPreferences::instance();
     const int mode = prefs->value(NotificationStore::relayBannerSetting, NotificationStore::defaultBannerRelayMode).toInt();
-    m_relayWindowsBanners = mode == NotificationStore::RelayAlways ||
-        (mode == NotificationStore::RelayWithFinder && WindowsIntegration::instance()->enabled());
+    m_relayWindowsBanners = mode == NotificationStore::RelayAlways;
     if (m_started && m_input) {
         m_notices->setSystemMonitoringEnabled(prefs->value("shell/notifications/enabled", true).toBool()
             && m_relayWindowsBanners);
@@ -894,7 +928,7 @@ void DesktopController::updateNotificationRouting() {
 }
 
 void DesktopController::queueNotificationBanner(DesktopNotification notice) {
-    if (!allowsBanner(notice.system))
+    if (!allowsBanner(notice.system) || (m_notificationPanel && m_notificationPanel->isVisible()))
         return;
     // The notification center retains history even when a burst exceeds the banner queue.
     if (m_notificationBanners.size() == 12)
@@ -904,7 +938,7 @@ void DesktopController::queueNotificationBanner(DesktopNotification notice) {
 }
 
 void DesktopController::presentNextNotificationBanner() {
-    if (m_toast || m_notificationBanners.isEmpty())
+    if (m_toast || m_notificationBanners.isEmpty() || (m_notificationPanel && m_notificationPanel->isVisible()))
         return;
     auto *screen = targetScreen();
     if (!screen)
@@ -929,16 +963,20 @@ void DesktopController::presentNextNotificationBanner() {
     }
 }
 
-void DesktopController::applyStageScreens() {
-    const auto screens = m_windows->stageEnabled() ? QGuiApplication::screens() : QList<QScreen *>{};
+void DesktopController::applyStageScreens(bool enabled) {
+    const auto screens = QGuiApplication::screens();
     for (auto it = m_stageStrips.begin(); it != m_stageStrips.end();) {
         if (screens.contains(it.key())) {
+            if (!enabled)
+                it.value()->setStageScreen(nullptr);
             ++it;
         } else {
             delete it.value();
             it = m_stageStrips.erase(it);
         }
     }
+    if (!enabled)
+        return;
     for (auto *screen : screens) {
         auto *&strip = m_stageStrips[screen];
         if (!strip) {
@@ -950,19 +988,56 @@ void DesktopController::applyStageScreens() {
 }
 
 void DesktopController::applyDesktopItems() {
-    if (!m_windows->stageEnabled()) {
-        if (m_desktopIconsBeforeStage) {
-            WindowModel::setDesktopIconsVisible(*m_desktopIconsBeforeStage);
-            m_desktopIconsBeforeStage.reset();
-        }
-        return;
+    auto* prefs = ShellPreferences::instance();
+    const bool takeover = m_started && m_input && prefs->value("shell/desktop/takeover").toBool();
+    if (takeover && !m_desktopItems) {
+        const QPointer<DesktopController> self(this);
+        m_desktopItems = new DesktopItems([self] {
+            if (self)
+                self->applyDesktopItems();
+        }, [self] {
+            if (!self)
+                return;
+            const int policy = ShellPreferences::instance()->value("shell/desktop/clickWallpaper").toInt();
+            if (policy == 1 || (policy == 2 && self->m_windows->stageEnabled()))
+                self->dispatch(QStringLiteral("wallpaper:") + WindowModel::stageDisplay(self->targetScreen()));
+        }, [self](const QString& action) {
+            if (self)
+                self->dispatch(action);
+        }, [self](const QString& path) {
+            if (self)
+                self->revealFinderFile(path);
+        }, [self](const QString& error) {
+            if (self)
+                self->m_notices->post(QStringLiteral("桌面"), error);
+        });
+    } else if (!takeover && m_desktopItems) {
+        auto* items = std::exchange(m_desktopItems, nullptr);
+        items->hide();
+        items->deleteLater();
     }
-    if (!m_desktopIconsBeforeStage)
-        m_desktopIconsBeforeStage = WindowModel::desktopIconsVisible();
-    const bool visible = m_windows->stageContentVisible(WindowModel::stageDisplay(targetScreen())) ||
-        ShellPreferences::instance()->value("shell/stage/desktopItems", true).toBool();
-    if (WindowModel::desktopIconsVisible() != visible)
-        WindowModel::setDesktopIconsVisible(visible);
+    auto* screen = targetScreen();
+    const bool staging = m_windows->stageEnabled();
+    const bool stageVisible = !staging || m_windows->stageContentVisible(WindowModel::stageDisplay(screen))
+        || prefs->value("shell/stage/desktopItems").toBool();
+    const bool managed = m_desktopItems && m_desktopItems->ready() && screen;
+    if (m_desktopItems) {
+        m_desktopItems->apply(screen, true,
+                             prefs->value("shell/desktop/columnWidth").toInt(),
+                             prefs->value("shell/desktop/rowHeight").toInt(),
+                             prefs->value("shell/desktop/iconSize").toInt(),
+                             stageVisible && prefs->value("shell/desktop/icons").toBool());
+    }
+    if (managed || staging) {
+        if (!m_nativeDesktopIconsBeforeOverride)
+            m_nativeDesktopIconsBeforeOverride = WindowModel::desktopIconsVisible();
+        const bool explorerVisible = !managed && stageVisible;
+        if (WindowModel::desktopIconsVisible() != explorerVisible)
+            WindowModel::setDesktopIconsVisible(explorerVisible);
+    } else if (m_nativeDesktopIconsBeforeOverride) {
+        WindowModel::setDesktopIconsVisible(*m_nativeDesktopIconsBeforeOverride);
+        m_nativeDesktopIconsBeforeOverride.reset();
+    }
 }
 
 void DesktopController::applyWidgets() {
@@ -983,40 +1058,47 @@ void DesktopController::closePanels(QWidget *except) {
         if (panel && panel != except)
             panel->hide();
 }
-FinderHost *DesktopController::finderHost() {
-    if (!m_finder) {
-        m_finder = new FinderHost(this);
-        connect(m_finder, &FinderHost::settingsRequested, this,
-                [this] { dispatch(QStringLiteral("settings:Windows")); });
-    }
-    return m_finder;
-}
-
 bool DesktopController::openFinderFolder(const QString &path) {
-    return finderHost()->open(path);
+    if (path.isEmpty())
+        return ApplicationCatalog::launchFiles();
+    if (path.startsWith(QStringLiteral("shell:")))
+        return ApplicationCatalog::launchFiles({QStringLiteral("--shell-location"), path});
+    const QUrl url(path);
+    const auto target = url.isLocalFile() ? url.toLocalFile() : path;
+    return ApplicationCatalog::launchFiles({QStringLiteral("--open"), target});
 }
 
 void DesktopController::revealFinderFile(const QString &path) {
-    finderHost()->revealFile(path);
-}
-
-ExplorerWindowActivation DesktopController::prepareExplorerWindow(const ExplorerWindowState &state) {
-    return finderHost()->prepareExplorerWindow(state);
+    const QUrl url(path);
+    const auto target = url.isLocalFile() ? url.toLocalFile() : path;
+    if (!target.isEmpty() && !ApplicationCatalog::launchFiles({QStringLiteral("--reveal"), target}))
+        m_notices->post(QStringLiteral("macdowsOS Files"), QStringLiteral("无法定位文件：%1").arg(target));
 }
 
 void DesktopController::dispatch(const QString &action) {
     const auto callback = [this](const QString &command) { dispatch(command); };
     auto *prefs = ShellPreferences::instance();
     if (action == "finder:new") {
-        if (!finderHost()->open({}, false))
-            m_notices->post(QStringLiteral("Finder"), QStringLiteral("无法创建访达窗口"));
+        if (!openFinderFolder({}))
+            m_notices->post(QStringLiteral("macdowsOS Files"), QStringLiteral("无法打开文件资源管理器"));
         return;
     }
     const QString finderSearch = QStringLiteral("finder:search:");
     const QString cloudSearch = QStringLiteral("finder:search-icloud:");
     if (action.startsWith(finderSearch) || action.startsWith(cloudSearch)) {
         const bool inCloud = action.startsWith(cloudSearch);
-        finderHost()->search(action.mid(inCloud ? cloudSearch.size() : finderSearch.size()), inCloud);
+        const auto query = action.mid(inCloud ? cloudSearch.size() : finderSearch.size());
+        if (!query.trimmed().isEmpty()) {
+            QStringList arguments{QStringLiteral("--search=") + query};
+            if (inCloud) {
+                const auto cloud = ApplicationCatalog::iCloudDriveFolder();
+                if (cloud.isEmpty())
+                    return;
+                arguments.append({QStringLiteral("--search-scope"), cloud});
+            }
+            if (!ApplicationCatalog::launchFiles(arguments))
+                m_notices->post(QStringLiteral("macdowsOS Files"), QStringLiteral("无法开始文件搜索。"));
+        }
         return;
     }
     if (action.startsWith(QStringLiteral("finder:reveal:"))) {
@@ -1041,7 +1123,8 @@ void DesktopController::dispatch(const QString &action) {
             m_search->toggleFromShortcut(output);
             return;
         }
-        if (m_search->isVisible() && m_search->launchpadMode() == (action == "launchpad")) {
+        if (m_search->isVisible() && !m_search->isDismissing()
+            && m_search->launchpadMode() == (action == "launchpad")) {
             m_search->dismiss();
             return;
         }
@@ -1055,6 +1138,12 @@ void DesktopController::dispatch(const QString &action) {
         if (m_notificationPanel->isVisible() && !m_notificationPanel->isClosing()) {
             m_notificationPanel->dismiss();
             return;
+        }
+        m_notificationBanners.clear();
+        if (auto *banner = m_toast.data()) {
+            m_toast.clear();
+            banner->hide();
+            banner->deleteLater();
         }
         closePanels(m_notificationPanel);
         m_notificationPanel->open(targetScreen(), m_bar->anchorFor("clock"));
@@ -1101,6 +1190,7 @@ void DesktopController::dispatch(const QString &action) {
             QTimer::singleShot(0, qApp, [page] {
                 const QHash<QString, SettingsDialog::Page> pages = {
                     {"Desktop", SettingsDialog::Desktop},
+                    {"DesktopTakeover", SettingsDialog::DesktopTakeover},
                     {"MenuBar", SettingsDialog::MenuBar},
                     {"Windows", SettingsDialog::Windows},
                     {"Notifications", SettingsDialog::Notifications},
@@ -1145,6 +1235,13 @@ void DesktopController::dispatch(const QString &action) {
                 strip->toggleStageDesktop();
             else if (screen)
                 m_windows->toggleStageDesktop(WindowModel::stageDisplay(screen));
+        } else if (action.startsWith("wallpaper:") && prefs->value("shell/desktop/takeover").toBool()) {
+            for (auto* screen : QGuiApplication::screens()) {
+                if (WindowModel::stageDisplay(screen) == action.mid(10)) {
+                    m_windows->toggleWallpaper(screen);
+                    break;
+                }
+            }
         } else {
             WindowModel::showDesktop();
         }
@@ -1166,15 +1263,6 @@ void DesktopController::dispatch(const QString &action) {
         const auto active = m_windows->activeWindow();
         auto *modal = QApplication::activeModalWidget();
         if (active.process == QCoreApplication::applicationPid()) {
-            if (active.executable == "builtin:finder") {
-                if (modal) return;
-                for (auto *window : QGuiApplication::topLevelWindows())
-                    if (window->winId() == active.id && window->property("desktopApplicationId").toString() == "builtin:finder") {
-                        window->close();
-                        return;
-                    }
-                return;
-            }
             auto *window = QWidget::find(WId(active.id));
             if (!window || !window->isVisible() ||
                 !window->property("desktopApplicationWindow").toBool())
@@ -1247,11 +1335,11 @@ void DesktopController::dispatch(const QString &action) {
         if (locations.contains(id))
             m_apps->launch("builtin:finder", {QStandardPaths::writableLocation(locations.value(id))});
         else if (id == "applications")
-            QProcess::startDetached("explorer.exe", {"shell:AppsFolder"});
+            openFinderFolder(QStringLiteral("shell:AppsFolder"));
         else if (id == "computer")
-            QProcess::startDetached("explorer.exe", {"shell:MyComputerFolder"});
+            openFinderFolder(QStringLiteral("shell:MyComputerFolder"));
         else if (id == "network")
-            QProcess::startDetached("explorer.exe", {"shell:NetworkPlacesFolder"});
+            openFinderFolder(QStringLiteral("shell:NetworkPlacesFolder"));
         else if (id == "trash")
             m_apps->launch("builtin:trash");
         return;
@@ -1277,7 +1365,8 @@ void DesktopController::dispatch(const QString &action) {
         return;
     }
     if (action == "emptyTrash") {
-        QTimer::singleShot(0, this, [this] { finderHost()->emptyTrash(); });
+        if (!ApplicationCatalog::launchFiles({QStringLiteral("--empty-trash")}))
+            m_notices->post(QStringLiteral("macdowsOS Files"), QStringLiteral("无法打开废纸篓操作。"));
         return;
     }
     if (action == "systemInformation") {
@@ -1310,10 +1399,10 @@ void DesktopController::dispatch(const QString &action) {
     }
     if (action == "help") {
         QString file =
-            QDir(QCoreApplication::applicationDirPath()).filePath("docs/desktop/使用说明.md");
+            QDir(QCoreApplication::applicationDirPath()).filePath("docs/desktop/使用说明.txt");
         if (!QFileInfo::exists(file))
             file = QDir(QCoreApplication::applicationDirPath())
-                       .filePath("../../docs/desktop/使用说明.md");
+                       .filePath("../../docs/desktop/使用说明.txt");
         QDesktopServices::openUrl(QUrl::fromLocalFile(file));
     }
 }
@@ -1408,6 +1497,17 @@ void DesktopController::power(const QString &command) {
 #endif
 }
 bool DesktopController::eventFilter(QObject *object, QEvent *event) {
+    if (m_desktopItems && m_desktopItems->isVisible() && !m_desktopLayoutPending &&
+        (event->type() == QEvent::Move || event->type() == QEvent::Resize ||
+         event->type() == QEvent::Show || event->type() == QEvent::Hide) &&
+        dynamic_cast<DesktopWidget *>(object)) {
+        m_desktopLayoutPending = true;
+        QTimer::singleShot(0, this, [this] {
+            m_desktopLayoutPending = false;
+            if (m_desktopItems)
+                m_desktopItems->refreshLayout();
+        });
+    }
     if (event->type() == QEvent::Show) {
         if (auto *area = qobject_cast<QScrollArea *>(object))
             DesktopScrollPolicy::configure(area);

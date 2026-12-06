@@ -16,6 +16,17 @@
 #include <algorithm>
 
 namespace AppFonts {
+
+void configurePlatformFontEngine()
+{
+#ifdef Q_OS_WIN
+    // The packaged Qt Windows plugin includes FreeType. Use its outlines and
+    // glyph fallback for Qt-managed UI on a normal application launch.
+    if (qEnvironmentVariableIsEmpty("QT_QPA_PLATFORM"))
+        qputenv("QT_QPA_PLATFORM", "windows:fontengine=freetype");
+#endif
+}
+
 namespace {
 int s_fontSmoothingLevel = 4;
 

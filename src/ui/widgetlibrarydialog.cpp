@@ -3,8 +3,10 @@
 #include "widgets/desktopwidget.h"
 #include "widgets/cardmetrics.h"
 #include "widgets/widgetgeometry.h"
+#include "widgets/systemresourcecard.h"
 #include "rendering/responsivelayout.h"
 #include "app/appsettings.h"
+#include "shell/shellpreferences.h"
 
 #include <QAction>
 #include <QApplication>
@@ -53,7 +55,6 @@
 #    define NOMINMAX
 #  endif
 #  include <windows.h>
-#  include <dwmapi.h>
 #endif
 
 namespace {
@@ -124,6 +125,7 @@ constexpr int kPreviewCell = 145;
 constexpr int kPreviewGap = 12;
 constexpr int kRecommendedColumnCount = 6;
 constexpr int kCustomCategory = 7;
+constexpr int kSystemResourcesCategory = 8;
 
 int gallerySidebarWidth(int windowWidth, int fullWidth, int compactCutoff)
 {
@@ -145,6 +147,7 @@ void paintNavIcon(QPainter& painter, const QRectF& bounds, int category)
                           : category == 4 ? QColor(153, 87, 219)
                           : category == 6 ? QColor(244, 100, 93)
                           : category == kCustomCategory ? QColor(75, 123, 232)
+                          : category == kSystemResourcesCategory ? QColor(19, 133, 117)
                                           : QColor(235, 76, 112);
         painter.setPen(Qt::NoPen);
         painter.setBrush(fill);
@@ -189,6 +192,8 @@ void paintNavIcon(QPainter& painter, const QRectF& bounds, int category)
         painter.drawLine(metrics.point(.65, .15), metrics.point(.65, .30));
         painter.drawLine(metrics.point(.42, .58), metrics.point(.58, .58));
         painter.drawLine(metrics.point(.50, .58), metrics.point(.50, .72));
+    } else if (category == kSystemResourcesCategory) {
+        SystemResourceCard::paintPulse(painter, canvas);
     } else {
         painter.drawRoundedRect(metrics.rect(.16, .16, .28, .28), 2, 2);
         painter.drawRoundedRect(metrics.rect(.56, .16, .28, .28), 2, 2);
@@ -424,6 +429,7 @@ private:
         const auto kind = static_cast<DesktopWidget::CardKind>(m_cardKind);
         const auto surface = kind == DesktopWidget::CardKind::Clock
                 || kind == DesktopWidget::CardKind::Battery
+                || DesktopWidget::isSystemMonitor(kind)
             ? DesktopWidget::PreviewSurface::GalleryGlass
             : DesktopWidget::PreviewSurface::Solid;
         GalleryOpeningTiming timing("preview");
@@ -691,7 +697,8 @@ WidgetLibraryDialog::WidgetLibraryDialog(QWidget* parent)
     setDesktopLayerEnabled(false);
     setDesktopCaptureEnabled(false);
     const AppSettings settings;
-    setLiveBackdropEnabled(true, false);
+    auto* preferences = ShellPreferences::instance();
+    setLiveBackdropEnabled(AppSettings().value("appearance/liveBackdrop", true).toBool(), false);
     setGlassMargins(0);
     setGlassRadius(ShellAppearance::number("widget.galleryRadius") * m_interfaceScale);
     setGalleryBottomRadius(ShellAppearance::number("widget.galleryBottomRadius") * m_interfaceScale);
@@ -706,18 +713,38 @@ WidgetLibraryDialog::WidgetLibraryDialog(QWidget* parent)
     setWindowFlags(flags);
     setAttribute(Qt::WA_ShowWithoutActivating, false);
     m_renderTimer.setTimerType(Qt::PreciseTimer);
-    m_renderTimer.setInterval(activeDisplayInterval());
+    m_renderTimer.setInterval(displayFrameInterval(screen()));
     m_liveBackdropTimer.setTimerType(Qt::PreciseTimer);
     m_liveBackdropTimer.setSingleShot(false);
     connect(this, &QtGlassFlowScene::displayCadenceChanged, this, [this] {
-        const int interval = activeDisplayInterval();
+        const auto interval = displayFrameInterval(screen());
         m_renderTimer.setInterval(interval);
-        m_liveBackdropTimer.setInterval(displayFrameInterval(screen()));
+        m_liveBackdropTimer.setInterval(interval);
     });
     // 实时捕获独立于短暂的面板动画，显示时按实际显示器更新间隔。
     m_liveBackdropTimer.setInterval(displayFrameInterval(screen()));
     connect(&m_liveBackdropTimer, &QChronoTimer::timeout,
             this, &WidgetLibraryDialog::refreshBackdrop);
+    connect(preferences, &ShellPreferences::changed, this, [this, preferences](const QString& key) {
+        if (key != "appearance/liveBackdrop")
+            return;
+        setLiveBackdropEnabled(preferences->value(key, true).toBool(), false);
+        ++m_backdropGeneration;
+        if (!isVisible())
+            return;
+        if (liveBackdropEnabled()) {
+            m_liveBackdropTimer.start();
+            refreshBackdrop();
+        } else {
+            m_liveBackdropTimer.stop();
+            m_initialBackdropPending = false;
+            const qreal scale = screen()->devicePixelRatio() * qMin(1.0f, renderScale());
+            m_backdropCanvas = desktopWallpaper(m_backdropCaptureRect, scale);
+            compositeDesktopGlass(m_backdropCanvas, m_backdropCaptureRect, internalWinId());
+            m_lastBackdropGeometry = {};
+            updateBackdropFrame();
+        }
+    });
     setAttribute(Qt::WA_TranslucentBackground, true);
     setAttribute(Qt::WA_NoSystemBackground, true);
     setAutoFillBackground(false);
@@ -758,7 +785,7 @@ WidgetLibraryDialog::WidgetLibraryDialog(QWidget* parent)
     const QStringList navLabels = { QStringLiteral("所有小组件"), QStringLiteral("电池"),
                                      QStringLiteral("天气"), QStringLiteral("时钟"),
                                      QStringLiteral("词典"), QStringLiteral("音乐"), QStringLiteral("倒数日"),
-                                     QStringLiteral("自定义小组件") };
+                                     QStringLiteral("自定义小组件"), QStringLiteral("系统监视") };
     for (int i = 0; i < navLabels.size(); ++i) {
         auto* button = new QPushButton(navLabels.at(i), sidebar);
         button->setObjectName(i == 0 ? QStringLiteral("navSelected") : QStringLiteral("navButton"));
@@ -799,7 +826,8 @@ WidgetLibraryDialog::WidgetLibraryDialog(QWidget* parent)
     m_tileLayout = tileLayout;
     for (const QString& name : {QStringLiteral("电池"), QStringLiteral("天气"),
                                QStringLiteral("时钟"), QStringLiteral("词典"),
-                               QStringLiteral("音乐"), QStringLiteral("倒数日"), QStringLiteral("自定义小组件")}) {
+                               QStringLiteral("音乐"), QStringLiteral("倒数日"), QStringLiteral("自定义小组件"),
+                               QStringLiteral("系统监视")}) {
         auto* heading = new AppText::Label(name, scrollHost);
         heading->setObjectName(QStringLiteral("categoryTitle"));
         m_categoryTitles.append(heading);
@@ -839,6 +867,25 @@ WidgetLibraryDialog::WidgetLibraryDialog(QWidget* parent)
     addTile(QStringLiteral("城市时钟 · 深色"), QStringLiteral("显示城市时间"), 2, 4, 3);
     addTile(QStringLiteral("世界时钟 · 四城"), QStringLiteral("四座城市的时间"), 2, 5, 3);
     addTile(QStringLiteral("世界时钟 · 三城"), QStringLiteral("三座城市的时间"), 2, 6, 3);
+    const int resources = int(DesktopWidget::CardKind::SystemResources);
+    addTile(QStringLiteral("资源概览"), QStringLiteral("CPU、内存、系统盘和网络下载速度"),
+            resources, 0, kSystemResourcesCategory);
+    addTile(QStringLiteral("活动趋势"), QStringLiteral("CPU 趋势和网络上传、下载速度"),
+            resources, 1, kSystemResourcesCategory);
+    addTile(QStringLiteral("资源详情"), QStringLiteral("CPU 趋势、内存及磁盘容量、网络速率"),
+            resources, 2, kSystemResourcesCategory);
+    for (int kind = int(DesktopWidget::CardKind::CpuMonitor); kind <= int(DesktopWidget::CardKind::DiskMonitor); ++kind) {
+        const auto cardKind = DesktopWidget::CardKind(kind);
+        const auto metric = DesktopWidget::resourceMetric(cardKind);
+        for (int variant : WidgetGeometry::sizeVariants(cardKind, 0, 0))
+            addTile(SystemResourceCard::metricName(metric), SystemResourceCard::metricDescription(metric),
+                    kind, variant, kSystemResourcesCategory);
+    }
+    const int weather = int(DesktopWidget::CardKind::Weather);
+    addTile(QStringLiteral("天气 · 竖向预报"), QStringLiteral("逐小时与未来几天预报"), weather, 3, 2);
+    addTile(QStringLiteral("天气 · 实况指标"), QStringLiteral("湿度、风、降水和空气质量"), weather, 4, 2);
+    addTile(QStringLiteral("天气 · 每日预报"), QStringLiteral("紧凑显示未来四天的最高与最低温度"), weather, 5, 2);
+    addTile(QStringLiteral("天气 · 日出与日落"), QStringLiteral("所选城市的日出和日落时间"), weather, 6, 2);
     tileLayout->setAlignment(Qt::AlignLeft | Qt::AlignTop);
     scroll->setWidget(scrollHost);
     contentLayout->addWidget(scroll, 1);
@@ -923,6 +970,8 @@ QScreen* WidgetLibraryDialog::galleryScreen() const
 QRect WidgetLibraryDialog::galleryArea(QScreen* screen) const
 {
     QRect area = screen ? screen->availableGeometry() : QRect(0, 0, 1280, 800);
+    if (screen)
+        area.setBottom(screen->geometry().bottom());
     if (m_sidebarTarget && m_sidebarTarget->geometry().left() - area.left() >= 640)
         area.setRight(m_sidebarTarget->geometry().left() - 1);
     return area;
@@ -987,7 +1036,7 @@ void WidgetLibraryDialog::updateScreenLayout() {
     resize(preferred);
     if (isVisible() && screen) {
         const int targetX = area.left() + (area.width() - width()) / 2;
-        const int targetY = area.bottom() - height() - 8;
+        const int targetY = area.bottom() - height() + 1;
         move(targetX, targetY);
         m_backdropRect = geometry();
         prepareBackdropCanvas(screen);
@@ -1234,7 +1283,7 @@ void WidgetLibraryDialog::prepareBackdrop()
     const int targetHeight = m_preferredSize.height();
     setMinimumSize(qMin(scaled(340), targetWidth), qMin(scaled(240), targetHeight));
     const int targetX = area.left() + (area.width() - targetWidth) / 2;
-    const int targetY = area.bottom() - targetHeight - 8;
+    const int targetY = area.bottom() - targetHeight + 1;
     m_backdropRect = QRect(targetX, targetY, targetWidth, targetHeight);
     setGeometry(m_backdropRect);
     prepareBackdropCanvas(screen);
@@ -1324,7 +1373,7 @@ void WidgetLibraryDialog::refreshBackdrop()
 void WidgetLibraryDialog::hideEvent(QHideEvent* event)
 {
     ++m_presentationGeneration;
-    disconnect(m_revealConnection);
+    m_revealFrame.cancel();
     stopGalleryAnimation();
     m_customRefreshTimer.stop();
     m_closing = false;
@@ -1349,11 +1398,7 @@ void WidgetLibraryDialog::showEvent(QShowEvent *event) {
     if (!m_windowHiding)
         prepareBackdrop();
     LiquidGlassWidget::showEvent(event);
-#ifdef Q_OS_WIN
-    const BOOL disableNativeMotion = TRUE;
-    DwmSetWindowAttribute(reinterpret_cast<HWND>(winId()), DWMWA_TRANSITIONS_FORCEDISABLED,
-                          &disableNativeMotion, sizeof(disableNativeMotion));
-#endif
+    WindowTransitions::disableNativeMotion(this);
     timing.stage("base");
     m_search->setFocus(Qt::OtherFocusReason);
     m_closing = false;
@@ -1451,6 +1496,10 @@ void WidgetLibraryDialog::showGallery() {
         animateGallery(false);
     }
     raise();
+#ifdef Q_OS_WIN
+    SetWindowPos(reinterpret_cast<HWND>(winId()), HWND_TOPMOST, 0, 0, 0, 0,
+                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+#endif
     activateWindow();
 }
 
@@ -1489,16 +1538,10 @@ void WidgetLibraryDialog::animateGallery(bool closing) {
     const int duration = start == destination ? 0
         : SettingsAppearance::motion(this, qCeil(gallerySpringSettlingSeconds() * 1000));
 
+    m_revealFrame.cancel();
     if (!closing && windowOpacity() == 0) {
-        // The GL backing store still renders at zero window opacity.
-        // Reveal the composed material and controls together on the first swap.
-        disconnect(m_revealConnection);
-        m_revealConnection = connect(this, &QOpenGLWidget::frameSwapped, this, [this] {
-            if (isVisible() && hasCompleteFrame()) {
-                disconnect(m_revealConnection);
-                setWindowOpacity(1);
-            }
-        });
+        // Reveal the composed material and controls together.
+        m_revealFrame.wait(this, this, [this] { setWindowOpacity(1); });
     }
     if (!duration) {
         finishGalleryAnimation();
@@ -1521,9 +1564,9 @@ void WidgetLibraryDialog::animateGallery(bool closing) {
     m_slideAnimation->pause();
 
     m_renderTimer.disconnect(this);
-    m_renderTimer.setInterval(activeDisplayInterval());
+    m_renderTimer.setInterval(displayFrameInterval(screen()));
     m_motionClock.restart();
-    connect(&m_renderTimer, &QTimer::timeout, this, [this, duration] {
+    connect(&m_renderTimer, &QChronoTimer::timeout, this, [this, duration] {
         const int time = int(m_motionClock.elapsed());
         if (time >= duration) {
             finishGalleryAnimation();

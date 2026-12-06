@@ -42,8 +42,12 @@ class ApplicationCatalog final : public QObject {
     void refresh();
     // True means queued; launched/failed report the actual result asynchronously.
     bool launch(const QString &id, const QStringList &documents = {});
+    static bool createDockShortcut(const QString &source, const QString &directory);
     bool setLoginStartup(const QString &id, bool enabled);
     bool loginStartup(const QString &id) const;
+    static QString iCloudDriveFolder();
+    static QString filesExecutable();
+    static bool launchFiles(const QStringList &arguments = {});
     void reveal(const QString &id);
   signals:
     void changed();

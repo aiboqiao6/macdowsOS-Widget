@@ -1,6 +1,7 @@
 #pragma once
 
 #include "rendering/liquidglasswidget.h"
+#include <QPointer>
 
 class QCheckBox;
 class QCloseEvent;
@@ -9,6 +10,7 @@ class QEventLoop;
 class QFrame;
 class QLabel;
 class QParallelAnimationGroup;
+class QPropertyAnimation;
 class QShowEvent;
 class QSlider;
 class ScaleSelector;
@@ -35,8 +37,8 @@ private:
     QWidget* m_pageHost = nullptr;
     QWidget* m_pages[3] = {nullptr, nullptr, nullptr};
     QParallelAnimationGroup* m_transition = nullptr;
+    QPointer<QPropertyAnimation> m_intro;
     int m_currentPage = 0;
-    int m_pendingPage = -1;
     bool m_introPlayed = false;
     QSlider* m_scaleSlider = nullptr;
     ScaleSelector* m_scaleSelector = nullptr;

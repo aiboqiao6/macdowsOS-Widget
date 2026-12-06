@@ -65,13 +65,30 @@
     <ClCompile Include="src/media/systemmediasession.cpp"><Filter>src\media</Filter></ClCompile>
     <ClCompile Include="src/widgets/musiccard.cpp"><Filter>src\widgets</Filter></ClCompile>
     <ClCompile Include="src/widgets/countdowncard.cpp"><Filter>src\widgets</Filter></ClCompile>
+    <ClCompile Include="src/widgets/systemresourcecard.cpp"><Filter>src\widgets</Filter></ClCompile>
     <ClCompile Include="src/widgets/countdowneditor.cpp"><Filter>src\widgets</Filter></ClCompile>
     <ClCompile Include="src/rendering/cleartypetext.cpp"><Filter>src\rendering</Filter></ClCompile>
+    <ClCompile Include="src/rendering/sbixglyph.cpp"><Filter>src\rendering</Filter></ClCompile>
+    <ClCompile Include="src/rendering/sbitglyph.cpp"><Filter>src\rendering</Filter></ClCompile>
+    <ClCompile Include="src/rendering/svgglyph.cpp"><Filter>src\rendering</Filter></ClCompile>
+    <ClCompile Include="src/rendering/sfnttext.cpp"><Filter>src\rendering</Filter></ClCompile>
+    <ClCompile Include="src/rendering/truetypeoutline.cpp"><Filter>src\rendering</Filter></ClCompile>
+    <ClCompile Include="src/rendering/colrglyph.cpp"><Filter>src\rendering</Filter></ClCompile>
     <ClCompile Include="src/rendering/textpaintdevice.cpp"><Filter>src\rendering</Filter></ClCompile>
     <ClInclude Include="src/ui/scaleselector.h"><Filter>src\ui</Filter></ClInclude>
     <ClInclude Include="src/widgets/musiccard.h"><Filter>src\widgets</Filter></ClInclude>
     <ClInclude Include="src/widgets/countdowncard.h"><Filter>src\widgets</Filter></ClInclude>
+    <ClInclude Include="src/widgets/systemresourcecard.h"><Filter>src\widgets</Filter></ClInclude>
     <ClInclude Include="src/rendering/cleartypetext.h"><Filter>src\rendering</Filter></ClInclude>
+    <ClInclude Include="src/rendering/sbixglyph.h"><Filter>src\rendering</Filter></ClInclude>
+    <ClInclude Include="src/rendering/sbitglyph.h"><Filter>src\rendering</Filter></ClInclude>
+    <ClInclude Include="src/rendering/svgglyph.h"><Filter>src\rendering</Filter></ClInclude>
+    <ClInclude Include="src/rendering/sfnttext.h"><Filter>src\rendering</Filter></ClInclude>
+    <ClInclude Include="src/rendering/truetypeoutline.h"><Filter>src\rendering</Filter></ClInclude>
+    <ClInclude Include="src/rendering/fontglyphimage.h"><Filter>src\rendering</Filter></ClInclude>
+    <ClInclude Include="src/rendering/colrglyph.h"><Filter>src\rendering</Filter></ClInclude>
+    <ClInclude Include="src/rendering/sfnttable.h"><Filter>src\rendering</Filter></ClInclude>
+    <ClInclude Include="src/rendering/sfntvariation.h"><Filter>src\rendering</Filter></ClInclude>
     <ClInclude Include="src/rendering/textpaintdevice.h"><Filter>src\rendering</Filter></ClInclude>
     <ClInclude Include="src/ui/textcontrols.h"><Filter>src\ui</Filter></ClInclude>
     <ClInclude Include="src/rendering/graphicsquality.h"><Filter>src\rendering</Filter></ClInclude>
@@ -167,9 +184,6 @@
     <None Include="src\rendering\shaders\blur_fragment.glsl">
       <Filter>src\rendering\shaders</Filter>
     </None>
-    <None Include="README.md">
-      <Filter>docs</Filter>
-    </None>
   </ItemGroup>
   <ItemGroup>
     <ClCompile Include="src/ui/windowtransitions.cpp"><Filter>src\ui</Filter></ClCompile>
@@ -192,6 +206,8 @@
     <ClInclude Include="src/shell/controlcenter.h" />
     <ClCompile Include="src/shell/dockfolderstack.cpp" />
     <ClInclude Include="src/shell/dockfolderstack.h" />
+    <ClCompile Include="src/shell/desktopitems.cpp" />
+    <ClInclude Include="src/shell/desktopitems.h" />
     <ClCompile Include="src/shell/shellfileoperations.cpp" />
     <ClInclude Include="src/shell/shellfileoperations.h" />
     <ClCompile Include="src/shell/dockwindow.cpp" />
