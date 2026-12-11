@@ -1,44 +1,42 @@
 <?xml version="1.0" encoding="utf-8"?>
 <Project ToolsVersion="4.0" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
   <ItemGroup>
-    <ClCompile Include="src/ui/maccolordialog.cpp"><Filter>src\ui</Filter></ClCompile>
-    <ClInclude Include="src/ui/maccolordialog.h"><Filter>src\ui</Filter></ClInclude>
-    <ClCompile Include="src/ui/macfiledialog.cpp"><Filter>src\ui</Filter></ClCompile>
-    <ClInclude Include="src/ui/macfiledialog.h"><Filter>src\ui</Filter></ClInclude>
-    <ClCompile Include="src/ui/macdialog.cpp"><Filter>src\ui</Filter></ClCompile>
-    <ClInclude Include="src/ui/macdialog.h"><Filter>src\ui</Filter></ClInclude>
-    <ClInclude Include="src/ui/titlebaractions.h"><Filter>src\ui</Filter></ClInclude>
+    <ClCompile Include="src/ui/dialogs/maccolordialog.cpp"><Filter>src\ui\dialogs</Filter></ClCompile>
+    <ClInclude Include="src/ui/dialogs/maccolordialog.h"><Filter>src\ui\dialogs</Filter></ClInclude>
+    <ClCompile Include="src/ui/dialogs/macdialog.cpp"><Filter>src\ui\dialogs</Filter></ClCompile>
+    <ClInclude Include="src/ui/dialogs/macdialog.h"><Filter>src\ui\dialogs</Filter></ClInclude>
+    <ClInclude Include="src/ui/dialogs/titlebaractions.h"><Filter>src\ui\dialogs</Filter></ClInclude>
     <ClCompile Include="src/network/updatechecker.cpp"><Filter>src\network</Filter></ClCompile>
     <QtMoc Include="src/network/updatechecker.h"><Filter>src\network</Filter></QtMoc>
-    <ClCompile Include="src/ui/settingsdialog.cpp"><Filter>src\ui</Filter></ClCompile>
-    <ClInclude Include="src/ui/settingsdialog.h"><Filter>src\ui</Filter></ClInclude>
-    <ClCompile Include="src/widgets/customwidget.cpp"><Filter>src\widgets</Filter></ClCompile>
-    <ClCompile Include="src/widgets/desktopwidget_custom.cpp"><Filter>src\widgets</Filter></ClCompile>
+    <ClCompile Include="src/ui/settings/settingsdialog.cpp"><Filter>src\ui\settings</Filter></ClCompile>
+    <ClInclude Include="src/ui/settings/settingsdialog.h"><Filter>src\ui\settings</Filter></ClInclude>
+    <ClCompile Include="src/widgets/custom/customwidget.cpp"><Filter>src\widgets\custom</Filter></ClCompile>
+    <ClCompile Include="src/widgets/desktop/desktopwidget_custom.cpp"><Filter>src\widgets\desktop</Filter></ClCompile>
     <ClCompile Include="src/ui/htmlwidgetview.cpp"><Filter>src\ui</Filter></ClCompile>
-    <ClCompile Include="src/ui/widgeteditordialog.cpp"><Filter>src\ui</Filter></ClCompile>
-    <ClInclude Include="src/widgets/customwidget.h"><Filter>src\widgets</Filter></ClInclude>
+    <ClCompile Include="src/ui/widgets/widgeteditordialog.cpp"><Filter>src\ui\widgets</Filter></ClCompile>
+    <ClInclude Include="src/widgets/custom/customwidget.h"><Filter>src\widgets\custom</Filter></ClInclude>
     <ClInclude Include="src/ui/htmlwidgetview.h"><Filter>src\ui</Filter></ClInclude>
-    <ClInclude Include="src/ui/widgeteditordialog.h"><Filter>src\ui</Filter></ClInclude>
-    <ClCompile Include="src/widgets/desktopwidget_interaction.cpp"><Filter>src\widgets</Filter></ClCompile>
-    <ClCompile Include="src/widgets/desktopwidget_preview.cpp"><Filter>src\widgets</Filter></ClCompile>
-    <ClCompile Include="src/widgets/desktopwidget_storage.cpp"><Filter>src\widgets</Filter></ClCompile>
-    <ClCompile Include="src/widgets/desktopwidget_placement.cpp"><Filter>src\widgets</Filter></ClCompile>
-    <ClCompile Include="src/widgets/desktopwidget_tray.cpp"><Filter>src\widgets</Filter></ClCompile>
-    <ClInclude Include="src/widgets/widgetgeometry.h"><Filter>src\widgets</Filter></ClInclude>
-    <ClCompile Include="src/widgets/widgetgeometry.cpp"><Filter>src\widgets</Filter></ClCompile>
-    <ClInclude Include="src/ui/gridplacementoverlay.h"><Filter>src\ui</Filter></ClInclude>
-    <ClCompile Include="src/ui/gridplacementoverlay.cpp"><Filter>src\ui</Filter></ClCompile>
+    <ClInclude Include="src/ui/widgets/widgeteditordialog.h"><Filter>src\ui\widgets</Filter></ClInclude>
+    <ClCompile Include="src/widgets/desktop/desktopwidget_interaction.cpp"><Filter>src\widgets\desktop</Filter></ClCompile>
+    <ClCompile Include="src/widgets/desktop/desktopwidget_preview.cpp"><Filter>src\widgets\desktop</Filter></ClCompile>
+    <ClCompile Include="src/widgets/desktop/desktopwidget_storage.cpp"><Filter>src\widgets\desktop</Filter></ClCompile>
+    <ClCompile Include="src/widgets/desktop/desktopwidget_placement.cpp"><Filter>src\widgets\desktop</Filter></ClCompile>
+    <ClCompile Include="src/widgets/desktop/desktopwidget_tray.cpp"><Filter>src\widgets\desktop</Filter></ClCompile>
+    <ClInclude Include="src/widgets/desktop/widgetgeometry.h"><Filter>src\widgets\desktop</Filter></ClInclude>
+    <ClCompile Include="src/widgets/desktop/widgetgeometry.cpp"><Filter>src\widgets\desktop</Filter></ClCompile>
+    <ClInclude Include="src/ui/widgets/gridplacementoverlay.h"><Filter>src\ui\widgets</Filter></ClInclude>
+    <ClCompile Include="src/ui/widgets/gridplacementoverlay.cpp"><Filter>src\ui\widgets</Filter></ClCompile>
     <ClInclude Include="src/rendering/glpixeltransfer.h"><Filter>src\rendering</Filter></ClInclude>
     <ClInclude Include="src/rendering/liquidglassstyle.h"><Filter>src\rendering</Filter></ClInclude>
     <ClCompile Include="src/network/cardrequest.cpp"><Filter>src\network</Filter></ClCompile>
     <ClInclude Include="src/network/cardrequest.h"><Filter>src\network</Filter></ClInclude>
     <ClCompile Include="src/widgets/data/dictionarydata.cpp"><Filter>src\widgets\data</Filter></ClCompile>
     <ClCompile Include="src/widgets/data/weatherdata.cpp"><Filter>src\widgets\data</Filter></ClCompile>
-    <ClCompile Include="src/ui/weathercitydialog.cpp"><Filter>src\ui</Filter></ClCompile>
-    <ClInclude Include="src/ui/weathercitydialog.h"><Filter>src\ui</Filter></ClInclude>
+    <ClCompile Include="src/ui/widgets/weathercitydialog.cpp"><Filter>src\ui\widgets</Filter></ClCompile>
+    <ClInclude Include="src/ui/widgets/weathercitydialog.h"><Filter>src\ui\widgets</Filter></ClInclude>
     <ClCompile Include="src/platform/powerdevices.cpp"><Filter>src\platform</Filter></ClCompile>
     <ClInclude Include="src/platform/powerdevices.h"><Filter>src\platform</Filter></ClInclude>
-    <ClCompile Include="src/widgets/desktopwidget_power.cpp"><Filter>src\widgets</Filter></ClCompile>
+    <ClCompile Include="src/widgets/desktop/desktopwidget_power.cpp"><Filter>src\widgets\desktop</Filter></ClCompile>
     <ClCompile Include="src/app/fontsettings.cpp"><Filter>src\app</Filter></ClCompile>
     <ClCompile Include="src/app/appsettings.cpp"><Filter>src\app</Filter></ClCompile>
     <ClInclude Include="src/app/fontsettings.h"><Filter>src\app</Filter></ClInclude>
@@ -48,6 +46,21 @@
     <ClCompile Include="src/widgets/cards/batterycard.cpp"><Filter>src\widgets\cards</Filter></ClCompile>
     <Filter Include="docs" />
     <Filter Include="src" />
+    <Filter Include="src\rendering\text" />
+    <Filter Include="src\shell\controls" />
+    <Filter Include="src\shell\desktop" />
+    <Filter Include="src\shell\dock" />
+    <Filter Include="src\shell\menubar" />
+    <Filter Include="src\shell\notifications" />
+    <Filter Include="src\shell\search" />
+    <Filter Include="src\shell\settings" />
+    <Filter Include="src\shell\windows" />
+    <Filter Include="src\ui\dialogs" />
+    <Filter Include="src\ui\menus" />
+    <Filter Include="src\ui\settings" />
+    <Filter Include="src\ui\widgets" />
+    <Filter Include="src\widgets\custom" />
+    <Filter Include="src\widgets\desktop" />
     <Filter Include="src\app" />
     <Filter Include="src\rendering" />
     <Filter Include="src\rendering\shaders" />
@@ -61,42 +74,42 @@
     <Filter Include="resources" />
   </ItemGroup>
   <ItemGroup>
-    <ClCompile Include="src/ui/scaleselector.cpp"><Filter>src\ui</Filter></ClCompile>
+    <ClCompile Include="src/ui/settings/scaleselector.cpp"><Filter>src\ui\settings</Filter></ClCompile>
     <ClCompile Include="src/media/systemmediasession.cpp"><Filter>src\media</Filter></ClCompile>
-    <ClCompile Include="src/widgets/musiccard.cpp"><Filter>src\widgets</Filter></ClCompile>
-    <ClCompile Include="src/widgets/countdowncard.cpp"><Filter>src\widgets</Filter></ClCompile>
-    <ClCompile Include="src/widgets/systemresourcecard.cpp"><Filter>src\widgets</Filter></ClCompile>
-    <ClCompile Include="src/widgets/countdowneditor.cpp"><Filter>src\widgets</Filter></ClCompile>
-    <ClCompile Include="src/rendering/cleartypetext.cpp"><Filter>src\rendering</Filter></ClCompile>
-    <ClCompile Include="src/rendering/sbixglyph.cpp"><Filter>src\rendering</Filter></ClCompile>
-    <ClCompile Include="src/rendering/sbitglyph.cpp"><Filter>src\rendering</Filter></ClCompile>
-    <ClCompile Include="src/rendering/svgglyph.cpp"><Filter>src\rendering</Filter></ClCompile>
-    <ClCompile Include="src/rendering/sfnttext.cpp"><Filter>src\rendering</Filter></ClCompile>
-    <ClCompile Include="src/rendering/truetypeoutline.cpp"><Filter>src\rendering</Filter></ClCompile>
-    <ClCompile Include="src/rendering/colrglyph.cpp"><Filter>src\rendering</Filter></ClCompile>
-    <ClCompile Include="src/rendering/textpaintdevice.cpp"><Filter>src\rendering</Filter></ClCompile>
-    <ClInclude Include="src/ui/scaleselector.h"><Filter>src\ui</Filter></ClInclude>
-    <ClInclude Include="src/widgets/musiccard.h"><Filter>src\widgets</Filter></ClInclude>
-    <ClInclude Include="src/widgets/countdowncard.h"><Filter>src\widgets</Filter></ClInclude>
-    <ClInclude Include="src/widgets/systemresourcecard.h"><Filter>src\widgets</Filter></ClInclude>
-    <ClInclude Include="src/rendering/cleartypetext.h"><Filter>src\rendering</Filter></ClInclude>
-    <ClInclude Include="src/rendering/sbixglyph.h"><Filter>src\rendering</Filter></ClInclude>
-    <ClInclude Include="src/rendering/sbitglyph.h"><Filter>src\rendering</Filter></ClInclude>
-    <ClInclude Include="src/rendering/svgglyph.h"><Filter>src\rendering</Filter></ClInclude>
-    <ClInclude Include="src/rendering/sfnttext.h"><Filter>src\rendering</Filter></ClInclude>
-    <ClInclude Include="src/rendering/truetypeoutline.h"><Filter>src\rendering</Filter></ClInclude>
-    <ClInclude Include="src/rendering/fontglyphimage.h"><Filter>src\rendering</Filter></ClInclude>
-    <ClInclude Include="src/rendering/colrglyph.h"><Filter>src\rendering</Filter></ClInclude>
-    <ClInclude Include="src/rendering/sfnttable.h"><Filter>src\rendering</Filter></ClInclude>
-    <ClInclude Include="src/rendering/sfntvariation.h"><Filter>src\rendering</Filter></ClInclude>
-    <ClInclude Include="src/rendering/textpaintdevice.h"><Filter>src\rendering</Filter></ClInclude>
-    <ClInclude Include="src/ui/textcontrols.h"><Filter>src\ui</Filter></ClInclude>
+    <ClCompile Include="src/widgets/cards/musiccard.cpp"><Filter>src\widgets\cards</Filter></ClCompile>
+    <ClCompile Include="src/widgets/cards/countdowncard.cpp"><Filter>src\widgets\cards</Filter></ClCompile>
+    <ClCompile Include="src/widgets/cards/systemresourcecard.cpp"><Filter>src\widgets\cards</Filter></ClCompile>
+    <ClCompile Include="src/widgets/cards/countdowneditor.cpp"><Filter>src\widgets\cards</Filter></ClCompile>
+    <ClCompile Include="src/rendering/text/cleartypetext.cpp"><Filter>src\rendering\text</Filter></ClCompile>
+    <ClCompile Include="src/rendering/text/sbixglyph.cpp"><Filter>src\rendering\text</Filter></ClCompile>
+    <ClCompile Include="src/rendering/text/sbitglyph.cpp"><Filter>src\rendering\text</Filter></ClCompile>
+    <ClCompile Include="src/rendering/text/svgglyph.cpp"><Filter>src\rendering\text</Filter></ClCompile>
+    <ClCompile Include="src/rendering/text/sfnttext.cpp"><Filter>src\rendering\text</Filter></ClCompile>
+    <ClCompile Include="src/rendering/text/truetypeoutline.cpp"><Filter>src\rendering\text</Filter></ClCompile>
+    <ClCompile Include="src/rendering/text/colrglyph.cpp"><Filter>src\rendering\text</Filter></ClCompile>
+    <ClCompile Include="src/rendering/text/textpaintdevice.cpp"><Filter>src\rendering\text</Filter></ClCompile>
+    <ClInclude Include="src/ui/settings/scaleselector.h"><Filter>src\ui\settings</Filter></ClInclude>
+    <ClInclude Include="src/widgets/cards/musiccard.h"><Filter>src\widgets\cards</Filter></ClInclude>
+    <ClInclude Include="src/widgets/cards/countdowncard.h"><Filter>src\widgets\cards</Filter></ClInclude>
+    <ClInclude Include="src/widgets/cards/systemresourcecard.h"><Filter>src\widgets\cards</Filter></ClInclude>
+    <ClInclude Include="src/rendering/text/cleartypetext.h"><Filter>src\rendering\text</Filter></ClInclude>
+    <ClInclude Include="src/rendering/text/sbixglyph.h"><Filter>src\rendering\text</Filter></ClInclude>
+    <ClInclude Include="src/rendering/text/sbitglyph.h"><Filter>src\rendering\text</Filter></ClInclude>
+    <ClInclude Include="src/rendering/text/svgglyph.h"><Filter>src\rendering\text</Filter></ClInclude>
+    <ClInclude Include="src/rendering/text/sfnttext.h"><Filter>src\rendering\text</Filter></ClInclude>
+    <ClInclude Include="src/rendering/text/truetypeoutline.h"><Filter>src\rendering\text</Filter></ClInclude>
+    <ClInclude Include="src/rendering/text/fontglyphimage.h"><Filter>src\rendering\text</Filter></ClInclude>
+    <ClInclude Include="src/rendering/text/colrglyph.h"><Filter>src\rendering\text</Filter></ClInclude>
+    <ClInclude Include="src/rendering/text/sfnttable.h"><Filter>src\rendering\text</Filter></ClInclude>
+    <ClInclude Include="src/rendering/text/sfntvariation.h"><Filter>src\rendering\text</Filter></ClInclude>
+    <ClInclude Include="src/rendering/text/textpaintdevice.h"><Filter>src\rendering\text</Filter></ClInclude>
+    <ClInclude Include="src/ui/settings/textcontrols.h"><Filter>src\ui\settings</Filter></ClInclude>
     <ClInclude Include="src/rendering/graphicsquality.h"><Filter>src\rendering</Filter></ClInclude>
     <QtMoc Include="src/media/systemmediasession.h"><Filter>src\media</Filter></QtMoc>
-    <ClCompile Include="src/widgets/desktopwidget_paint.cpp"><Filter>src\widgets</Filter></ClCompile>
-    <ClCompile Include="src/widgets/desktopwidget_settings.cpp"><Filter>src\widgets</Filter></ClCompile>
-    <ClInclude Include="src/widgets/cardmetrics.h"><Filter>src\widgets</Filter></ClInclude>
-    <ClInclude Include="src/widgets/weatherformat.h"><Filter>src\widgets</Filter></ClInclude>
+    <ClCompile Include="src/widgets/desktop/desktopwidget_paint.cpp"><Filter>src\widgets\desktop</Filter></ClCompile>
+    <ClCompile Include="src/widgets/desktop/desktopwidget_settings.cpp"><Filter>src\widgets\desktop</Filter></ClCompile>
+    <ClInclude Include="src/widgets/cards/cardmetrics.h"><Filter>src\widgets\cards</Filter></ClInclude>
+    <ClInclude Include="src/widgets/cards/weatherformat.h"><Filter>src\widgets\cards</Filter></ClInclude>
     <ClInclude Include="src/config.h">
       <Filter>src</Filter>
     </ClInclude>
@@ -106,28 +119,28 @@
     <ClCompile Include="src/app/main.cpp">
       <Filter>src\app</Filter>
     </ClCompile>
-    <ClCompile Include="src/ui/firstrunwizard.cpp">
+    <ClCompile Include="src/ui/settings/firstrunwizard.cpp">
       <Filter>src\ui</Filter>
     </ClCompile>
-    <ClCompile Include="src/widgets/desktopwidget.cpp">
+    <ClCompile Include="src/widgets/desktop/desktopwidget.cpp">
       <Filter>src\widgets</Filter>
     </ClCompile>
-    <ClInclude Include="src/widgets/desktopwidget.h">
+    <ClInclude Include="src/widgets/desktop/desktopwidget.h">
       <Filter>src\widgets</Filter>
     </ClInclude>
-    <ClInclude Include="src/ui/firstrunwizard.h">
+    <ClInclude Include="src/ui/settings/firstrunwizard.h">
       <Filter>src\ui</Filter>
     </ClInclude>
-    <ClCompile Include="src/ui/widgetlibrarydialog.cpp">
+    <ClCompile Include="src/ui/widgets/widgetlibrarydialog.cpp">
       <Filter>src\ui</Filter>
     </ClCompile>
-    <ClCompile Include="src/ui/liquidglassmenu.cpp">
+    <ClCompile Include="src/ui/menus/liquidglassmenu.cpp">
       <Filter>src\ui</Filter>
     </ClCompile>
-    <ClInclude Include="src/ui/liquidglassmenu.h">
+    <ClInclude Include="src/ui/menus/liquidglassmenu.h">
       <Filter>src\ui</Filter>
     </ClInclude>
-    <QtMoc Include="src/ui/widgetlibrarydialog.h">
+    <QtMoc Include="src/ui/widgets/widgetlibrarydialog.h">
       <Filter>src\ui</Filter>
     </QtMoc>
     <ClCompile Include="src/rendering/liquidglasswidget.cpp">
@@ -186,60 +199,61 @@
     </None>
   </ItemGroup>
   <ItemGroup>
-    <ClCompile Include="src/ui/windowtransitions.cpp"><Filter>src\ui</Filter></ClCompile>
-    <ClInclude Include="src/ui/windowtransitions.h"><Filter>src\ui</Filter></ClInclude>
+    <ClCompile Include="src/ui/dialogs/windowtransitions.cpp"><Filter>src\ui\dialogs</Filter></ClCompile>
+    <ClInclude Include="src/ui/dialogs/windowtransitions.h"><Filter>src\ui\dialogs</Filter></ClInclude>
   </ItemGroup>
   <ItemGroup>
-    <ClCompile Include="src/shell/applicationcatalog.cpp" />
-    <QtMoc Include="src/shell/applicationcatalog.h" />
-    <ClCompile Include="src/shell/desktopbranding.cpp" />
-    <ClInclude Include="src/shell/desktopbranding.h" />
-    <ClCompile Include="src/shell/shellpreferences.cpp" />
-    <QtMoc Include="src/shell/shellpreferences.h" />
-    <ClCompile Include="src/shell/systemcontrols.cpp" />
-    <QtMoc Include="src/shell/systemcontrols.h" />
-    <ClCompile Include="src/shell/windowmodel.cpp" />
-    <QtMoc Include="src/shell/windowmodel.h" />
+    <ClCompile Include="src/shell/search/applicationcatalog.cpp" />
+    <QtMoc Include="src/shell/search/applicationcatalog.h" />
+    <ClCompile Include="src/shell/desktop/desktopbranding.cpp" />
+    <ClInclude Include="src/shell/desktop/desktopbranding.h" />
+    <ClCompile Include="src/shell/settings/shellpreferences.cpp" />
+    <QtMoc Include="src/shell/settings/shellpreferences.h" />
+    <ClCompile Include="src/shell/controls/systemcontrols.cpp" />
+    <QtMoc Include="src/shell/controls/systemcontrols.h" />
+    <ClCompile Include="src/shell/windows/windowmodel.cpp" />
+    <QtMoc Include="src/shell/windows/windowmodel.h" />
   </ItemGroup>
   <ItemGroup>
-    <ClCompile Include="src/shell/controlcenter.cpp" />
-    <ClInclude Include="src/shell/controlcenter.h" />
-    <ClCompile Include="src/shell/dockfolderstack.cpp" />
-    <ClInclude Include="src/shell/dockfolderstack.h" />
-    <ClCompile Include="src/shell/desktopitems.cpp" />
-    <ClInclude Include="src/shell/desktopitems.h" />
-    <ClCompile Include="src/shell/shellfileoperations.cpp" />
-    <ClInclude Include="src/shell/shellfileoperations.h" />
-    <ClCompile Include="src/shell/dockwindow.cpp" />
-    <ClInclude Include="src/shell/dockwindow.h" />
-    <ClCompile Include="src/shell/menubarwindow.cpp" />
-    <ClCompile Include="src/shell/applicationmenu.cpp" />
-    <ClInclude Include="src/shell/applicationmenu.h" />
-    <ClCompile Include="src/shell/notificationarea.cpp" />
-    <ClInclude Include="src/shell/notificationarea.h" />
-    <QtMoc Include="src/shell/menubarwindow.h" />
-    <ClCompile Include="src/shell/searchpanel.cpp" />
-    <ClInclude Include="src/shell/searchpanel.h" />
-    <ClCompile Include="src/shell/spotlightanswer.cpp" />
-    <ClInclude Include="src/shell/spotlightanswer.h" />
-    <ClCompile Include="src/shell/searchquery.cpp" />
-    <ClInclude Include="src/shell/searchquery.h" />
+    <ClCompile Include="src/shell/controls/controlcenter.cpp" />
+    <ClInclude Include="src/shell/controls/controlcenter.h" />
+    <ClCompile Include="src/shell/dock/dockfolderstack.cpp" />
+    <ClInclude Include="src/shell/dock/dockfolderstack.h" />
+    <ClCompile Include="src/shell/desktop/desktopitems.cpp" />
+    <ClCompile Include="src/shell/desktop/desktopicongroups.cpp" />
+    <ClInclude Include="src/shell/desktop/desktopitems.h" />
+    <ClCompile Include="src/shell/desktop/shellfileoperations.cpp" />
+    <ClInclude Include="src/shell/desktop/shellfileoperations.h" />
+    <ClCompile Include="src/shell/dock/dockwindow.cpp" />
+    <ClInclude Include="src/shell/dock/dockwindow.h" />
+    <ClCompile Include="src/shell/menubar/menubarwindow.cpp" />
+    <ClCompile Include="src/shell/menubar/applicationmenu.cpp" />
+    <ClInclude Include="src/shell/menubar/applicationmenu.h" />
+    <ClCompile Include="src/shell/menubar/notificationarea.cpp" />
+    <ClInclude Include="src/shell/menubar/notificationarea.h" />
+    <QtMoc Include="src/shell/menubar/menubarwindow.h" />
+    <ClCompile Include="src/shell/search/searchpanel.cpp" />
+    <ClInclude Include="src/shell/search/searchpanel.h" />
+    <ClCompile Include="src/shell/search/spotlightanswer.cpp" />
+    <ClInclude Include="src/shell/search/spotlightanswer.h" />
+    <ClCompile Include="src/shell/search/searchquery.cpp" />
+    <ClInclude Include="src/shell/search/searchquery.h" />
     <ClCompile Include="src/shell/shellsurface.cpp" />
     <ClInclude Include="src/shell/shellsurface.h" />
   </ItemGroup>
   <ItemGroup>
-    <ClCompile Include="src/shell/desktopcontroller.cpp" />
-    <QtMoc Include="src/shell/desktopcontroller.h" />
-    <ClCompile Include="src/shell/desktopinput.cpp" />
-    <ClInclude Include="src/shell/desktopinput.h" />
-    <ClCompile Include="src/shell/notificationpanel.cpp" />
-    <ClInclude Include="src/shell/notificationpanel.h" />
-    <ClCompile Include="src/shell/notificationstore.cpp" />
-    <QtMoc Include="src/shell/notificationstore.h" />
-    <ClCompile Include="src/shell/shellsettings.cpp" />
-    <ClInclude Include="src/shell/shellsettings.h" />
-    <ClCompile Include="src/shell/windowoverview.cpp" />
-    <ClInclude Include="src/shell/windowoverview.h" />
+    <ClCompile Include="src/shell/desktop/desktopcontroller.cpp" />
+    <QtMoc Include="src/shell/desktop/desktopcontroller.h" />
+    <ClCompile Include="src/shell/desktop/desktopinput.cpp" />
+    <ClInclude Include="src/shell/desktop/desktopinput.h" />
+    <ClCompile Include="src/shell/notifications/notificationpanel.cpp" />
+    <ClInclude Include="src/shell/notifications/notificationpanel.h" />
+    <ClCompile Include="src/shell/notifications/notificationstore.cpp" />
+    <QtMoc Include="src/shell/notifications/notificationstore.h" />
+    <ClCompile Include="src/shell/settings/shellsettings.cpp" />
+    <ClInclude Include="src/shell/settings/shellsettings.h" />
+    <ClCompile Include="src/shell/windows/windowoverview.cpp" />
+    <ClInclude Include="src/shell/windows/windowoverview.h" />
   </ItemGroup>
   <ItemGroup>
     <ClCompile Include="src/shell/shellicons.cpp" />
@@ -250,8 +264,8 @@
     <ClInclude Include="src/shell/scrollpolicy.h" />
   </ItemGroup>
   <ItemGroup>
-    <ClCompile Include="src\shell\windowmotion.cpp" />
-    <ClInclude Include="src\shell\windowmotion.h" />
+    <ClCompile Include="src\shell\windows\windowmotion.cpp" />
+    <ClInclude Include="src\shell\windows\windowmotion.h" />
   </ItemGroup>
   <ItemGroup>
     <ResourceCompile Include="src\shell\desktop.rc" />

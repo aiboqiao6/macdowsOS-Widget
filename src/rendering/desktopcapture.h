@@ -27,9 +27,10 @@ struct Frame {
 // 接口几何使用 Qt 桌面逻辑坐标；捕获在单线程池执行，仅向仍存活的界面对象回调。
 // latestOnly 仅合并同一接收对象与目标尚未执行的请求；被合并的请求仍以空帧完成以释放背压计数。
 // targetMayMove 完整重建 area，并允许目标在捕获期间平移；调用者按最新窗口位置裁剪。
+// realtime 每次读取最新的 WGC 纹理，跳过 CPU 图像缓存。
 void request(const QRect& area, qreal pixelScale, WId target, QObject* context,
              std::function<void(Frame)> completed, int priority = 0, bool latestOnly = false,
-             bool targetMayMove = false);
+             bool targetMayMove = false, bool realtime = false);
 // Read only the window surface. Bounds are in native pixels.
 void requestWindowImage(WId source, const QRect &visibleBounds, QObject *context,
                         std::function<void(QImage)> completed);
@@ -37,6 +38,8 @@ Frame grab(const QRect& area, qreal pixelScale, WId target = 0);
 // Read the visible desktop before the new glass window enters the stack.
 QImage grabVisibleBackdrop(const QRect& area, qreal pixelScale);
 bool validate(Frame& frame);
+// Use only pixels verified in this capture. Missing pixels are transparent.
+QImage freshImage(Frame frame);
 // 最后一个玻璃窗口销毁后释放持续捕获会话，也供独立测试清理使用。
 void resetWorkerStreams();
 // Notify only for changed capture sources intersecting the context's last request.
@@ -56,25 +59,10 @@ void observeTimingsForTest(QObject* lifetime,
                           std::function<void(QObject*, const TimingForTest&)> observer);
 #endif
 
-// When notifications are available, polling only has to recover lost frames
-// and topology changes. Keep the display cadence while pixels are changing.
-class Cadence {
-public:
-    void changed() { activity.start(); }
-    std::chrono::nanoseconds interval(std::chrono::nanoseconds display, bool notifications) const {
-        using namespace std::chrono_literals;
-        return notifications && activity.isValid() && activity.hasExpired(450)
-            ? std::max(display, std::chrono::nanoseconds(125ms)) : display;
-    }
-private:
-    QElapsedTimer activity;
-};
-
 // 只缓存验证过的外部像素；玻璃合成结果不得写回此缓存，以免产生反馈。
 class Cache {
 public:
-    QImage merge(Frame frame, const std::function<QImage()>& uncovered = {});
-    // A caller with a wallpaper fallback can reuse a validated partial capture.
+    QImage merge(Frame frame);
     bool current(bool allowPartial) const;
     void clear();
 private:

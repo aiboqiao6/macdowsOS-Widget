@@ -47,8 +47,30 @@ static const char *kBlitFragSrc =
     "varying vec2 v_texcoord;\n"
     "uniform sampler2D u_texture;\n"
     "uniform bool u_flipY;\n"
-    "void main() { vec2 uv = v_texcoord; if (u_flipY) uv.y = 1.0 - uv.y;"
-    "gl_FragColor = texture2D(u_texture, uv); }\n";
+    "uniform vec3 u_bottomFade;\n"
+    "uniform bool u_panelBackdrop;\n"
+    "uniform float u_panelLeft;\n"
+    "uniform sampler2D u_panelSource;\n"
+    "uniform vec4 u_backdropTransform;\n"
+    "uniform vec2 u_texel;\n"
+    "void main() {\n"
+    "  vec2 uv = v_texcoord; if (u_flipY) uv.y = 1.0 - uv.y;\n"
+    "  vec4 color = texture2D(u_texture, uv);\n"
+    "  if (u_bottomFade.y > 0.0) {\n"
+    "    float amount = (1.0 - smoothstep(u_bottomFade.x, u_bottomFade.x + u_bottomFade.y, gl_FragCoord.y)) * u_bottomFade.z;\n"
+    "    if (amount > 0.0) {\n"
+    "      vec2 stepUV = u_texel * (4.0 * amount);\n"
+    "      vec4 surround = texture2D(u_texture, uv + vec2(stepUV.x, 0.0)) + texture2D(u_texture, uv - vec2(stepUV.x, 0.0))\n"
+    "                    + texture2D(u_texture, uv + vec2(0.0, stepUV.y)) + texture2D(u_texture, uv - vec2(0.0, stepUV.y));\n"
+    "      color = mix(color, surround * 0.25, amount * 0.72) * (1.0 - amount);\n"
+    "    }\n"
+    "  }\n"
+    "  if (u_panelBackdrop && v_texcoord.x >= u_panelLeft) {\n"
+    "    vec2 backdropUV = v_texcoord * u_backdropTransform.xy + u_backdropTransform.zw;\n"
+    "    color += texture2D(u_panelSource, clamp(backdropUV, 0.0, 1.0)) * (1.0 - color.a);\n"
+    "  }\n"
+    "  gl_FragColor = color;\n"
+    "}\n";
 
 static const float kQuadVerts[] = {
     -1.0f, -1.0f, 0.0f, 0.0f,
@@ -135,8 +157,8 @@ void QtGlassFlowScene::cleanupGL()
     m_snapshotFbo = nullptr;
     delete m_antialiasingFbo;
     m_antialiasingFbo = nullptr;
-    delete m_spotlightForegroundFbo;
-    m_spotlightForegroundFbo = nullptr;
+    delete m_foregroundFbo;
+    m_foregroundFbo = nullptr;
     m_surfaceSnapshot = {};
     m_frameRevision = 0;
     m_composingRevision = 0;
@@ -195,7 +217,8 @@ void QtGlassFlowScene::setGlassObjectGeometry(int index, const QPointF &pos,
     const bool menuBackground = index == 0 && m_appKitMenuCompositionEnabled;
     if (m_objects[index].size != size && (menuBackground
         || (m_liquidGlassSurface != LiquidGlassStyle::Surface::ContextMenu
-            && m_liquidGlassSurface != LiquidGlassStyle::Surface::Dock)))
+            && m_liquidGlassSurface != LiquidGlassStyle::Surface::Dock
+            && m_liquidGlassSurface != LiquidGlassStyle::Surface::DesktopCard)))
         m_blurCacheDirty = true;
     m_objects[index].position = pos;
     m_objects[index].size = size;
@@ -1163,6 +1186,18 @@ int QtGlassFlowScene::backdropSamplingMargin() const
     return qCeil(refractionExtent + (blurSupport + 1.f) / (dpr * scale));
 }
 
+QVector4D QtGlassFlowScene::backdropTransform() const
+{
+    if (m_backgroundSourceRect.isEmpty())
+        return QVector4D(1, 1, 0, 0);
+    const float sourceWidth = float(m_backgroundSourceRect.width());
+    const float sourceHeight = float(m_backgroundSourceRect.height());
+    // The source rectangle uses top-left coordinates and the texture starts at the bottom left.
+    return QVector4D(width() / sourceWidth, height() / sourceHeight,
+        -m_backgroundSourceRect.x() / sourceWidth,
+        (m_backgroundSourceRect.y() + m_backgroundSourceRect.height() - height()) / sourceHeight);
+}
+
 QSize QtGlassFlowScene::backdropPixelSize(const QSize &nativeSize) const
 {
     const float scale = backdropRenderScale();
@@ -1752,21 +1787,14 @@ void QtGlassFlowScene::renderGlassObject(int index)
     const float power = object.powerFactor > 0 ? object.powerFactor : m_globalPower;
     shader->bind();
     shader->setUniformValue("u_blurredTex", 0);
+    shader->setUniformValue("u_originalBackdrop", trashSdf ? 0 : 1);
+    shader->setUniformValue("u_originalBackdropFlipY", !trashSdf && !m_bgImageAlreadyFlipped);
     const bool contextBackdrop = surface == LiquidGlassStyle::Surface::ContextMenu
         && (m_controlCenterCompositionEnabled || m_notificationCompositionEnabled
             || m_spotlightCompositionEnabled || m_appKitMenuCompositionEnabled)
         && material.m_materialStyle == LiquidGlassStyle::Style::LiquidGlass;
     const bool usePyramid = nativeDock || contextBackdrop;
-    QVector4D backdropTransform(1, 1, 0, 0);
-    if (!m_backgroundSourceRect.isEmpty()) {
-        const float sourceWidth = float(m_backgroundSourceRect.width());
-        const float sourceHeight = float(m_backgroundSourceRect.height());
-        // The source rectangle is in top-left widget coordinates and texture UV starts at the bottom left.
-        backdropTransform = QVector4D(width() / sourceWidth, height() / sourceHeight,
-            -m_backgroundSourceRect.x() / sourceWidth,
-            (m_backgroundSourceRect.y() + m_backgroundSourceRect.height() - height()) / sourceHeight);
-    }
-    shader->setUniformValue("u_backdropTransform", backdropTransform);
+    shader->setUniformValue("u_backdropTransform", backdropTransform());
     shader->setUniformValue("u_objCenter", QVector2D(centerNdc.x(), centerNdc.y()));
     shader->setUniformValue("u_objHalfSize", QVector2D(halfNdc.width(), halfNdc.height()));
     const float dpr = float(devicePixelRatioF());
@@ -1783,8 +1811,6 @@ void QtGlassFlowScene::renderGlassObject(int index)
             && material.m_materialStyle == LiquidGlassStyle::Style::LiquidGlass;
         shader->setUniformValue("u_appKitMenuComposition", menuComposition);
         if (contextBackdrop) {
-            shader->setUniformValue("u_controlOriginalTex", 1);
-            shader->setUniformValue("u_controlOriginalFlipY", !m_bgImageAlreadyFlipped);
             if (m_sceneFbo)
                 shader->setUniformValue("u_glassBackdropTexel", QVector2D(
                     1.f / m_sceneFbo->width(), 1.f / m_sceneFbo->height()));
@@ -2062,10 +2088,8 @@ void QtGlassFlowScene::renderGlassObject(int index)
         shader->setUniformValueArray("u_connPowerB", powers.constData(), count, 1);
         shader->setUniformValueArray("u_connStrength", strengths.constData(), count, 1);
     }
-    if (contextBackdrop || trashSdf) {
-        glActiveTexture(GL_TEXTURE1);
-        glBindTexture(GL_TEXTURE_2D, trashSdf ? m_dockTrashSdfTexture : m_bgTexture);
-    }
+    glActiveTexture(GL_TEXTURE1);
+    glBindTexture(GL_TEXTURE_2D, trashSdf ? m_dockTrashSdfTexture : m_bgTexture);
     if (usePyramid && m_controlMipsReady) {
         for (int i = 0; i < m_controlBlurFbos.size(); ++i) {
             glActiveTexture(GL_TEXTURE2 + i);
@@ -2079,10 +2103,8 @@ void QtGlassFlowScene::renderGlassObject(int index)
     glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
     drawFullscreenQuad(shader);
     glBindTexture(GL_TEXTURE_2D, 0);
-    if (contextBackdrop || trashSdf) {
-        glActiveTexture(GL_TEXTURE1);
-        glBindTexture(GL_TEXTURE_2D, 0);
-    }
+    glActiveTexture(GL_TEXTURE1);
+    glBindTexture(GL_TEXTURE_2D, 0);
     if (usePyramid && m_controlMipsReady) {
         for (int i = 0; i < m_controlBlurFbos.size(); ++i) {
             glActiveTexture(GL_TEXTURE2 + i);
@@ -2136,8 +2158,19 @@ void QtGlassFlowScene::setImageAntialiasingEnabled(bool enabled)
     update();
 }
 
+void QtGlassFlowScene::setPresentationAntialiasingBypassed(bool bypassed)
+{
+    if (m_presentationAntialiasingBypassed == bypassed)
+        return;
+    m_presentationAntialiasingBypassed = bypassed;
+    update();
+}
+
 bool QtGlassFlowScene::prepareAntialiasingTarget(const QSize& nativeSize)
 {
+    // Keep the settled target for reuse. Motion still uses shader and painter edge coverage.
+    if (m_presentationAntialiasingBypassed)
+        return false;
     if (!m_imageAntialiasingEnabled) {
         delete m_antialiasingFbo;
         m_antialiasingFbo = nullptr;
@@ -2167,23 +2200,23 @@ bool QtGlassFlowScene::prepareAntialiasingTarget(const QSize& nativeSize)
     return false;
 }
 
-bool QtGlassFlowScene::prepareSpotlightForegroundTarget(const QSize& nativeSize)
+bool QtGlassFlowScene::prepareForegroundTarget(const QSize& nativeSize)
 {
-    if (m_spotlightForegroundFbo && m_spotlightForegroundFbo->size() == nativeSize)
+    if (m_foregroundFbo && m_foregroundFbo->size() == nativeSize)
         return true;
-    delete m_spotlightForegroundFbo;
+    delete m_foregroundFbo;
     QOpenGLFramebufferObjectFormat format;
     format.setAttachment(QOpenGLFramebufferObject::CombinedDepthStencil);
-    m_spotlightForegroundFbo = new QOpenGLFramebufferObject(nativeSize, format);
-    if (!m_spotlightForegroundFbo->isValid()) {
-        delete m_spotlightForegroundFbo;
-        m_spotlightForegroundFbo = nullptr;
-        RenderDiagnostics::write("render.spotlight-foreground.unavailable",
-                                 QStringLiteral("Native-resolution lens target unavailable"), 1000);
+    m_foregroundFbo = new QOpenGLFramebufferObject(nativeSize, format);
+    if (!m_foregroundFbo->isValid()) {
+        delete m_foregroundFbo;
+        m_foregroundFbo = nullptr;
+        RenderDiagnostics::write("render.foreground.unavailable",
+                                 QStringLiteral("Native-resolution foreground target unavailable"), 1000);
         return false;
     }
     glActiveTexture(GL_TEXTURE0);
-    glBindTexture(GL_TEXTURE_2D, m_spotlightForegroundFbo->texture());
+    glBindTexture(GL_TEXTURE_2D, m_foregroundFbo->texture());
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
@@ -2230,7 +2263,7 @@ void QtGlassFlowScene::renderSpotlightForeground(const QSize& nativeSize, float 
     glBlendEquation(GL_FUNC_ADD);
     glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
     glActiveTexture(GL_TEXTURE0);
-    glBindTexture(GL_TEXTURE_2D, m_spotlightForegroundFbo->texture());
+    glBindTexture(GL_TEXTURE_2D, m_foregroundFbo->texture());
     m_glassShader->bind();
     m_glassShader->setUniformValue("u_spotlightForeground", true);
     m_glassShader->setUniformValue("u_blurredTex", 0);
@@ -2354,21 +2387,21 @@ void QtGlassFlowScene::paintGL()
         && m_liquidGlassSurface == LiquidGlassStyle::Surface::ContextMenu
         && m_materialStyle == LiquidGlassStyle::Style::LiquidGlass;
     const bool requiresPyramid = nativeControl || nativeNotification || nativeSpotlight || nativeDock || nativeMenu;
-    const bool requiresBackdrop = m_glassRenderingEnabled && std::any_of(
+    const bool notificationBackdropVisible = m_notificationBackdropLeft >= 0. && m_notificationBackdropLeft < width();
+    const bool requiresBackdrop = m_glassRenderingEnabled && (notificationBackdropVisible || std::any_of(
         m_objects.cbegin(), m_objects.cend(), [](const GlassObject& object) {
             return object.visible && !object.size.isEmpty() && object.opacity > 0;
-        });
+        }));
     const bool targetsReady = requiresBackdrop && m_gpuReady
         && createFBOs(backdropSize.width(), backdropSize.height());
 
     if (targetsReady && !m_bgImage.isNull()) {
+        const bool backdropChanged = m_blurCacheDirty || m_bgDirty;
         if (m_bgDirty)
             loadBackgroundTexture();
         updateConnections();
         if (finishStages) glFinish();
         if (m_measureFrameStages) m_lastFrameStagesNs[0] = frameCosts.nsecsElapsed();
-        if (m_notificationCompositionEnabled)
-            prepareDesktopCardBackdrop(nativeSize, m_blurCacheDirty || m_bgDirty);
         if (m_blurCacheDirty) {
             renderBackgroundToFbo(m_sceneFbo);
             m_controlMipsReady = false;
@@ -2404,22 +2437,28 @@ void QtGlassFlowScene::paintGL()
                 runBlurPass(backdropScale);
             }
         }
+        if (m_notificationCompositionEnabled)
+            prepareDesktopCardBackdrop(nativeSize, backdropChanged);
     }
 
     if (finishStages) glFinish();
     if (m_measureFrameStages) m_lastFrameStagesNs[1] = frameCosts.nsecsElapsed();
     const bool multisampled = prepareAntialiasingTarget(nativeSize);
-    const bool spotlightForeground = nativeSpotlight && requiresBackdrop
+    const bool backdropReady = targetsReady && !m_bgImage.isNull() && m_bgTexture
+        && (!requiresPyramid || m_controlMipsReady);
+    const bool spotlightForeground = nativeSpotlight && backdropReady
         && m_liquidGlassSurface == LiquidGlassStyle::Surface::ContextMenu;
-    if (!spotlightForeground && m_spotlightForegroundFbo) {
-        delete m_spotlightForegroundFbo;
-        m_spotlightForegroundFbo = nullptr;
+    const bool drawNotificationBackdrop = notificationBackdropVisible && backdropReady;
+    const bool composeNotification = !spotlightForeground && (m_bottomFade.z() > 0.f || drawNotificationBackdrop)
+        && m_gpuReady && prepareForegroundTarget(nativeSize);
+    if (!spotlightForeground && !composeNotification && !m_notificationCompositionEnabled && m_foregroundFbo) {
+        delete m_foregroundFbo;
+        m_foregroundFbo = nullptr;
     }
-    if ((spotlightForeground && (!targetsReady || !prepareSpotlightForegroundTarget(nativeSize)))
-        || (requiresBackdrop && (!targetsReady || m_bgImage.isNull() || !m_bgTexture
-             || (requiresPyramid && !m_controlMipsReady)))) {
-        if (m_frameComplete && m_completeFramebuffer == defaultFramebufferObject()
-            && m_completeFrameSize == nativeSize)
+    if ((spotlightForeground && !prepareForegroundTarget(nativeSize))
+        || (requiresBackdrop && !backdropReady && (!m_realtimeBackdropRendering || m_frameRevision == 0))) {
+        if (!m_realtimeBackdropRendering && m_frameComplete
+            && m_completeFramebuffer == defaultFramebufferObject() && m_completeFrameSize == nativeSize)
             return;
         m_frameComplete = false;
         glBindFramebuffer(GL_FRAMEBUFFER, defaultFramebufferObject());
@@ -2427,7 +2466,8 @@ void QtGlassFlowScene::paintGL()
         glClear(GL_COLOR_BUFFER_BIT);
         return;
     }
-    const GLuint outputFramebuffer = multisampled ? m_antialiasingFbo->handle() : defaultFramebufferObject();
+    const GLuint resultFramebuffer = composeNotification ? m_foregroundFbo->handle() : defaultFramebufferObject();
+    const GLuint outputFramebuffer = multisampled ? m_antialiasingFbo->handle() : resultFramebuffer;
     glBindFramebuffer(GL_FRAMEBUFFER, outputFramebuffer);
     if (multisampled)
         glEnable(GL_MULTISAMPLE);
@@ -2436,7 +2476,7 @@ void QtGlassFlowScene::paintGL()
     glDisable(GL_SCISSOR_TEST);
     glClearColor(0, 0, 0, 0);
     glClear(GL_COLOR_BUFFER_BIT);
-    if (targetsReady) {
+    if (backdropReady) {
         for (int i = 0; i < m_objects.size(); ++i)
             if (i != m_topmostGlassObject) renderGlassObject(i);
         renderGlassObject(m_topmostGlassObject);
@@ -2447,7 +2487,7 @@ void QtGlassFlowScene::paintGL()
     if (m_measureFrameStages) m_lastFrameStagesNs[2] = frameCosts.nsecsElapsed();
 
     if (spotlightForeground) {
-        glBindFramebuffer(GL_FRAMEBUFFER, m_spotlightForegroundFbo->handle());
+        glBindFramebuffer(GL_FRAMEBUFFER, m_foregroundFbo->handle());
         glDisable(GL_SCISSOR_TEST);
         glClearColor(0, 0, 0, 0);
         glClear(GL_COLOR_BUFFER_BIT);
@@ -2477,11 +2517,45 @@ void QtGlassFlowScene::paintGL()
         glDisable(GL_SCISSOR_TEST);
         auto* gl = context()->extraFunctions();
         gl->glBindFramebuffer(GL_READ_FRAMEBUFFER, m_antialiasingFbo->handle());
-        gl->glBindFramebuffer(GL_DRAW_FRAMEBUFFER, defaultFramebufferObject());
+        gl->glBindFramebuffer(GL_DRAW_FRAMEBUFFER, resultFramebuffer);
         gl->glBlitFramebuffer(0, 0, nativePixelWidth, nativePixelHeight,
                               0, 0, nativePixelWidth, nativePixelHeight,
                               GL_COLOR_BUFFER_BIT, GL_NEAREST);
-        glBindFramebuffer(GL_FRAMEBUFFER, defaultFramebufferObject());
+    }
+    glBindFramebuffer(GL_FRAMEBUFFER, defaultFramebufferObject());
+    if (composeNotification) {
+        glDisable(GL_DEPTH_TEST);
+        glDisable(GL_STENCIL_TEST);
+        glDisable(GL_SCISSOR_TEST);
+        glDisable(GL_BLEND);
+        glActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_2D, m_foregroundFbo->texture());
+        m_blitShader->bind();
+        m_blitShader->setUniformValue("u_texture", 0);
+        m_blitShader->setUniformValue("u_flipY", false);
+        m_blitShader->setUniformValue("u_bottomFade", QVector3D(nativePixelHeight - m_bottomFade.x() * dpr,
+                                                               m_bottomFade.y() * dpr, m_bottomFade.z()));
+        m_blitShader->setUniformValue("u_texel", QVector2D(dpr / nativePixelWidth, dpr / nativePixelHeight));
+        if (drawNotificationBackdrop) {
+            glActiveTexture(GL_TEXTURE1);
+            // The pyramid is already filtered, premultiplied and oriented in GL coordinates.
+            auto* blurred = nativeNotification && m_controlMipsReady && !m_controlBlurFbos.isEmpty()
+                ? m_controlBlurFbos.last() : m_sceneFbo;
+            glBindTexture(GL_TEXTURE_2D, blurred->texture());
+            m_blitShader->setUniformValue("u_panelSource", 1);
+            m_blitShader->setUniformValue("u_panelBackdrop", true);
+            m_blitShader->setUniformValue("u_panelLeft", float(m_notificationBackdropLeft / width()));
+            m_blitShader->setUniformValue("u_backdropTransform", backdropTransform());
+        }
+        drawFullscreenQuad(m_blitShader);
+        if (drawNotificationBackdrop) {
+            m_blitShader->setUniformValue("u_panelBackdrop", false);
+            glBindTexture(GL_TEXTURE_2D, 0);
+            glActiveTexture(GL_TEXTURE0);
+        }
+        m_blitShader->setUniformValue("u_bottomFade", QVector3D());
+        m_blitShader->release();
+        glBindTexture(GL_TEXTURE_2D, 0);
     }
     reportGlErrors("overlay-paint");
     if (finishStages) glFinish();
@@ -2527,6 +2601,7 @@ void QtGlassFlowScene::copyTransitionMaterial(const QtGlassFlowScene& source)
     m_dockTrashGlassObject = source.m_dockTrashGlassObject;
     setGlassPresentationOpacity(source.m_glassPresentationOpacity);
     m_galleryBottomRadius = source.m_galleryBottomRadius;
+    m_realtimeBackdropRendering = source.m_realtimeBackdropRendering;
 }
 
 void QtGlassFlowScene::setTransitionLayout(const GlassLayout& layout, const QTransform& transform)

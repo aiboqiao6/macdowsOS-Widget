@@ -1,5 +1,5 @@
 #pragma once
-#include "shell/systemcontrols.h"
+#include "shell/controls/systemcontrols.h"
 #include <QApplication>
 #include <QFile>
 #include <QJsonArray>

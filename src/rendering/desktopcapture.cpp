@@ -199,58 +199,61 @@ QVector<CapturePart> captureParts(const QRect &area, qreal scale) {
     return parts;
 }
 
+#ifdef Q_OS_WIN
+struct CaptureDib {
+    HDC dc = CreateCompatibleDC(nullptr);
+    HBITMAP bitmap = nullptr;
+    HGDIOBJ previous = nullptr;
+    void *bits = nullptr;
+    QSize size;
+    ~CaptureDib() {
+        if (previous)
+            SelectObject(dc, previous);
+        if (bitmap)
+            DeleteObject(bitmap);
+        if (dc)
+            DeleteDC(dc);
+    }
+    bool resize(const QSize &next) {
+        if (!dc)
+            return false;
+        if (size == next && bitmap)
+            return true;
+        if (previous)
+            SelectObject(dc, previous);
+        if (bitmap)
+            DeleteObject(bitmap);
+        bitmap = nullptr;
+        bits = nullptr;
+        BITMAPINFO info{};
+        info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+        info.bmiHeader.biWidth = next.width();
+        info.bmiHeader.biHeight = -next.height();
+        info.bmiHeader.biPlanes = 1;
+        info.bmiHeader.biBitCount = 32;
+        info.bmiHeader.biCompression = BI_RGB;
+        bitmap = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &bits, nullptr, 0);
+        if (!bitmap)
+            return false;
+        previous = SelectObject(dc, bitmap);
+        size = next;
+        return true;
+    }
+};
+#endif
+
 QImage grabParts(const QVector<CapturePart> &parts, const QSize &size) {
     if (parts.isEmpty() || size.isEmpty())
         return {};
 #ifdef Q_OS_WIN
     // 捕获线程复用 DIB 与内存 DC，只向 Qt 复制所需的缩小图像。
-    struct Surface {
-        HDC dc = CreateCompatibleDC(nullptr);
-        HBITMAP bitmap = nullptr;
-        HGDIOBJ previous = nullptr;
-        void *bits = nullptr;
-        QSize size;
-        ~Surface() {
-            if (previous)
-                SelectObject(dc, previous);
-            if (bitmap)
-                DeleteObject(bitmap);
-            if (dc)
-                DeleteDC(dc);
-        }
-        bool resize(const QSize &next) {
-            if (!dc)
-                return false;
-            if (size == next && bitmap)
-                return true;
-            if (previous)
-                SelectObject(dc, previous);
-            if (bitmap)
-                DeleteObject(bitmap);
-            bitmap = nullptr;
-            bits = nullptr;
-            BITMAPINFO info{};
-            info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-            info.bmiHeader.biWidth = next.width();
-            info.bmiHeader.biHeight = -next.height();
-            info.bmiHeader.biPlanes = 1;
-            info.bmiHeader.biBitCount = 32;
-            info.bmiHeader.biCompression = BI_RGB;
-            bitmap = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &bits, nullptr, 0);
-            if (!bitmap)
-                return false;
-            previous = SelectObject(dc, bitmap);
-            size = next;
-            return true;
-        }
-    };
     // 保留数量受限的 DIB 缓存，避免不同尺寸的卡片轮流捕获时反复分配。
-    thread_local QCache<quint64, Surface> surfaces(16 * 1024);
+    thread_local QCache<quint64, CaptureDib> surfaces(16 * 1024);
     const quint64 key = (quint64(size.width()) << 32) | quint32(size.height());
-    Surface *cached = surfaces.object(key);
-    std::unique_ptr<Surface> oversized;
+    CaptureDib *cached = surfaces.object(key);
+    std::unique_ptr<CaptureDib> oversized;
     if (!cached) {
-        auto *created = new Surface;
+        auto *created = new CaptureDib;
         if (!created->resize(size)) {
             delete created;
             return {};
@@ -262,7 +265,7 @@ QImage grabParts(const QVector<CapturePart> &parts, const QSize &size) {
             surfaces.insert(key, created, int(cost));
         cached = created;
     }
-    Surface &surface = *cached;
+    CaptureDib &surface = *cached;
     HDC desktop = GetDC(nullptr);
     if (!desktop)
         return {};
@@ -448,7 +451,7 @@ class WindowCaptureStream final {
     }
 
     CaptureWindowIdentity identity() const { return m_identity; }
-    bool hasFrame() const { return !m_lastImage.pixels.isNull(); }
+    bool hasFrame() const { return m_hasReadFrame; }
     std::chrono::steady_clock::time_point lastUsed() const { return m_lastUsed; }
 
     struct Image {
@@ -457,7 +460,7 @@ class WindowCaptureStream final {
     };
 
     Image latestImage(const QRect &windowBounds, const QRect &requestedBounds,
-                      const QSize &outputSize) {
+                      const QSize &outputSize, bool realtime) {
         m_lastUsed = std::chrono::steady_clock::now();
         if (!valid())
             return {};
@@ -478,17 +481,20 @@ class WindowCaptureStream final {
                 frame = m_state->latest;
             }
             const qint64 timestamp = frame->frame.SystemRelativeTime().count();
-            if (!m_lastImage.pixels.isNull() && m_lastTimestamp == timestamp &&
+            if (!realtime && !m_lastImage.pixels.isNull() && m_lastTimestamp == timestamp &&
                 m_lastWindowBounds == windowBounds && m_lastRequestedBounds == requestedBounds &&
                 m_lastOutputSize == outputSize)
                 return m_lastImage;
             Image image = copyFrame(frame->frame, windowBounds, requestedBounds, outputSize);
             if (!image.pixels.isNull()) {
-                m_lastTimestamp = timestamp;
-                m_lastWindowBounds = windowBounds;
-                m_lastRequestedBounds = requestedBounds;
-                m_lastOutputSize = outputSize;
-                m_lastImage = image;
+                m_hasReadFrame = true;
+                if (!realtime) {
+                    m_lastTimestamp = timestamp;
+                    m_lastWindowBounds = windowBounds;
+                    m_lastRequestedBounds = requestedBounds;
+                    m_lastOutputSize = outputSize;
+                    m_lastImage = image;
+                }
             } else {
                 const HRESULT removed = m_d3dDevice->GetDeviceRemovedReason();
                 if (FAILED(removed)) {
@@ -838,6 +844,7 @@ class WindowCaptureStream final {
     QRect m_lastWindowBounds;
     QRect m_lastRequestedBounds;
     QSize m_lastOutputSize;
+    bool m_hasReadFrame = false;
     Image m_lastImage;
     std::chrono::steady_clock::time_point m_lastUsed = std::chrono::steady_clock::now();
     std::atomic_bool m_valid = false;
@@ -932,11 +939,30 @@ void pruneWindowCaptureStreams() {
     }
 }
 
+// Explorer's shell window can have WS_EX_TOOLWINDOW and be unavailable to WGC.
+// Copy its redirected surface so the uncovered part of the scene still comes
+// from the running desktop compositor.
+CapturedWindowImage captureShellDesktop(const NativeWindows::Window& source, const QRect& requested) {
+    const HWND window = reinterpret_cast<HWND>(source.id);
+    if (window != GetShellWindow() || IsHungAppWindow(window) || requested.isEmpty())
+        return {};
+    const QRect crop = requested.translated(-source.bounds.topLeft());
+    thread_local CaptureDib surface;
+    if (!surface.resize(source.bounds.size()))
+        return {};
+    PatBlt(surface.dc, crop.x(), crop.y(), crop.width(), crop.height(), BLACKNESS);
+    if (!PrintWindow(window, surface.dc, PW_RENDERFULLCONTENT) || !GdiFlush())
+        return {};
+    const QImage desktop(static_cast<const uchar*>(surface.bits), surface.size.width(),
+                         surface.size.height(), surface.size.width() * 4, QImage::Format_RGB32);
+    return {desktop.copy(crop), requested};
+}
+
 CapturedWindowImage
 captureWindowGraphics(HWND window, const QRect &windowBounds, const QRect &requestedBounds,
                       const QSize &outputSize,
                       const std::shared_ptr<FrameNotifications> &notifications,
-                      CaptureWindowIdentity expected = {}) {
+                      CaptureWindowIdentity expected = {}, bool realtime = false) {
     try {
         const auto identity = CaptureWindowIdentity::read(window);
         if (!identity.thread || (expected.thread && expected != identity)
@@ -969,7 +995,7 @@ captureWindowGraphics(HWND window, const QRect &windowBounds, const QRect &reque
             streams.insert(id, stream);
         }
         const bool firstFrame = !stream->hasFrame();
-        auto image = stream->latestImage(windowBounds, requestedBounds, outputSize);
+        auto image = stream->latestImage(windowBounds, requestedBounds, outputSize, realtime);
         if (identity != CaptureWindowIdentity::read(window))
             return {};
         if (firstFrame && !image.pixels.isNull())
@@ -986,7 +1012,7 @@ captureWindowGraphics(HWND window, const QRect &windowBounds, const QRect &reque
 TargetReconstruction
 reconstructTarget(QImage &image, const QVector<CapturePart> &parts, WId target,
                   const NativeWindows::Stack &stack,
-                  const std::shared_ptr<FrameNotifications> &notifications = {}) {
+                  const std::shared_ptr<FrameNotifications> &notifications = {}, bool realtime = false) {
     TargetReconstruction result;
     const int targetIndex = target ? NativeWindows::indexOf(stack, target) : -1;
     if (targetIndex < 0 || image.isNull())
@@ -998,7 +1024,7 @@ reconstructTarget(QImage &image, const QVector<CapturePart> &parts, WId target,
         result.target += projectToCapture(targetBounds, part);
 #ifdef Q_OS_WIN
     QRegion remaining = result.target;
-    // 按窗口从上到下的次序选取最近的不透明像素；壁纸与玻璃窗口由调用者另行合成。
+    // 按窗口从上到下的次序选取最近的有效像素，并读取桌面宿主与壁纸播放器的实际输出。
     for (int i = targetIndex + 1; i < stack.size() && !remaining.isEmpty(); ++i) {
         const NativeWindows::Window &lower = stack.at(i);
         QRegion projected;
@@ -1026,7 +1052,9 @@ reconstructTarget(QImage &image, const QVector<CapturePart> &parts, WId target,
             intersectingParts == 1 ? captureProjection.boundingRect().size() : QSize();
         CapturedWindowImage captured =
             captureWindowGraphics(reinterpret_cast<HWND>(lower.id), lower.bounds,
-                                  desktopCaptureBounds, captureOutputSize, notifications);
+                                  desktopCaptureBounds, captureOutputSize, notifications, {}, realtime);
+        if (captured.pixels.isNull() && lower.desktop)
+            captured = captureShellDesktop(lower, desktopCaptureBounds);
         // 纯黑和纯白都是有效画面，不能据此判定 WGC 失败并替换为旧帧。
         if (captured.pixels.isNull()) {
             // Keep looking for a capturable desktop host.
@@ -1056,7 +1084,8 @@ reconstructTarget(QImage &image, const QVector<CapturePart> &parts, WId target,
                 // Some desktop hosts return a transparent frame while a wallpaper player
                 // underneath continues to render. Keep those pixels open for lower sources.
                 bool opaqueSource = true;
-                for (int y = clippedSource.top(); y <= clippedSource.bottom() && opaqueSource; ++y) {
+                for (int y = clippedSource.top();
+                     captured.pixels.hasAlphaChannel() && y <= clippedSource.bottom() && opaqueSource; ++y) {
                     const auto* row = reinterpret_cast<const QRgb*>(captured.pixels.constScanLine(y));
                     opaqueSource = std::all_of(row + clippedSource.left(), row + clippedSource.right() + 1,
                                                [](QRgb pixel) { return qAlpha(pixel) == 255; });
@@ -1149,7 +1178,7 @@ Plan capturePlan(const QVector<CapturePart> &parts, const QSize &size, WId targe
 DesktopCapture::Frame grabFrame(const QVector<CapturePart> &parts, const QSize &size,
                                 const QRect &area, qreal scale, WId target, const Plan &queued,
                                 bool validateOnReturn = true, bool targetMayMove = false,
-                                const std::shared_ptr<FrameNotifications> &notifications = {}) {
+                                const std::shared_ptr<FrameNotifications> &notifications = {}, bool realtime = false) {
 #ifdef Q_OS_WIN
     pruneWindowCaptureStreams();
 #endif
@@ -1182,7 +1211,7 @@ DesktopCapture::Frame grabFrame(const QVector<CapturePart> &parts, const QSize &
     if (activeTestTiming) stageClock.restart();
 #endif
     const TargetReconstruction reconstructed =
-        reconstructTarget(image, parts, target, beforeStack, notifications);
+        reconstructTarget(image, parts, target, beforeStack, notifications, realtime);
 #ifdef QT_TESTLIB_LIB
     if (activeTestTiming) activeTestTiming->reconstructionNs += stageClock.nsecsElapsed();
 #endif
@@ -1413,7 +1442,7 @@ QImage DesktopCapture::grabVisibleBackdrop(const QRect& area, qreal pixelScale) 
 
 void DesktopCapture::request(const QRect &area, qreal pixelScale, WId target, QObject *context,
                              std::function<void(Frame)> completed, int priority, bool latestOnly,
-                             bool targetMayMove) {
+                             bool targetMayMove, bool realtime) {
 #ifdef QT_TESTLIB_LIB
     if (testRequestObserverLifetime && testRequestObserver) testRequestObserver(context);
     const bool profile = testTimingObserverLifetime && bool(testTimingObserver);
@@ -1443,7 +1472,7 @@ void DesktopCapture::request(const QRect &area, qreal pixelScale, WId target, QO
 #endif
     owner->pool.start(
         QRunnable::create([owner, parts, size, area, pixelScale, target, queued, guard, state,
-                           receiverDestroyed, targetMayMove, notifications,
+                           receiverDestroyed, targetMayMove, notifications, realtime,
                            completed = std::move(completed)
 #ifdef QT_TESTLIB_LIB
                            , profile, timingClock, timing
@@ -1465,7 +1494,7 @@ void DesktopCapture::request(const QRect &area, qreal pixelScale, WId target, QO
                 // 工作线程只处理仍有用途的排队任务，已经运行的捕获不被中途打断。
                 if (state->compare_exchange_strong(expected, CaptureWorker::RequestStatus::Running))
                     frame = grabFrame(parts, size, area, pixelScale, target, queued, false,
-                                      targetMayMove, notifications);
+                                      targetMayMove, notifications, realtime);
             } catch (...) {
                 logCaptureFailure("worker-grab", target);
             } // 失败时也必须释放调用方的在途请求计数。
@@ -1576,6 +1605,20 @@ bool DesktopCapture::validate(Frame &frame) {
     return true;
 }
 
+QImage DesktopCapture::freshImage(Frame frame) {
+    if ((!frame.validated && !validate(frame)) || frame.image.isNull() || frame.valid.isEmpty())
+        return {};
+    if (frame.valid == QRegion(frame.image.rect()))
+        return std::move(frame.image);
+    QImage image(frame.image.size(), QImage::Format_ARGB32_Premultiplied);
+    image.fill(Qt::transparent);
+    QPainter painter(&image);
+    painter.setClipRegion(frame.valid);
+    painter.drawImage(0, 0, frame.image);
+    painter.end();
+    return image;
+}
+
 void DesktopCapture::Cache::clear() {
     image = {};
     area = {};
@@ -1596,7 +1639,7 @@ bool DesktopCapture::Cache::current(bool allowPartial) const {
     return current.scene && (topology ? topology == current.topology : scene == current.scene);
 }
 
-QImage DesktopCapture::Cache::merge(Frame frame, const std::function<QImage()>& uncovered) {
+QImage DesktopCapture::Cache::merge(Frame frame) {
     // 异步回调交付前已验证窗口层级，此处复用结果以减少每帧枚举开销。
     if (!frame.validated && !validate(frame))
         return {};
@@ -1616,23 +1659,6 @@ QImage DesktopCapture::Cache::merge(Frame frame, const std::function<QImage()>& 
     target = frame.target;
     topology = frame.topology;
     scale = frame.scale;
-    if (uncovered && frame.valid != full) {
-        // A validated capture can have holes where Windows supplies no pixels.
-        // Publish this frame over wallpaper so holes cannot pin an older frame.
-        QImage backdrop = uncovered();
-        if (backdrop.isNull())
-            return {};
-        if (backdrop.size() != frame.image.size())
-            backdrop = backdrop.scaled(frame.image.size(), Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
-        if (!frame.valid.isEmpty()) {
-            QPainter painter(&backdrop);
-            painter.setClipRegion(frame.valid);
-            painter.drawImage(0, 0, frame.image);
-        }
-        image = std::move(frame.image);
-        coverage = std::move(frame.valid);
-        return backdrop;
-    }
     if (coverage != full) {
         if (frame.valid == full) {
             image = frame.image;

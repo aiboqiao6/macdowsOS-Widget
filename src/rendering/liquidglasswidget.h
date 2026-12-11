@@ -26,14 +26,15 @@ public:
     explicit LiquidGlassWidget(QWidget* parent = nullptr);
     ~LiquidGlassWidget() override;
 
-    // 捕获目标下方已验证像素并合成下层玻璃；冷启动缺失区域使用壁纸，组件仍可被系统截图。
+    // 捕获目标下方已验证像素并合成下层玻璃。
     static QImage captureDesktopComposite(QScreen* screen, const QRect& area,
                                           LiquidGlassWidget* excluded = nullptr,
                                           qreal renderScale = 1.0);
     // 弹出面板复用下层玻璃合成；输入图像必须只包含验证过的外部像素。
     static void compositeDesktopGlass(QImage& image, const QRect& area, WId target = 0);
     // Compose the desktop wallpaper in screen coordinates before any panel is visible.
-    static QImage desktopWallpaper(const QRect& area, qreal scale);
+    static QImage mergeDesktopBackdrop(DesktopCapture::Cache& cache, DesktopCapture::Frame frame,
+                                       const QRect& area, WId target, bool realtime);
 
     void setGlassMargins(int horizontal, int vertical = -1);
     void setGlassRadius(qreal radius);
@@ -43,7 +44,7 @@ public:
     bool mouseThroughEnabled() const { return m_mouseThrough; }
     void setLowPowerRefreshEnabled(bool enabled);
     bool lowPowerRefreshEnabled() const { return m_lowPowerRefresh; }
-    // 关闭实时背景时使用壁纸；开启后采样下层窗口，并剔除本进程玻璃以防反馈。
+    // 实时模式按屏幕刷新率采样下层内容。关闭后根据场景降低刷新频率。
     void setLiveBackdropEnabled(bool enabled, bool persist = true);
     bool liveBackdropEnabled() const { return m_liveBackdropEnabled; }
 
@@ -74,8 +75,7 @@ protected:
     virtual void updateWindowMask();
     virtual void windowDragStarted() {}
     virtual void windowDragFinished() {}
-    // 组件可选择静止时仅采样壁纸，拖动时再合成实时下层画面。
-    virtual bool wallpaperOnlyWhenIdle() const { return false; }
+    virtual bool realtimeBackdrop() const { return liveBackdropEnabled(); }
     virtual QRect backdropContentRect() const { return rect(); }
     // 按窗口所在显示器计算刷新间隔，供所有玻璃宿主复用。
     int activeDisplayInterval() const;
@@ -92,20 +92,14 @@ protected:
 private:
     friend class WidgetRegression;
     void updateGlassObjectGeometry();
-    bool rebuildWallpaperCanvas(QScreen* screen);
-    // 壁纸换代后丢弃所有基于旧壁纸的缓存，并让暂停的卡片立即重绘。
-    void invalidateWallpaperBackdrop();
     void clearBackdropCache();
-    QImage wallpaperBackdrop(const QRect& area, qreal scale);
     void updateRefreshRate();
     void updateBackdropPolling();
-    void refreshStaticWallpaper();
-    void queueStaticBackdropRefresh();
     static void syncCaptureMonitor();
     bool hasOverlappingDesktopWidget() const;
     void refreshBackdropTopology();
     void updateCaptureExclusion(bool resetBackdrop = true);
-    void updateSystemCaptureMode(bool active, quint64 wallpaperEpoch);
+    void updateSystemCaptureMode(bool active);
     void refreshDesktopBackdrop(bool displayTick);
     bool captureCompositedBackdrop(QScreen* screen, bool displayTick);
     void updateCompositeCrop(bool captureCompleted = false);
@@ -159,15 +153,4 @@ private:
     bool m_dragPending = false;
     bool m_dragMouseGrab = false;
     QChronoTimer* m_backdropTimer = nullptr;
-    DesktopCapture::Cadence m_captureCadence;
-    QRect m_staticBackdropArea;
-    qreal m_staticBackdropScale = 0;
-    bool m_staticBackdropRefreshQueued = false;
-    QImage m_wallpaperCanvas;
-    QString m_wallpaperSignature;
-    QString m_wallpaperScreenName;
-    QSize m_wallpaperPixelSize;
-    QElapsedTimer m_wallpaperRefreshClock;
-    // 已应用到本窗口的壁纸代际；与进程共享代际不同即表示壁纸换过。
-    quint64 m_wallpaperEpoch = 0;
 };

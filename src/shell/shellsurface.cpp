@@ -1,10 +1,10 @@
 #include "shellsurface.h"
-#include "rendering/textpaintdevice.h"
+#include "rendering/text/textpaintdevice.h"
 #include "platform/visualaccessibility.h"
 #include "shellappearance.h"
 #include <QStyleHints>
 #include "app/appsettings.h"
-#include "shellpreferences.h"
+#include "shell/settings/shellpreferences.h"
 #include <QApplication>
 #include <QKeyEvent>
 #include <QMouseEvent>
@@ -48,7 +48,7 @@ ShellSurface::ShellSurface(const QString &name, bool interactive)
 void ShellSurface::synchronizeMaterial() {
     auto *prefs = ShellPreferences::instance();
     reloadMaterialFromSettings(prefs->dark(), true);
-    setLiveBackdropEnabled(true, false);
+    setLiveBackdropEnabled(prefs->value("appearance/liveBackdrop", true).toBool(), false);
     setRenderScale(AppSettings().value("performance/renderScale", .6).toFloat());
     setImageAntialiasingEnabled(AppSettings().value("appearance/imageAntialiasing", true).toBool());
 

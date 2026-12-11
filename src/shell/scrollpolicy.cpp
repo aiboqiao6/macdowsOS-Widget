@@ -1,7 +1,7 @@
 #include "scrollpolicy.h"
 #include "shellmotion.h"
-#include "shellpreferences.h"
-#include "ui/windowtransitions.h"
+#include "shell/settings/shellpreferences.h"
+#include "ui/dialogs/windowtransitions.h"
 #include <QApplication>
 #include <QEvent>
 #include <QGraphicsOpacityEffect>

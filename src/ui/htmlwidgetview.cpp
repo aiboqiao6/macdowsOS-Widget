@@ -1,4 +1,4 @@
-#include "ui/textcontrols.h"
+#include "ui/settings/textcontrols.h"
 #include "app/fontsettings.h"
 #include "ui/htmlwidgetview.h"
 #include <QCoreApplication>

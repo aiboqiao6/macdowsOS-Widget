@@ -10,6 +10,14 @@ uniform vec4 u_backdropTransform;
 vec2 backdropUV(vec2 ndc) {
     return clamp((ndc * 0.5 + 0.5) * u_backdropTransform.xy + u_backdropTransform.zw, 0.0, 1.0);
 }
+uniform sampler2D u_originalBackdrop;
+uniform bool u_originalBackdropFlipY;
+
+vec4 reflectedBackdrop(vec2 ndc, vec2 normalNdc) {
+    vec2 uv = backdropUV(ndc + 3.0 * normalNdc);
+    if (u_originalBackdropFlipY) uv.y = 1.0 - uv.y;
+    return texture2D(u_originalBackdrop, uv);
+}
 uniform float u_curvature;
 uniform vec2 u_objCenter;     // 标准化设备坐标，范围为负一到一。
 uniform vec2 u_objHalfSize;   // 标准化设备坐标下的半尺寸。
@@ -198,8 +206,6 @@ uniform vec4 u_controlContrastInk;
 uniform float u_controlContrastWidth;
 uniform vec4 u_controlSpecular; // height/effect offset in physical pixels, cos(spread), amount
 uniform float u_controlSpecularBias;
-uniform sampler2D u_controlOriginalTex;
-uniform bool u_controlOriginalFlipY;
 #endif
 
 #if defined(CONTEXT_MENU) || defined(DOCK_SHELF)
@@ -311,9 +317,7 @@ uniform bool u_appKitMenuComposition;
 vec4 compositePanelEdge(vec3 color, float faceAlpha, float shadow, float distance,
                         float pixelWidth, vec2 normal, vec2 base, float ring) {
     // Dark specular also shades the backdrop just outside the antialiased face.
-    vec2 originalUV = backdropUV(base);
-    if (u_controlOriginalFlipY) originalUV.y = 1.0 - originalUV.y;
-    vec3 original = texture2D(u_controlOriginalTex, originalUV).rgb;
+    vec3 original = reflectedBackdrop(base, vec2(0.0)).rgb;
     float specular = glassSpecularWeight(distance, pixelWidth, normal.x, u_controlSpecular, .75);
     // In AIR the dark ring is source-over the glass, including at fractional
     // coverage. Keep the captured backdrop out of the tint and ring stages.
@@ -326,7 +330,11 @@ vec4 compositePanelEdge(vec3 color, float faceAlpha, float shadow, float distanc
     vec3 premultiplied = clamp(biased - (1.0 - alpha) * original, 0.0, alpha);
 
     float keyFill = glassKeyFillAlpha(distance, pixelWidth, normal.y, u_panelKeyFill);
-    premultiplied = mix(premultiplied, vec3(1.0), keyFill);
+    if (keyFill > 0.0) {
+        vec4 reflected = reflectedBackdrop(base, normal * u_objHalfSize / u_objHalfSizePx);
+        keyFill *= reflected.a;
+        premultiplied = mix(premultiplied, sqrt(clamp(reflected.rgb / max(reflected.a, .000001), 0.0, 1.0)), keyFill);
+    }
     alpha = mix(alpha, 1.0, keyFill);
     return vec4(premultiplied / max(alpha, .000001), alpha);
 }
@@ -456,17 +464,20 @@ float smin(float a, float b, float k) {
     return mix(b, a, h) - k * h * (1.0 - h);
 }
 
-vec4 frostedGlass(float distancePx, float pixelWidth) {
+vec4 frostedGlass(float distancePx, float pixelWidth, vec2 normal) {
     // All surfaces use the same screen-space sample, wash and device-pixel rim.
     vec3 source = texture2D(u_blurredTex, backdropUV(v_texcoord * 2.0 - 1.0)).rgb;
     float luma = dot(source, vec3(0.2126, 0.7152, 0.0722));
     vec3 color = clamp(mix(vec3(luma), source, u_saturation), 0.0, 1.0);
     vec3 wash = u_darkMode ? vec3(0.055, 0.058, 0.067) : vec3(0.972, 0.976, 0.984);
-    vec3 rim = u_darkMode ? vec3(1.0) : vec3(0.24, 0.25, 0.28);
     color = mix(color, wash, u_frost);
     color += (rand(gl_FragCoord.xy) - 0.5) * u_noise;
     float hairline = 1.0 - smoothstep(0.35, 1.15, distancePx);
-    color = mix(color, rim, u_hairline * hairline);
+    if (u_hairline * hairline > 0.0) {
+        vec4 reflected = reflectedBackdrop(v_texcoord * 2.0 - 1.0, normal * u_objHalfSize / u_objHalfSizePx);
+        vec3 rim = sqrt(clamp(reflected.rgb / max(reflected.a, .000001), 0.0, 1.0));
+        color = mix(color, rim, u_hairline * hairline * reflected.a);
+    }
     float coverage = clamp(0.5 + distancePx / max(pixelWidth, 0.0001), 0.0, 1.0);
     return vec4(color, coverage * u_opacity);
 }
@@ -632,7 +643,7 @@ void main() {
 #endif
 
     if (u_materialStyle == 1) {
-        gl_FragColor = frostedGlass(distPx, abs(gradient.x) + abs(gradient.y));
+        gl_FragColor = frostedGlass(distPx, abs(gradient.x) + abs(gradient.y), -normalize(gradient + vec2(.000001)));
         return;
     }
 
@@ -710,6 +721,14 @@ void main() {
                 vec3 transmitted = source.rgb / max(source.a, .000001);
                 vec3 color = mix(vec3(u_notificationFace.x), vec3(u_notificationFace.y), transmitted);
                 color = mix(color, vec3(1.0), u_notificationFace.z);
+                float edge = exp(-pow((distPx / u_devicePixelRatio - .85) / .85, 2.0));
+                if (edge > .005) {
+                    vec4 reflected = reflectedBackdrop(base, normalNdc);
+                    float light = .24 + .76 * abs(dot(outward, normalize(vec2(-.45, .89))));
+                    float weight = .56 * edge * light * reflected.a * u_highlightStrength;
+                    color = mix(color, sqrt(clamp(reflected.rgb / max(reflected.a, .000001), 0.0, 1.0)),
+                                clamp(weight, 0.0, 1.0));
+                }
                 vec4 result = compositePanelEdge(color, coverage * source.a, 0.0, -distPx,
                                                  nativeWidth, outward, base, ring);
                 result.a *= u_opacity;
@@ -802,9 +821,13 @@ void main() {
     vec3 biased = composite * (1.0 - .25 * specular * (3.0 - 2.0 * composite));
     vec3 premultiplied = clamp(biased - (1.0 - alpha) * original, 0.0, alpha);
 
-    // The separate white key/fill layer follows the backdrop filter.
+    // Sample the real scene along the edge normal for the key and fill reflections.
     float whiteAlpha = glassKeyFillAlpha(-distPx, fw, outward.y, u_dockHighlight);
-    premultiplied = mix(premultiplied, vec3(1.0), whiteAlpha);
+    if (whiteAlpha > 0.0) {
+        vec4 reflected = reflectedBackdrop(base, normalNdc);
+        whiteAlpha *= reflected.a;
+        premultiplied = mix(premultiplied, sqrt(clamp(reflected.rgb / max(reflected.a, .000001), 0.0, 1.0)), whiteAlpha);
+    }
     alpha = mix(alpha, 1.0, whiteAlpha);
     if (alpha <= epsilon) discard;
     color = premultiplied / alpha;
@@ -824,7 +847,10 @@ void main() {
     float lower = max(-normal.y, 0.0);
     float edge = 1.0 - smoothstep(0.15, 1.05, depthPx);
     color = mix(color, vec3(0.238, 0.266, 0.248), edge * (1.0 - upper) * 0.60);
-    color += upper * exp(-depthPx / 1.32) * vec3(0.2265, 0.2270, 0.1282);
+    if (depthPx < 6.0) {
+        vec4 reflected = reflectedBackdrop(objectWorld(localP), normal * u_objHalfSize / u_objHalfSizePx);
+        color += upper * exp(-depthPx / 1.32) * reflected.rgb * .32 * u_highlightStrength;
+    }
     float lowerBand = (rimDepth - 2.28) / 1.67;
     color += lower * exp(-lowerBand * lowerBand) * vec3(-0.0807, -0.0450, 0.0587);
 #endif
@@ -901,7 +927,7 @@ void main() {
     float depthScale = (u_squareCorners || u_cornerRadiusPx > 0.0) && u_numConnections == 0
         ? min(u_objHalfSizePx.x, u_objHalfSizePx.y) : 1.0 / gradientLength;
     if (u_materialStyle == 1) {
-        gl_FragColor = frostedGlass(dist * depthScale, distanceWidth * depthScale);
+        gl_FragColor = frostedGlass(dist * depthScale, distanceWidth * depthScale, normal);
         return;
     }
     float depthPx = max(dist * depthScale, 0.0);
@@ -980,10 +1006,12 @@ void main() {
         float transmission = u_liquidGlassTransparency * 0.15;
         vec3 neutral = whiteSurface ? vec3(0.965, 0.967, 0.974) : vec3(0.145);
         color.rgb = mix(neutral, transmitted, transmission);
-        if (u_materialStyle == 0) {
+        if (u_materialStyle == 0 && rimDepth < 3.5) {
             float edge = exp(-pow((rimDepth - 0.65) / 0.75, 2.0));
             float light = 0.35 + 0.65 * abs(dot(normal, normalize(vec2(-0.55, 0.84))));
-            color.rgb += edge * light * (whiteSurface ? -0.055 : 0.06);
+            vec4 reflected = reflectedBackdrop(fragNDC, normal * u_objHalfSize / u_objHalfSizePx);
+            color.rgb = mix(color.rgb, sqrt(clamp(reflected.rgb / max(reflected.a, .000001), 0.0, 1.0)),
+                            clamp(.33 * edge * light * reflected.a * u_highlightStrength, 0.0, 1.0));
         }
         color.rgb += (rand(gl_FragCoord.xy) - 0.5) * u_noise;
         color.a = smoothstep(-fw, fw, dist) * u_opacity;
@@ -1035,8 +1063,11 @@ void main() {
                                       + 0.10 * max(-incidence, 0.0));
         if (desktopCard)
             highlight *= mix(0.24, 1.0, horizontalRim);
-        vec3 reflection = mix(vec3(1.0), sqrt(clamp(color.rgb, 0.0, 1.0)), 0.62);
-        color.rgb = mix(color.rgb, reflection, clamp(highlight * u_highlightStrength, 0.0, 1.0));
+        if (highlight > 0.0) {
+            vec4 reflected = reflectedBackdrop(fragNDC, normal * u_objHalfSize / u_objHalfSizePx);
+            color.rgb = mix(color.rgb, sqrt(clamp(reflected.rgb / max(reflected.a, .000001), 0.0, 1.0)),
+                            clamp(highlight * reflected.a * u_highlightStrength, 0.0, 1.0));
+        }
         float sideContactAlpha = 0.0;
         if (desktopCard) {
             // 按原生像素控制水平反光的宽度，避免高 DPI 下亮线变成白边。
@@ -1055,7 +1086,10 @@ void main() {
             // introducing extra warm and cyan bands on neutral backdrops.
             vec3 channel = clamp(color.rgb, 0.0, 1.0);
             vec3 reflectance = u_darkMode ? channel * channel : channel;
-            color.rgb += (1.0 - reflectance) * horizontalRim * glintLevel;
+            if (abs(glintLevel) > .001) {
+                vec4 reflected = reflectedBackdrop(fragNDC, normal * u_objHalfSize / u_objHalfSizePx);
+                color.rgb += (1.0 - reflectance) * reflected.rgb * horizontalRim * glintLevel * u_highlightStrength;
+            }
 
             // 侧边接触线在暗色和磨砂材质上更明显，宽度小于一个原生像素。
             float contactDistance = dist * depthScale;
@@ -1064,11 +1098,6 @@ void main() {
             sideContactAlpha = contact * contactOpacity;
             color.rgb = mix(color.rgb, vec3(0.008, 0.021, 0.025), sideContactAlpha);
         }
-        float hairline = 1.0 - smoothstep(0.35, 1.35, depthPx);
-        // 保留边缘后方的颜色对比，描边只增加窄带反光。
-        if (desktopCard && u_darkMode)
-            hairline *= 1.0 - u_desktopDarkSideReflectionReduction * u_liquidGlassTransparency * (1.0 - horizontalRim);
-        color.rgb += (1.0 - clamp(color.rgb, 0.0, 1.0)) * hairline * (u_darkMode ? .10 : .06);
         if (desktopCard && u_darkMode) {
             // The native outermost horizontal reflection rolls off within two backing pixels.
             float outerReflection = 1.0 - smoothstep(0.0, u_desktopDarkOuterReflection.w, depthPx);
@@ -1121,8 +1150,11 @@ void main() {
     // The same contour normal controls both reflection lobes.
     float reflection = outerRim * (0.57 * keyLight + 0.28 * returnLight);
     color.rgb *= 1.0 - innerRim * (u_darkMode ? 0.28 : 0.19);
-    color.rgb = mix(color.rgb, vec3(1.0),
-                    clamp(reflection * (u_darkMode ? 0.38 : 0.44) * u_highlightStrength, 0.0, 1.0));
+    if (reflection > .005) {
+        vec4 reflected = reflectedBackdrop(fragNDC, normal * u_objHalfSize / u_objHalfSizePx);
+        color.rgb = mix(color.rgb, sqrt(clamp(reflected.rgb / max(reflected.a, .000001), 0.0, 1.0)),
+                        clamp(reflection * reflected.a * u_highlightStrength, 0.0, 1.0));
+    }
 
     // 解析覆盖率保持圆角透明边缘平滑。
     float alpha = smoothstep(-fw, fw, dist);

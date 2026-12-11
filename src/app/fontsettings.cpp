@@ -1,9 +1,9 @@
 #include "app/fontsettings.h"
 #include "app/appsettings.h"
-#include "rendering/cleartypetext.h"
+#include "rendering/text/cleartypetext.h"
 #include "rendering/responsivelayout.h"
-#include "rendering/textpaintdevice.h"
-#include "ui/textcontrols.h"
+#include "rendering/text/textpaintdevice.h"
+#include "ui/settings/textcontrols.h"
 #include <QApplication>
 #include <QDir>
 #include <QFile>

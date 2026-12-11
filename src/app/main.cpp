@@ -1,20 +1,20 @@
-#include "shell/applicationcatalog.h"
+#include "shell/desktop/shellfileoperations.h"
 #include "platform/startupregistration.h"
-#include "ui/macdialog.h"
-#include "widgets/desktopwidget.h"
-#include "ui/firstrunwizard.h"
+#include "ui/dialogs/macdialog.h"
+#include "widgets/desktop/desktopwidget.h"
+#include "ui/settings/firstrunwizard.h"
 #include "app/appsettings.h"
 #include "app/fontsettings.h"
 #include "config.h"
-#include "shell/desktopbranding.h"
-#include "shell/desktopcontroller.h"
+#include "shell/desktop/desktopbranding.h"
+#include "shell/desktop/desktopcontroller.h"
 #include <QCommandLineParser>
 #include <QDebug>
 #include "rendering/renderdiagnostics.h"
 
 #include <QApplication>
-#include "ui/liquidglassmenu.h"
-#include "ui/windowtransitions.h"
+#include "ui/menus/liquidglassmenu.h"
+#include "ui/dialogs/windowtransitions.h"
 #include <QDir>
 #include <QFileInfo>
 #include <QStandardPaths>
@@ -69,9 +69,7 @@ int main(int argc, char* argv[])
                 exitCode = 2;
                 continue;
             }
-            const QString target = QDir::cleanPath(QDir::current().absoluteFilePath(path));
-            const QString option = reveal ? QStringLiteral("--reveal") : QStringLiteral("--open");
-            if (!ApplicationCatalog::launchFiles({option, target}))
+            if (!ShellFileOperations::openInExplorer(path, reveal))
                 exitCode = 2;
         }
         return exitCode;
@@ -181,7 +179,8 @@ int main(int argc, char* argv[])
     const int result = app.exec();
     delete desktop;
     DesktopWidget::shutdown();
-    if (!AppSettings::flushPendingWrites())
+    const bool preferencesSaved = AppSettings::flushPendingWrites();
+    if (!preferencesSaved)
         qWarning("Preference changes could not be saved before application exit");
     RenderDiagnostics::write("session.exit", QString("exitCode=%1").arg(result));
     RenderDiagnostics::shutdown();

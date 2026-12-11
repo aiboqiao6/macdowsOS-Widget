@@ -1,4 +1,4 @@
-#include "widgets/desktopwidget.h"
+#include "widgets/desktop/desktopwidget.h"
 #include "network/cardrequest.h"
 #include <QNetworkAccessManager>
 #include <QNetworkReply>

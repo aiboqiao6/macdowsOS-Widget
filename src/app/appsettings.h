@@ -56,6 +56,7 @@ public:
     AppSettings(const AppSettings&) = delete;
     AppSettings& operator=(const AppSettings&) = delete;
 
+
     static QString filePath()
     {
         return QDir(QStandardPaths::writableLocation(QStandardPaths::AppConfigLocation))

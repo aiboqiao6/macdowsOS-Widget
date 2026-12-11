@@ -1,8 +1,8 @@
 #include "shellicons.h"
-#include "shellpreferences.h"
+#include "shell/settings/shellpreferences.h"
 #include "shellappearance.h"
-#include "applicationcatalog.h"
-#include "notificationstore.h"
+#include "shell/search/applicationcatalog.h"
+#include "shell/notifications/notificationstore.h"
 #include <algorithm>
 #include <QCache>
 #include <QFileInfo>

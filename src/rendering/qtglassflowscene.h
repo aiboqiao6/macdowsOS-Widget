@@ -9,6 +9,7 @@
 #include <QOpenGLBuffer>
 #include <QOpenGLFramebufferObject>
 #include <QVector>
+#include <QVector3D>
 #include <QCache>
 #include <QSet>
 #include <QPointF>
@@ -22,7 +23,7 @@
 #include <optional>
 #include <memory>
 #include <QPointer>
-#include "rendering/cleartypetext.h"
+#include "rendering/text/cleartypetext.h"
 #include "rendering/liquidglassstyle.h"
 
 class QPainter;
@@ -163,6 +164,7 @@ public:
     void setAnimationEnabled(bool enabled);
     bool animationEnabled() const { return m_animationEnabled; }
     void setContinuousRenderingEnabled(bool enabled);
+    void setRealtimeBackdropRendering(bool enabled) { m_realtimeBackdropRendering = enabled; }
     void setRenderingSuspended(bool suspended);
     bool hasCompleteFrame() const { return m_frameComplete; }
     quint64 frameRevision() const { return m_frameRevision; }
@@ -175,6 +177,7 @@ public:
     float renderScale() const { return m_renderScale; }
 
     void setImageAntialiasingEnabled(bool enabled);
+    void setPresentationAntialiasingBypassed(bool bypassed);
     bool imageAntialiasingEnabled() const { return m_imageAntialiasingEnabled; }
 
     void setPowerFactor(float v);
@@ -202,6 +205,12 @@ protected:
     void setSpotlightShapeSmoothness(float points);
     void setSpotlightTransitionBlur(float points);
     void setNotificationCompositionEnabled(bool enabled);
+    void setNotificationBottomFade(qreal edge, qreal height, qreal strength) {
+        m_bottomFade = QVector3D(edge, height, strength);
+    }
+    void setNotificationBackdrop(qreal left) {
+        m_notificationBackdropLeft = left;
+    }
     void setNotificationObjectMaterial(int index, float subdued, bool card, bool compact);
     void setControlCenterCompositionEnabled(bool enabled);
     bool controlCenterCompositionEnabled() const { return m_controlCenterCompositionEnabled; }
@@ -246,10 +255,11 @@ private:
     void releaseFullscreenQuad(QOpenGLShaderProgram* program);
     void drawFullscreenQuad(QOpenGLShaderProgram *prog);
     QOpenGLShaderProgram* blurProgram(int sampleCount);
+    QVector4D backdropTransform() const;
     QSize backdropPixelSize(const QSize &nativeSize) const;
     bool createFBOs(int w, int h);
     bool prepareAntialiasingTarget(const QSize& nativeSize);
-    bool prepareSpotlightForegroundTarget(const QSize& nativeSize);
+    bool prepareForegroundTarget(const QSize& nativeSize);
     void destroyFBOs();
     void loadBackgroundTexture();
     bool loadDockTrashSdf();
@@ -303,8 +313,9 @@ private:
     quint64 m_snapshotReadbacks = 0;
     QOpenGLFramebufferObject* m_snapshotFbo = nullptr;
     QOpenGLFramebufferObject* m_antialiasingFbo = nullptr;
-    QOpenGLFramebufferObject* m_spotlightForegroundFbo = nullptr;
+    QOpenGLFramebufferObject* m_foregroundFbo = nullptr;
     bool m_imageAntialiasingEnabled = true;
+    bool m_presentationAntialiasingBypassed = false;
 
     GLuint m_bgTexture;
     GLuint m_dockTrashSdfTexture = 0;
@@ -319,6 +330,7 @@ private:
     float m_glassOpacity;
     float m_glassPresentationOpacity = 1.0f;
     bool m_darkModeEnabled = false;
+    bool m_realtimeBackdropRendering = false;
     bool m_blurCacheDirty;
     float m_renderScale;
 
@@ -350,6 +362,8 @@ private:
     float m_spotlightShapeSmoothness = 0.f;
     float m_spotlightTransitionBlur = 0.f;
     bool m_notificationCompositionEnabled = false;
+    QVector3D m_bottomFade;
+    qreal m_notificationBackdropLeft = -1.;
     float m_liquidGlassTransparency = LiquidGlassStyle::kDefaultTransparency;
     std::optional<float> m_materialSaturation, m_materialFrost, m_materialEdge;
     float m_frost = 0.0f;

@@ -1,4 +1,4 @@
-#include "widgets/desktopwidget.h"
+#include "widgets/desktop/desktopwidget.h"
 #include "network/cardrequest.h"
 #include <QNetworkAccessManager>
 #include <QNetworkReply>
@@ -8,8 +8,8 @@
 #include <QDate>
 #include <QTime>
 
-#include "widgets/weatherformat.h"
-#include "ui/weathercitydialog.h"
+#include "widgets/cards/weatherformat.h"
+#include "ui/widgets/weathercitydialog.h"
 #include "app/appsettings.h"
 #include <QRegularExpression>
 

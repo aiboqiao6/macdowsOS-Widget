@@ -1,6 +1,6 @@
-#include "widgets/desktopwidget.h"
-#include "widgets/cardink.h"
-#include "widgets/cardmetrics.h"
+#include "widgets/desktop/desktopwidget.h"
+#include "cardink.h"
+#include "cardmetrics.h"
 #include "app/fontsettings.h"
 #include "rendering/responsivelayout.h"
 #include <QPainter>
@@ -11,7 +11,7 @@
 using namespace CardMetrics;
 using AppFonts::displayFont;
 
-#include "widgets/weatherformat.h"
+#include "weatherformat.h"
 #include <QHash>
 #include <limits>
 #include <array>
@@ -111,107 +111,134 @@ void DesktopWidget::paintWeatherCard(QPainter& painter, const QRectF& card) cons
     if (m_cardVariant >= 3) {
         const QColor ink = CardInk::chrome(QColor(255, 255, 255, 248));
         const QColor secondary = CardInk::chrome(QColor(235, 244, 255, 195));
+        const QColor rule = CardInk::chrome(QColor(230, 242, 255, 68));
         const QString unavailable = QStringLiteral("—");
-        const auto text = [&](const QRectF& rect, const QString& label, qreal size,
-                              const QColor& color, Qt::Alignment alignment = Qt::AlignLeft) {
-            const QFont font = weatherFont(size, size > .14 ? QFont::DemiBold : QFont::Medium);
+        const auto text = [&](const QRectF& rect, const QString& label, qreal size, const QColor& color,
+                              Qt::Alignment alignment = Qt::AlignLeft, bool elide = false) {
+            const QFont font = weatherFont(size, size >= .14 ? QFont::DemiBold : QFont::Medium);
+            const QString& value = label.isEmpty() ? unavailable : label;
             painter.setFont(font);
             painter.setPen(color);
             ResponsiveLayout::drawSingleLine(painter, rect, alignment | Qt::AlignVCenter,
-                elided(label.isEmpty() ? unavailable : label, font, rect.width()));
+                elide ? elided(value, font, rect.width()) : value);
         };
-        const auto row = [&](qreal y, qreal height) { return QRectF(content.left(), y, w, height); };
-        const qreal top = content.top();
-        text(row(top, unit * .15), m_weatherLocation, .094, secondary);
+        const auto row = [&](qreal offset, qreal height) {
+            return QRectF(content.left(), content.top() + unit * offset, w, unit * height);
+        };
+        const auto divider = [&](qreal offset) {
+            const QRectF line = row(offset, 0);
+            painter.setPen(QPen(rule, .65));
+            painter.drawLine(line.topLeft(), line.topRight());
+        };
+        const auto time = [&](const QTime& value) {
+            return value.isValid() ? value.toString(QStringLiteral("HH:mm")) : unavailable;
+        };
+        QRectF location = row(0, .14);
+        if (m_cardVariant != 6)
+            location.setRight(content.right() - unit * .20);
+        text(location, m_weatherLocation, .085, secondary, Qt::AlignLeft, true);
 
         if (m_cardVariant == 6) {
-            const bool hasSun = m_weatherSunrise.isValid() && m_weatherSunset.isValid();
-            const QTime now = QTime::currentTime();
-            const bool duringDay = hasSun && now >= m_weatherSunrise && now < m_weatherSunset;
-            const QTime next = duringDay ? m_weatherSunset : m_weatherSunrise;
-            const QTime other = duringDay ? m_weatherSunrise : m_weatherSunset;
-            const QString title = duringDay ? QStringLiteral("日落") : QStringLiteral("日出");
-            const QString otherTitle = duringDay ? QStringLiteral("日出") : QStringLiteral("日落");
-            text(row(top + unit * .16, unit * .13), title, .093, secondary);
-            text(row(top + unit * .28, unit * .20), next.toString(QStringLiteral("HH:mm")), .195, ink);
-            const QRectF graph = row(top + unit * .51, unit * .16);
+            const QRectF graph = row(.20, .30);
+            const qreal baseline = graph.bottom();
             const QColor sun = CardInk::accent(QColor(255, 184, 101));
-            const qreal baseline = graph.top() + graph.height() * .68;
-            painter.setPen(QPen(secondary, .65));
-            painter.drawLine(QPointF(graph.left(), baseline), QPointF(graph.right(), baseline));
-            if (hasSun) {
-                // A daylight arc, with its marker driven by the selected city's daylight interval.
+            divider(.50);
+            if (m_weatherSunrise.isValid() && m_weatherSunrise < m_weatherSunset) {
                 const auto point = [&](qreal fraction) {
                     return QPointF(graph.left() + graph.width() * fraction,
-                        baseline - graph.height() * .63 * 4 * fraction * (1 - fraction));
+                        baseline - graph.height() * .78 * 4 * fraction * (1 - fraction));
                 };
                 QPainterPath arc(point(0));
-                arc.quadTo(QPointF(graph.center().x(), baseline - graph.height() * 1.26), point(1));
-                painter.setPen(QPen(sun, 1.8, Qt::SolidLine, Qt::RoundCap));
+                arc.quadTo(QPointF(graph.center().x(), baseline - graph.height() * 1.56), point(1));
+                painter.setPen(QPen(sun, 1.65, Qt::SolidLine, Qt::RoundCap));
                 painter.drawPath(arc);
-                if (duringDay && m_weatherSunrise < m_weatherSunset) {
+                const QTime now = QTime::currentTime();
+                if (now >= m_weatherSunrise && now <= m_weatherSunset) {
                     const qreal fraction = qreal(m_weatherSunrise.secsTo(now)) / m_weatherSunrise.secsTo(m_weatherSunset);
                     painter.setPen(Qt::NoPen);
                     painter.setBrush(sun);
-                    painter.drawEllipse(point(fraction), 3., 3.);
+                    painter.drawEllipse(point(fraction), 2.7, 2.7);
                 }
             }
-            text(row(content.bottom() - unit * .14, unit * .14),
-                 QStringLiteral("%1 %2").arg(otherTitle, other.isValid() ? other.toString(QStringLiteral("HH:mm")) : unavailable),
-                 .086, secondary);
-            painter.restore();
-            return;
-        }
-
-        text(row(top + unit * .14, unit * .24), temp, .205, ink);
-        drawWeatherIcon(painter, QRectF(content.right() - unit * .19, top + unit * .015,
-                                       unit * .17, unit * .16), m_weatherNight, m_weatherCode);
-
-        qreal listTop = top + unit * .39;
-        if (m_cardVariant == 4) {
-            const std::array<QString, 4> labels{QStringLiteral("湿度"), QStringLiteral("风"),
-                QStringLiteral("降水量"), QStringLiteral("空气质量")};
-            const std::array values{m_weatherHumidity, m_weatherWind, m_weatherRain, m_weatherAirQuality};
-            const qreal height = (content.bottom() - listTop) / labels.size();
-            for (size_t i = 0; i < labels.size(); ++i) {
-                const QRectF line = row(listTop + i * height, height);
-                text(QRectF(line.left(), line.top(), w * .39, height), labels[i], .078, secondary);
-                text(QRectF(line.left() + w * .41, line.top(), w * .59, height), values[i], .082, ink, Qt::AlignRight);
+            const qreal half = (w - unit * .06) / 2;
+            for (int i = 0; i < 2; ++i) {
+                const qreal x = i ? content.right() - half : content.left();
+                const auto alignment = i ? Qt::AlignRight : Qt::AlignLeft;
+                text(QRectF(x, row(.56, 0).y(), half, unit * .09),
+                    i ? QStringLiteral("日落") : QStringLiteral("日出"), .062, secondary, alignment);
+                text(QRectF(x, row(.66, 0).y(), half, unit * .125),
+                    time(i ? m_weatherSunset : m_weatherSunrise), .102, ink, alignment);
             }
         } else {
-            if (m_cardVariant == 3) {
-                const int count = qMin<int>(4, m_weatherHours.size());
-                const qreal cell = w / 4;
-                for (int i = 0; i < count; ++i) {
-                    const auto& hour = m_weatherHours[i];
-                    const qreal x = content.left() + i * cell;
-                    text(QRectF(x, listTop, cell, unit * .13), hour.time, .074, secondary, Qt::AlignHCenter);
-                    drawWeatherIcon(painter, QRectF(x + cell * .22, listTop + unit * .14, cell * .56, unit * .13),
-                                    hour.night, hour.code);
-                    text(QRectF(x, listTop + unit * .28, cell, unit * .14),
-                         weatherTemperatureLabel(hour.temperature), .082, ink, Qt::AlignHCenter);
+            const bool tall = m_cardVariant == 3;
+            const bool conditions = m_cardVariant == 4;
+            text(row(.13, tall ? .26 : .18), temp, tall ? .20 : .142, ink);
+            const qreal symbol = unit * (tall ? .17 : .135);
+            drawWeatherIcon(painter, QRectF(content.right() - symbol, content.top() + unit * .025,
+                                           symbol, symbol), m_weatherNight, m_weatherCode);
+            if (conditions) {
+                divider(.34);
+                const std::array<QString, 4> labels{QStringLiteral("湿度"), QStringLiteral("风况"),
+                    QStringLiteral("降水"), QStringLiteral("空气质量")};
+                const std::array<QString, 4> values{m_weatherHumidity, m_weatherWind, m_weatherRain, m_weatherAirQuality};
+                const qreal gap = unit * .075;
+                const qreal leftWidth = (w - gap) * .40;
+                for (int i = 0; i < int(labels.size()); ++i) {
+                    const bool right = i % 2 != 0;
+                    const qreal x = right ? content.left() + leftWidth + gap : content.left();
+                    const qreal cell = right ? w - leftWidth - gap : leftWidth;
+                    const qreal y = row(.38 + (i / 2) * .223, 0).y();
+                    text(QRectF(x, y, cell, unit * .085), labels[i], .053, secondary);
+                    const qreal size = i == 1 ? .062 : .076;
+                    text(QRectF(x, y + unit * .087, cell, unit * .104), values[i], size, ink);
                 }
+            } else {
+                qreal listTop = .39;
+                if (tall) {
+                    divider(.43);
+                    constexpr int columns = 3;
+                    const qreal cell = w / columns;
+                    const int count = qMin<int>(columns, m_weatherHours.size());
+                    if (!count)
+                        text(row(.52, .24), QStringLiteral("暂无逐小时预报"), .066, secondary);
+                    for (int i = 0; i < count; ++i) {
+                        const auto& hour = m_weatherHours[i];
+                        const qreal x = content.left() + i * cell;
+                        const qreal icon = unit * .108;
+                        text(QRectF(x, row(.475, 0).y(), cell, unit * .108), hour.time, .062, secondary, Qt::AlignHCenter);
+                        drawWeatherIcon(painter, QRectF(x + (cell - icon) / 2, row(.61, 0).y(), icon, icon),
+                                        hour.night, hour.code);
+                        text(QRectF(x, row(.735, 0).y(), cell, unit * .11),
+                             weatherTemperatureLabel(hour.temperature), .074, ink, Qt::AlignHCenter);
+                    }
+                    divider(.90);
+                    listTop = .985;
+                } else {
+                    divider(.322);
+                    text(QRectF(content.right() - w * .49, row(.353, 0).y(), w * .22, unit * .065),
+                         QStringLiteral("最低"), .05, secondary, Qt::AlignRight);
+                    text(QRectF(content.right() - w * .24, row(.353, 0).y(), w * .24, unit * .065),
+                         QStringLiteral("最高"), .05, secondary, Qt::AlignRight);
+                    listTop = .428;
+                }
+                const int first = !m_weatherDays.isEmpty() && m_weatherDays.first().label == QStringLiteral("今天") ? 1 : 0;
+                const int limit = tall ? 5 : 4;
+                const qreal height = (h - unit * listTop) / limit;
+                const int count = qMin<int>(limit, m_weatherDays.size() - first);
                 if (!count)
-                    text(row(listTop, unit * .25), QStringLiteral("暂无逐小时预报"), .084, secondary);
-                listTop += unit * .50;
-                painter.setPen(QPen(secondary, .65));
-                painter.drawLine(QPointF(content.left(), listTop), QPointF(content.right(), listTop));
-                listTop += unit * .06;
-            }
-            const int first = !m_weatherDays.isEmpty() && m_weatherDays.first().label == QStringLiteral("今天") ? 1 : 0;
-            const int limit = m_cardVariant == 3 ? 5 : 4;
-            const qreal height = (content.bottom() - listTop) / limit;
-            const int count = qMin<int>(limit, m_weatherDays.size() - first);
-            if (!count)
-                text(row(listTop, unit * .22), QStringLiteral("暂无每日预报"), .084, secondary);
-            for (int i = 0; i < count; ++i) {
-                const auto& day = m_weatherDays[i + first];
-                const qreal y = listTop + i * height;
-                const qreal x = content.left();
-                text(QRectF(x, y, w * .25, height), day.label, .081, secondary);
-                drawWeatherIcon(painter, QRectF(x + w * .28, y + height * .17, w * .14, height * .66), day.night, day.code);
-                text(QRectF(x + w * .44, y, w * .25, height), weatherTemperatureLabel(day.low), .082, secondary, Qt::AlignRight);
-                text(QRectF(x + w * .72, y, w * .28, height), weatherTemperatureLabel(day.high), .083, ink, Qt::AlignRight);
+                    text(row(listTop, .16), QStringLiteral("暂无每日预报"), .065, secondary);
+                for (int i = 0; i < count; ++i) {
+                    const auto& day = m_weatherDays[i + first];
+                    const qreal x = content.left();
+                    const qreal y = row(listTop, 0).y() + i * height;
+                    text(QRectF(x, y, w * .28, height), normalizedWeekdayLabel(day.label), tall ? .071 : .063, secondary);
+                    const qreal icon = qMin(unit * .097, height * .70);
+                    drawWeatherIcon(painter, QRectF(x + w * .31, y + (height - icon) / 2, icon, icon), day.night, day.code);
+                    text(QRectF(x + w * .46, y, w * .27, height),
+                         weatherTemperatureLabel(day.low), tall ? .077 : .067, secondary, Qt::AlignRight);
+                    text(QRectF(x + w * .75, y, w * .25, height),
+                         weatherTemperatureLabel(day.high), tall ? .078 : .068, ink, Qt::AlignRight);
+                }
             }
         }
         painter.restore();
@@ -299,15 +326,8 @@ void DesktopWidget::paintWeatherCard(QPainter& painter, const QRectF& card) cons
         painter.setFont(weatherFont(weatherCompactConditionFontRatio(),
                               QFont::DemiBold));
         painter.setPen(CardInk::chrome(QColor(235, 239, 246, 220)));
-        // 短天气描述居中于图标列，长描述从同一前沿展开。
-        const qreal measuredDescriptionWidth =
-            QFontMetricsF(painter.font()).tightBoundingRect(description).width();
-        const qreal descriptionWidth = qMin(
-            w * .72, qMax(iconSize, measuredDescriptionWidth));
-        const QRectF descriptionArea(content.left(), iconArea.bottom() + flowGap,
-                                     descriptionWidth, descriptionHeight);
-        ResponsiveLayout::drawSingleLine(
-            painter, descriptionArea, Qt::AlignCenter,
+        const QRectF descriptionArea(content.left(), iconArea.bottom() + flowGap, w, descriptionHeight);
+        ResponsiveLayout::drawSingleLine(painter, descriptionArea, Qt::AlignLeft | Qt::AlignVCenter,
             elided(description, painter.font(), descriptionArea.width()));
         drawHighLow(highLowArea, m_weatherHigh, m_weatherLow, .115);
         painter.restore();
@@ -324,36 +344,33 @@ void DesktopWidget::paintWeatherCard(QPainter& painter, const QRectF& card) cons
         ResponsiveLayout::drawSingleLine(painter, QRectF(content.left(), content.top() + h * .17,
                                w * .43, h * .27),
                         Qt::AlignLeft | Qt::AlignVCenter, temp);
-        const qreal summaryWidth = w * .37;
+        const qreal summaryWidth = w * .47;
         const qreal summaryLeft = content.right() - summaryWidth;
-        const qreal iconSize = unit * (darkModeEnabled() ? .10 : .14);
-        const qreal conditionWidth = iconSize * (darkModeEnabled() ? 1.0 : 1.35);
-        const QRectF conditionColumn(content.right() - conditionWidth,
-                                     content.top(), conditionWidth, h * .27);
-        const QRectF summaryIcon(conditionColumn.center().x() - iconSize * .5,
-                                 content.top() + unit * (darkModeEnabled() ? .020 : -.050),
-                                 iconSize, iconSize);
-        const QRectF paintedSummaryIcon = drawWeatherIcon(
-            painter, summaryIcon, m_weatherNight, m_weatherCode);
-        painter.setFont(weatherFont(weatherWideConditionFontRatio(),
-                              QFont::DemiBold));
+        const qreal iconSize = unit * .138;
+        const QRectF summaryIcon(content.right() - iconSize, content.top(), iconSize, iconSize);
+        drawWeatherIcon(painter, summaryIcon, m_weatherNight, m_weatherCode);
+        painter.setFont(weatherFont(weatherWideConditionFontRatio(), QFont::DemiBold));
         painter.setPen(CardInk::chrome(QColor(232, 237, 245, 220)));
-        const qreal conditionTextTop = paintedSummaryIcon.bottom()
-                                       + unit * weatherConditionGapRatio();
-        const QRectF conditionText(
-            summaryLeft, conditionTextTop,
-            summaryWidth,
-            qMax<qreal>(0.0, conditionColumn.bottom() - conditionTextTop));
-        ResponsiveLayout::drawSingleLine(
-            painter, conditionText, Qt::AlignRight | Qt::AlignVCenter,
+        const QRectF conditionText(summaryLeft, content.top(),
+                                   summaryWidth - iconSize - unit * .045, iconSize);
+        ResponsiveLayout::drawSingleLine(painter, conditionText, Qt::AlignRight | Qt::AlignVCenter,
             elided(description, painter.font(), conditionText.width()));
-        drawHighLow(QRectF(summaryLeft, content.top() + h * .28,
-                           summaryWidth, h * .15),
-                    m_weatherHigh, m_weatherLow, .115);
-        const qreal stripTop = content.top() + h * .535;
-        const qreal stripHeight = h * .40;
+
+        painter.setFont(weatherFont(.078, QFont::Medium));
+        painter.setPen(CardInk::chrome(QColor(219, 227, 239, 212)));
+        const QString range = QStringLiteral("高 %1   低 %2").arg(
+            weatherTemperatureLabel(m_weatherHigh), weatherTemperatureLabel(m_weatherLow));
+        const QRectF rangeArea(summaryLeft, content.top() + h * .255, summaryWidth, h * .16);
+        ResponsiveLayout::drawSingleLine(painter, rangeArea, Qt::AlignRight | Qt::AlignVCenter, range);
+
+        const qreal stripTop = content.top() + h * .54;
+        const qreal stripHeight = content.bottom() - stripTop;
         const int hourCount = qMin(weatherHourlySlots(), m_weatherHours.size());
         if (hourCount > 0) {
+            const qreal divider = content.top() + h * .47;
+            ResponsiveLayout::drawLine(painter, weatherMetrics,
+                QPointF(content.left(), divider), QPointF(content.right(), divider),
+                CardInk::chrome(QColor(255, 255, 255, 66)), .003);
             // 部分网络回复仍保留六列布局，后续数据到达时不改变已有位置。
             const qreal cellW = w / weatherHourlySlots();
             for (int i = 0; i < hourCount; ++i) {
@@ -367,14 +384,14 @@ void DesktopWidget::paintWeatherCard(QPainter& painter, const QRectF& card) cons
                                 Qt::AlignCenter, hour.time);
                 const qreal icon = unit * (darkModeEnabled() ? .125 : .14);
                 drawWeatherIcon(painter, QRectF(cell.center().x() - icon * .5,
-                                          cell.top() + stripHeight * .24,
+                                          cell.top() + stripHeight * .28,
                                           icon, icon * .84),
                                 hour.night, hour.code);
                 painter.setFont(weatherFont(.060, QFont::DemiBold));
                 painter.setPen(CardInk::chrome(QColor(235, 240, 247, 218)));
                 ResponsiveLayout::drawSingleLine(painter, QRectF(cell.left(),
-                                       cell.top() + stripHeight * .88,
-                                       cell.width(), stripHeight * .18),
+                                       cell.top() + stripHeight * .75,
+                                       cell.width(), stripHeight * .25),
                                 Qt::AlignCenter,
                                 weatherTemperatureLabel(hour.temperature));
             }

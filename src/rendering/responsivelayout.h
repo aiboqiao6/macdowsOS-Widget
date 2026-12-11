@@ -10,7 +10,7 @@
 #include <QString>
 #include <QtMath>
 #include <memory>
-#include "rendering/cleartypetext.h"
+#include "rendering/text/cleartypetext.h"
 #include "rendering/graphicsquality.h"
 
 namespace ResponsiveLayout {

@@ -1,7 +1,7 @@
-#include "widgets/desktopwidget.h"
-#include "widgets/cardink.h"
-#include "widgets/cardmetrics.h"
-#include "widgets/widgetgeometry.h"
+#include "widgets/desktop/desktopwidget.h"
+#include "cardink.h"
+#include "cardmetrics.h"
+#include "widgets/desktop/widgetgeometry.h"
 #include "app/fontsettings.h"
 #include "rendering/responsivelayout.h"
 #include <QPainter>
